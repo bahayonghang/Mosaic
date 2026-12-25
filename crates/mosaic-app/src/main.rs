@@ -1,0 +1,181 @@
+//! Mosaic desktop entry point (`gpui-kit` on `gpui-fast` + pure-Rust Embedded NSH).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod pixel_mark;
+mod root_plugin;
+mod shell;
+mod theme_bridge;
+mod title_bar;
+
+use gpui_kit::{
+    AppContext as _, Bounds, Font, Pixels, Size, TaskExt as _, TextSystem, TitlebarOptions,
+    WindowBounds, WindowOptions, base::LayoutDirection, base::Root, px, size,
+};
+use mosaic_core::{
+    material::{BackdropPreference, MaterialInput, resolve_material},
+    theme::{MONO_FONT_CANDIDATES, ThemeMode, UI_FONT_CANDIDATES},
+    windows_os::query_os_capabilities,
+};
+
+use crate::{
+    root_plugin::{ActiveMaterialGlobal, MosaicRootPlugin},
+    shell::{MosaicShell, to_gpui_background_appearance},
+};
+
+/// Desired minimum window dimensions (`DESIGN.md` & `#2`).
+const DESIRED_MIN_WIDTH: f32 = 900.0;
+const DESIRED_MIN_HEIGHT: f32 = 600.0;
+
+/// Desired initial window dimensions.
+const DESIRED_INIT_WIDTH: f32 = 1280.0;
+const DESIRED_INIT_HEIGHT: f32 = 800.0;
+
+/// Clamps `900×600` minimum window bounds against the primary display's visible work area
+/// (`gpui-windows.md` §1) so small or high-DPI monitors never trap the window off-screen.
+pub fn resolve_window_min_size(visible_bounds: Option<Bounds<Pixels>>) -> Size<Pixels> {
+    clamp_size_to_visible(DESIRED_MIN_WIDTH, DESIRED_MIN_HEIGHT, visible_bounds)
+}
+
+/// Clamps `1280×800` initial window bounds against the primary display's visible work area.
+pub fn resolve_initial_window_size(visible_bounds: Option<Bounds<Pixels>>) -> Size<Pixels> {
+    clamp_size_to_visible(DESIRED_INIT_WIDTH, DESIRED_INIT_HEIGHT, visible_bounds)
+}
+
+fn clamp_size_to_visible(
+    desired_w: f32,
+    desired_h: f32,
+    visible_bounds: Option<Bounds<Pixels>>,
+) -> Size<Pixels> {
+    match visible_bounds {
+        Some(bounds) => {
+            let max_w: f32 = bounds.size.width.into();
+            let max_h: f32 = bounds.size.height.into();
+            size(
+                px(desired_w.min(max_w.max(320.0))),
+                px(desired_h.min(max_h.max(240.0))),
+            )
+        }
+        None => size(px(desired_w), px(desired_h)),
+    }
+}
+
+/// Verifies font installation via `resolve_font` + `get_font_for_id` (`gpui-windows.md` §5),
+/// ensuring we detect whether DirectWrite loaded the requested family directly rather than
+/// silently substituting an unrelated fallback.
+fn probe_installed_font(candidates: &[&str], text_system: &TextSystem) -> (String, bool) {
+    for &candidate in candidates {
+        let query = Font {
+            family: candidate.to_owned().into(),
+            ..Font::default()
+        };
+        let font_id = text_system.resolve_font(&query);
+        if let Some(resolved) = text_system.get_font_for_id(font_id)
+            && resolved.family.eq_ignore_ascii_case(candidate)
+        {
+            return (candidate.to_owned(), true);
+        }
+    }
+    let fallback = candidates.first().copied().unwrap_or("Segoe UI").to_owned();
+    (fallback, false)
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // Register `nsh/base` UI set for pure-Rust embedded NSH surfaces (QuickJS disabled).
+    nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry()]);
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::base::set_popups_beyond_window(false, cx);
+            LayoutDirection::Ltr.set_global(cx);
+            Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
+
+            let (ui_font, ui_direct) = probe_installed_font(UI_FONT_CANDIDATES, cx.text_system());
+            let (mono_font, mono_direct) =
+                probe_installed_font(MONO_FONT_CANDIDATES, cx.text_system());
+            let font_probe_summary = format!(
+                "字体: {} ({}) / {} ({})",
+                ui_font,
+                if ui_direct { "DirectWrite" } else { "回退" },
+                mono_font,
+                if mono_direct { "DirectWrite" } else { "回退" },
+            );
+            log::info!("{font_probe_summary}");
+
+            // Seed OS capability + R1 material state before the first window frame
+            let initial_os = query_os_capabilities(false);
+            cx.set_reduce_motion(initial_os.reduce_motion);
+            let initial_resolved = resolve_material(&MaterialInput {
+                theme: ThemeMode::System,
+                backdrop: BackdropPreference::Mica,
+                in_app_reduce_transparency: false,
+                runtime_backdrop_error: None,
+                os: initial_os,
+            });
+            cx.set_global(ActiveMaterialGlobal(initial_resolved.clone()));
+
+            let visible_bounds = cx.primary_display().map(|d| d.visible_bounds());
+            let min_size = resolve_window_min_size(visible_bounds);
+            let init_size = resolve_initial_window_size(visible_bounds);
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, init_size, cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Mosaic".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(min_size),
+                window_background: to_gpui_background_appearance(initial_resolved.backdrop),
+                // Recommended by `nsh-platform-gpui` so embedded NSH views stay smooth while unfocused.
+                inactive_frame_interval: None,
+                app_id: Some("io.mosaic.desktop".to_owned()),
+                ..WindowOptions::default()
+            };
+
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| MosaicShell::new(ui_font, mono_font, font_probe_summary, window, cx))
+            })
+            .detach_and_log_err(cx);
+
+            cx.activate(true);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{resolve_initial_window_size, resolve_window_min_size};
+
+    #[test]
+    fn min_size_preserves_900x600_on_standard_desktop_display() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1040.0)));
+        let min = resolve_window_min_size(Some(bounds));
+        assert_eq!(min, size(px(900.0), px(600.0)));
+        let init = resolve_initial_window_size(Some(bounds));
+        assert_eq!(init, size(px(1280.0), px(800.0)));
+    }
+
+    #[test]
+    fn min_size_clamps_to_small_or_high_dpi_work_area() {
+        let small = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(540.0)));
+        let min = resolve_window_min_size(Some(small));
+        assert_eq!(min, size(px(800.0), px(540.0)));
+        let init = resolve_initial_window_size(Some(small));
+        assert_eq!(init, size(px(800.0), px(540.0)));
+    }
+
+    #[test]
+    fn min_size_uses_defaults_when_display_is_unknown() {
+        assert_eq!(resolve_window_min_size(None), size(px(900.0), px(600.0)));
+        assert_eq!(
+            resolve_initial_window_size(None),
+            size(px(1280.0), px(800.0))
+        );
+    }
+}

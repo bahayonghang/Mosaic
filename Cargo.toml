@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mosaic-core",
+    "crates/mosaic-nsh",
+    "crates/mosaic-app",
+]
+default-members = ["crates/mosaic-app"]
+
+[workspace.package]
+version = "0.3.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Fast Windows desktop tool for irreversible mosaic redaction on images and PDFs"
+repository = "https://github.com/bahayonghang/Mosaic"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.dependencies]
+mosaic-core = { path = "crates/mosaic-core" }
+mosaic-nsh = { path = "crates/mosaic-nsh" }
+
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+nsh-platform-gpui = { version = "0.11.0", default-features = false, features = ["svg"] }
+nsh-core = { version = "0.11.0", default-features = false }
+nsh-base = { version = "0.11.0", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Accessibility",
+] }
+
+# Keep layout, text shaping, and GPUI rendering fast even in debug builds.
+[profile.dev.package.gpui-fast]
+opt-level = 3
+[profile.dev.package.gpui-fast-platform]
+opt-level = 3
+[profile.dev.package.gpui-fast-wgpu]
+opt-level = 3
+[profile.dev.package.taffy]
+opt-level = 3
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.harfrust]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.resvg]
+opt-level = 3
+[profile.dev.package.usvg]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

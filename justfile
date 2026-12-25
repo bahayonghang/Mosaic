@@ -1,53 +1,65 @@
-# Mosaic 常用命令。在仓库根目录执行 `just` 查看列表。
+# Mosaic 常用开发与验证命令（GPUI Kit + Embedded Pure-Rust NSH Workspace）
+# 在仓库根目录执行 `just` 或 `just help` 查看分组说明。
 
 # Windows 登录 PATH 通常没有 sh.exe（Git 只把 git.exe 放进 PATH）。
 # 只覆盖 Windows；macOS 和 Linux 继续用 just 默认的 sh -cu。
 [windows]
 set shell := ["cmd.exe", "/c"]
 
-# 列出全部命令
-default:
-    @just --list
+# 默认显示分组帮助
+[private]
+default: help
 
-# 安装前端依赖
-install:
-    pnpm install
+# 显示分组命令帮助与说明
+[group('help')]
+help:
+    @just --list --unsorted
 
-# 启动桌面应用（Tauri + Vite，端口 5180）
-dev:
-    pnpm tauri dev
+# 启动 GPUI 桌面界面（debug 模式）
+[group('dev')]
+dev *args:
+    cargo run -p mosaic-app -- {{args}}
 
-# 只启动前端开发服务器（浏览器预览，无 Tauri）
-dev-web:
-    pnpm dev
+# 以 release 模式启动 GPUI 桌面界面
+[group('dev')]
+dev-release *args:
+    cargo run --release -p mosaic-app -- {{args}}
 
-# 前端类型检查
-typecheck:
-    pnpm typecheck
+# 编译检查整个 Cargo workspace
+[group('dev')]
+check:
+    cargo check --workspace --all-targets
 
-# 前端 ESLint
-lint:
-    pnpm lint
+# 格式化全部 Rust 代码
+[group('quality')]
+fmt:
+    cargo fmt --all
 
-# 前端单元测试（vitest）
-test:
-    pnpm test
+# 检查 Rust 代码格式
+[group('quality')]
+fmt-check:
+    cargo fmt --all -- --check
 
-# Rust clippy，警告视为错误
+# 运行 Clippy，警告视为错误
+[group('quality')]
 clippy:
-    cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
 
-# Rust 单元测试
-test-rust:
-    cargo test --manifest-path src-tauri/Cargo.toml
+# 运行全部 Rust 单元测试、对比度测试与样式守卫测试
+[group('quality')]
+test:
+    cargo test --workspace
 
-# 提交前检查：类型、lint、前端测试、clippy、Rust 测试
-ci: typecheck lint test clippy test-rust
+# 提交前全量质量门禁（fmt-check + clippy + test）
+[group('quality')]
+ci: fmt-check clippy test
 
-# 只构建前端
-build-web:
-    pnpm build
-
-# 构建 NSIS 与 MSI 安装包
+# 构建 release 桌面可执行文件
+[group('build')]
 build:
-    pnpm tauri build
+    cargo build --release -p mosaic-app
+
+# 校验 gpui-fast 仅存在单一版本实例
+[group('build')]
+tree-gpui:
+    cargo tree -i gpui-fast

@@ -30,19 +30,29 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 Mosaic 用来快速给图片打码，包括 JPG 和其他常见图片格式，也包括 PDF。
 
-技术栈：Tauri 2 + React + TypeScript + Vite，样式用 Tailwind CSS v4 + shadcn/ui，包管理器用 pnpm。前端代码在 `src/`，Rust 代码在 `src-tauri/`。
+技术栈：Rust Cargo workspace，桌面端采用 **Host Shell**（`gpui-kit` on `gpui-fast`）嵌入纯 Rust **Embedded NSH Surface**（`nsh-platform-gpui`，关闭 QuickJS），遵循 [DESIGN.md](./DESIGN.md)（`style:native-glass` / `terracotta`）、[GLOSSARY.md](./GLOSSARY.md) 与 [docs/adr/](./docs/adr/)。
+
+Workspace 结构：
+- `crates/mosaic-core/` — 无头领域核心、Design Atlas 单源主题令牌、R1 材质表与 Windows 系统探测
+- `crates/mosaic-nsh/` — 纯 Rust NSH 共享窄 UI 封装层（封装 `nsh/base`）与嵌入式声明式业务面板
+- `crates/mosaic-app/` — GPUI Kit 宿主壳、32px 自绘标题栏、主题投影桥、嵌入 `AppView` 与样式守卫测试
 
 开发和构建命令：
 
 ```bash
-pnpm install
-pnpm tauri dev
-pnpm typecheck && pnpm lint && pnpm test
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-pnpm tauri build
+just help
+just dev
+just ci
+just build
 ```
 
-开发服务器端口是 5180。本机 Windows 保留了 1190-2621 端口段，Tauri 模板默认的 1420 无法绑定。
+等价 Cargo 命令：
+
+```bash
+cargo run -p mosaic-app
+cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo build --release -p mosaic-app
+```
 
 不得假定任何尚未写在本仓库或 `.trellis/spec/` 中的目录布局或编码约定。
 
