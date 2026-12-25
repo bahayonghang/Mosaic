@@ -45,3 +45,17 @@ pnpm tauri build
 开发服务器端口是 5180。本机 Windows 保留了 1190-2621 端口段，Tauri 模板默认的 1420 无法绑定。
 
 不得假定任何尚未写在本仓库或 `.trellis/spec/` 中的目录布局或编码约定。
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked in GitHub Issues (`bahayonghang/Mosaic`) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Uses the five canonical triage state labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
