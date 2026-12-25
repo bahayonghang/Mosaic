@@ -5,7 +5,8 @@
 //! reactive closures (`move || theme().*`) per NSH's one-time execution signal model.
 
 use mosaic_core::theme::{
-    BODY_PX, DISPLAY_PX, META_PX, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL, TITLE_PX,
+    BODY_PX, DISPLAY_PX, META_PX, PIXEL_MARK_TILES, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TITLE_PX,
 };
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
@@ -25,6 +26,15 @@ pub enum UiButtonSize {
     Md,
 }
 
+/// Semantic interactive control state forwarded to `nsh_base` controls (`#2` AC2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiControlState {
+    pub disabled: bool,
+    pub selected: bool,
+    pub busy: bool,
+    pub expanded: Option<bool>,
+}
+
 /// Semantic typography role restricted to Windows DirectWrite `NORMAL (400)` and `SEMIBOLD (600)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTextRole {
@@ -32,6 +42,17 @@ pub enum UiTextRole {
     Title,
     Body,
     Meta,
+}
+
+/// Opaque surface canvas wrapper binding `theme().background` so feature views never import `nsh_base::theme`.
+pub fn ui_surface_canvas() -> View {
+    view()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .bg(move || theme().background)
+        .p_6()
 }
 
 /// Explicit `<Text>` wrapper enforcing `DESIGN.md` scale and two-weight DirectWrite discipline.
@@ -54,10 +75,7 @@ pub fn ui_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Te
         })
 }
 
-/// App-owned narrow button wrapping `nsh_base::button()` with semantic tokens and instant focus ring.
-///
-/// Follows desktop anti-Web-inertia (`DA15`): default arrow cursor on in-app command buttons,
-/// instant `focus_visible` outline using `theme().ring`, and zero `.style_when(..., PointerEvents::None)`.
+/// App-owned narrow button wrapping `nsh_base::button()` with default interactive state.
 pub fn ui_button<F>(
     label: impl Into<SharedString>,
     variant: UiButtonVariant,
@@ -67,14 +85,38 @@ pub fn ui_button<F>(
 where
     F: Fn() + 'static,
 {
+    ui_button_with_state(label, variant, size, UiControlState::default(), on_press)
+}
+
+/// App-owned narrow button wrapping `nsh_base::button()` with explicit semantic `variant`, `size`,
+/// and `UiControlState` (`disabled`/`selected`/`busy`/`expanded`).
+///
+/// Follows desktop anti-Web-inertia (`DA15`): default arrow cursor on in-app command buttons,
+/// instant high-contrast `focus_visible` border (`theme().foreground` on `Primary` so the ring
+/// never blends into the terracotta fill, `theme().ring` on `Secondary`/`Ghost`), and zero
+/// `.style_when(..., PointerEvents::None)`.
+pub fn ui_button_with_state<F>(
+    label: impl Into<SharedString>,
+    variant: UiButtonVariant,
+    size: UiButtonSize,
+    state: UiControlState,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
     let label = label.into();
     let (pad_x, pad_y) = match size {
-        UiButtonSize::Sm => (px(12.0), px(4.0)),
-        UiButtonSize::Md => (px(16.0), px(8.0)),
+        UiButtonSize::Sm => (px(SPACE_MD), px(SPACE_XS)),
+        UiButtonSize::Md => (px(SPACE_LG), px(SPACE_SM)),
     };
 
     button()
         .accessibility_label(Some(label.clone()))
+        .disabled(state.disabled || state.busy)
+        .selected(state.selected)
+        .busy(state.busy)
+        .expanded(state.expanded)
         .on_press(on_press)
         .flex_row()
         .items_center()
@@ -93,12 +135,23 @@ where
             UiButtonVariant::Secondary => theme().input,
             UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
         })
+        .selected_style(move |s| {
+            s.bg(move || theme().sidebar_accent)
+                .border_color(move || theme().ring)
+        })
         .hover(move |s| match variant {
             UiButtonVariant::Primary => s.opacity(0.92),
             UiButtonVariant::Secondary | UiButtonVariant::Ghost => s.bg(move || theme().accent),
         })
         .active(move |s| s.opacity(0.84))
-        .focus_visible(move |s| s.border_color(move || theme().ring))
+        .focus_visible(move |s| match variant {
+            // Primary already uses `theme().primary == theme().ring`, so use high-contrast
+            // `theme().foreground` at 2px to keep keyboard focus unmistakably visible.
+            UiButtonVariant::Primary => s.border_2().border_color(move || theme().foreground),
+            UiButtonVariant::Secondary | UiButtonVariant::Ghost => {
+                s.border_2().border_color(move || theme().ring)
+            }
+        })
         .disabled_style(move |s| s.opacity(0.45))
         .child(
             text(label)
@@ -141,28 +194,21 @@ pub fn ui_badge(label: impl Into<SharedString>) -> View {
         .child(ui_text(label.into(), UiTextRole::Meta))
 }
 
-/// Mosaic's 4×4 `PixelMark` identity rendered inside NSH using projected `primary` and `foreground` tokens.
+/// Mosaic's 4×4 `PixelMark` identity rendered inside NSH using single-source `PIXEL_MARK_TILES`.
 pub fn ui_pixel_mark_lg() -> View {
-    const TILES: [[Option<f32>; 4]; 4] = [
-        [Some(0.18), Some(0.32), Some(0.12), Some(0.26)],
-        [Some(0.40), None, None, Some(0.20)],
-        [Some(0.14), None, None, Some(0.36)],
-        [Some(0.30), Some(0.10), Some(0.24), Some(0.16)],
-    ];
-
-    let mut grid = view().flex_col().gap(px(4.0));
-    for row_tiles in TILES {
-        let mut row = view().flex_row().gap(px(4.0));
+    let mut grid = view().flex_col().gap(px(SPACE_XS));
+    for row_tiles in PIXEL_MARK_TILES {
+        let mut row = view().flex_row().gap(px(SPACE_XS));
         for tile in row_tiles {
             let cell = match tile {
                 None => view()
-                    .w(px(12.0))
-                    .h(px(12.0))
+                    .w(px(SPACE_MD))
+                    .h(px(SPACE_MD))
                     .rounded(px(2.0))
                     .bg(move || theme().primary),
                 Some(alpha) => view()
-                    .w(px(12.0))
-                    .h(px(12.0))
+                    .w(px(SPACE_MD))
+                    .h(px(SPACE_MD))
                     .rounded(px(2.0))
                     .bg(move || theme().foreground)
                     .opacity(alpha),

@@ -65,6 +65,43 @@ pub enum EffectiveBackdrop {
     Opaque,
 }
 
+/// Typed structured reason when R1 unconditionally forces `Opaque` over a translucent backdrop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterialOverrideReason {
+    HighContrast,
+    OledPureBlack,
+    InAppReduceTransparency,
+    SystemTransparencyOff,
+    RuntimeBackdropError(String),
+    OsBuildBelowWin11,
+}
+
+impl MaterialOverrideReason {
+    /// Stable diagnostic identifier for structured logging and tests.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::HighContrast => "high-contrast",
+            Self::OledPureBlack => "oled-pure-black",
+            Self::InAppReduceTransparency => "in-app-reduce-transparency",
+            Self::SystemTransparencyOff => "system-transparency-off",
+            Self::RuntimeBackdropError(_) => "runtime-backdrop-error",
+            Self::OsBuildBelowWin11 => "os-build-below-22621",
+        }
+    }
+
+    /// User-facing Simplified Chinese explanation for UI status surfaces.
+    pub fn display_zh(&self) -> String {
+        match self {
+            Self::HighContrast => "系统已开启高对比度模式".to_owned(),
+            Self::OledPureBlack => "OLED 纯黑模式强制不透明".to_owned(),
+            Self::InAppReduceTransparency => "已开启应用内减弱透明效果".to_owned(),
+            Self::SystemTransparencyOff => "Windows 系统已关闭透明效果".to_owned(),
+            Self::RuntimeBackdropError(err) => format!("窗口材质应用失败（{err}）"),
+            Self::OsBuildBelowWin11 => "当前系统版本不支持 Win11 Mica 材质".to_owned(),
+        }
+    }
+}
+
 /// Complete resolved material state driving window backdrop, `RootPlugin`, GPUI theme, and NSH theme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedMaterial {
@@ -73,8 +110,8 @@ pub struct ResolvedMaterial {
     /// `true` when `RootPlugin` must paint `transparent_black()`, `false` when it paints solid `window_bg`.
     pub root_transparent: bool,
     pub tokens: ThemeTokens,
-    /// Structured reason when a requested translucent material was overridden to `Opaque`.
-    pub override_reason: Option<String>,
+    /// Typed reason when a requested translucent material was overridden to `Opaque`.
+    pub override_reason: Option<MaterialOverrideReason>,
 }
 
 /// Lists honestly supported backdrop choices for the active Windows build (`ADR-0001` / `ADR-0003`).
@@ -123,63 +160,55 @@ fn translucent_tokens_for(appearance: ResolvedAppearance) -> ThemeTokens {
     }
 }
 
+fn opaque_fallback(
+    appearance: ResolvedAppearance,
+    reason: Option<MaterialOverrideReason>,
+) -> ResolvedMaterial {
+    ResolvedMaterial {
+        appearance,
+        backdrop: EffectiveBackdrop::Opaque,
+        root_transparent: false,
+        tokens: opaque_tokens_for(appearance),
+        override_reason: reason,
+    }
+}
+
 /// Evaluates the R1 priority truth table (first match wins).
 pub fn resolve_material(input: &MaterialInput) -> ResolvedMaterial {
     let appearance = resolve_appearance(input.theme, input.os.system_dark_mode);
 
     // Priority 1: High Contrast unconditionally forces opaque Solid.
     if input.os.high_contrast {
-        return ResolvedMaterial {
-            appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: Some("high-contrast".to_owned()),
-        };
+        return opaque_fallback(appearance, Some(MaterialOverrideReason::HighContrast));
     }
 
     // Priority 2: OLED Pure Black unconditionally forces opaque Solid (#000000).
     if appearance == ResolvedAppearance::Oled {
-        return ResolvedMaterial {
-            appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: ThemeTokens::opaque_oled(),
-            override_reason: Some("oled-pure-black".to_owned()),
-        };
+        return opaque_fallback(appearance, Some(MaterialOverrideReason::OledPureBlack));
     }
 
     // Priority 3: In-app Reduce Transparency unconditionally forces opaque Solid.
     if input.in_app_reduce_transparency {
-        return ResolvedMaterial {
+        return opaque_fallback(
             appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: Some("in-app-reduce-transparency".to_owned()),
-        };
+            Some(MaterialOverrideReason::InAppReduceTransparency),
+        );
     }
 
     // Priority 4: OS transparency effects disabled forces opaque Solid.
     if !input.os.system_transparency_enabled {
-        return ResolvedMaterial {
+        return opaque_fallback(
             appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: Some("system-transparency-off".to_owned()),
-        };
+            Some(MaterialOverrideReason::SystemTransparencyOff),
+        );
     }
 
     // Priority 5: Runtime backdrop or capture application failure forces opaque Solid (`TKR-07`).
     if let Some(err) = &input.runtime_backdrop_error {
-        return ResolvedMaterial {
+        return opaque_fallback(
             appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: Some(format!("runtime-backdrop-error: {err}")),
-        };
+            Some(MaterialOverrideReason::RuntimeBackdropError(err.clone())),
+        );
     }
 
     // Priority 6: Windows 10 (< 22621) or non-Windows forces opaque Solid.
@@ -188,24 +217,12 @@ pub fn resolve_material(input: &MaterialInput) -> ResolvedMaterial {
         .windows_build
         .is_some_and(|build| build >= WIN11_MICA_MIN_BUILD)
     {
-        return ResolvedMaterial {
-            appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: Some("os-build-below-22621".to_owned()),
-        };
+        return opaque_fallback(appearance, Some(MaterialOverrideReason::OsBuildBelowWin11));
     }
 
     // Priority 7: Windows 11 >= 22621 selected backdrop.
     match input.backdrop {
-        BackdropPreference::Solid => ResolvedMaterial {
-            appearance,
-            backdrop: EffectiveBackdrop::Opaque,
-            root_transparent: false,
-            tokens: opaque_tokens_for(appearance),
-            override_reason: None,
-        },
+        BackdropPreference::Solid => opaque_fallback(appearance, None),
         BackdropPreference::Mica => ResolvedMaterial {
             appearance,
             backdrop: EffectiveBackdrop::Mica,
@@ -233,8 +250,8 @@ pub fn resolve_material(input: &MaterialInput) -> ResolvedMaterial {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackdropPreference, EffectiveBackdrop, MaterialInput, OsCapabilities, WIN11_MICA_MIN_BUILD,
-        resolve_material, supported_backdrops,
+        BackdropPreference, EffectiveBackdrop, MaterialInput, MaterialOverrideReason,
+        OsCapabilities, WIN11_MICA_MIN_BUILD, resolve_material, supported_backdrops,
     };
     use crate::theme::{ResolvedAppearance, ThemeMode, ThemeTokens};
 
@@ -280,6 +297,7 @@ mod tests {
         assert_eq!(res.backdrop, EffectiveBackdrop::Opaque);
         assert!(!res.root_transparent);
         assert_eq!(res.tokens, ThemeTokens::opaque_light());
+        assert_eq!(res.override_reason, None);
     }
 
     #[test]
@@ -290,7 +308,10 @@ mod tests {
         let res = resolve_material(&input);
         assert_eq!(res.backdrop, EffectiveBackdrop::Opaque);
         assert!(!res.root_transparent);
-        assert_eq!(res.override_reason.as_deref(), Some("high-contrast"));
+        assert_eq!(
+            res.override_reason,
+            Some(MaterialOverrideReason::HighContrast)
+        );
     }
 
     #[test]
@@ -302,7 +323,10 @@ mod tests {
         assert_eq!(res.backdrop, EffectiveBackdrop::Opaque);
         assert!(!res.root_transparent);
         assert_eq!(res.tokens, ThemeTokens::opaque_oled());
-        assert_eq!(res.override_reason.as_deref(), Some("oled-pure-black"));
+        assert_eq!(
+            res.override_reason,
+            Some(MaterialOverrideReason::OledPureBlack)
+        );
     }
 
     #[test]
@@ -313,8 +337,8 @@ mod tests {
         assert_eq!(r1.backdrop, EffectiveBackdrop::Opaque);
         assert!(!r1.root_transparent);
         assert_eq!(
-            r1.override_reason.as_deref(),
-            Some("in-app-reduce-transparency")
+            r1.override_reason,
+            Some(MaterialOverrideReason::InAppReduceTransparency)
         );
 
         let mut sys = win11_input();
@@ -323,8 +347,8 @@ mod tests {
         assert_eq!(r2.backdrop, EffectiveBackdrop::Opaque);
         assert!(!r2.root_transparent);
         assert_eq!(
-            r2.override_reason.as_deref(),
-            Some("system-transparency-off")
+            r2.override_reason,
+            Some(MaterialOverrideReason::SystemTransparencyOff)
         );
     }
 
@@ -339,11 +363,13 @@ mod tests {
         assert!(!res.root_transparent);
         assert_eq!(res.tokens, ThemeTokens::opaque_dark());
         assert_eq!(
-            res.override_reason.as_deref(),
-            Some("runtime-backdrop-error: DwmSetWindowAttribute E_INVALIDARG")
+            res.override_reason,
+            Some(MaterialOverrideReason::RuntimeBackdropError(
+                "DwmSetWindowAttribute E_INVALIDARG".to_owned()
+            ))
         );
-        for (_, surface) in res.tokens.all_surfaces() {
-            assert!((surface.a - 1.0).abs() < f32::EPSILON);
+        for (_, color) in res.tokens.all_tokens() {
+            assert!((color.a - 1.0).abs() < f32::EPSILON);
         }
     }
 
@@ -354,7 +380,10 @@ mod tests {
         let res = resolve_material(&input);
         assert_eq!(res.backdrop, EffectiveBackdrop::Opaque);
         assert!(!res.root_transparent);
-        assert_eq!(res.override_reason.as_deref(), Some("os-build-below-22621"));
+        assert_eq!(
+            res.override_reason,
+            Some(MaterialOverrideReason::OsBuildBelowWin11)
+        );
         assert_eq!(
             supported_backdrops(Some(19045)),
             &[BackdropPreference::Solid]

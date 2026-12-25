@@ -1,8 +1,9 @@
 //! Documented Windows OS capability queries and DWM attribute synchronization (`gpui-windows.md`).
 
-use crate::material::OsCapabilities;
+use crate::material::{EffectiveBackdrop, OsCapabilities};
 
-/// Queries real OS capabilities (Windows build via `RtlGetVersion`, High Contrast, Reduced Motion).
+/// Queries real OS capabilities (Windows build via `RtlGetVersion`, High Contrast, System
+/// Transparency via `Personalize\EnableTransparency`, and Reduced Motion via `SPI_GETCLIENTAREAANIMATION`).
 ///
 /// `system_dark_mode` can be seeded or overridden by GPUI's `WindowAppearance` observer.
 pub fn query_os_capabilities(system_dark_mode: bool) -> OsCapabilities {
@@ -32,7 +33,7 @@ pub fn query_os_capabilities(system_dark_mode: bool) -> OsCapabilities {
 ///
 /// Must be called unconditionally at four lifecycle moments:
 /// 1. Before the first frame
-/// 2. On every system appearance callback
+/// 2. On every system appearance callback (including deferred post-GPUI re-sync)
 /// 3. On every window activation
 /// 4. On every theme/material settings change
 pub fn sync_dwm_dark_mode(hwnd: isize, is_dark: bool) -> Result<(), i32> {
@@ -58,6 +59,71 @@ pub fn sync_dwm_dark_mode(hwnd: isize, is_dark: bool) -> Result<(), i32> {
     {
         let _ = (hwnd, is_dark);
         Ok(())
+    }
+}
+
+/// Verifies that DWM composition is active and that the requested Windows 11 system backdrop
+/// (`Mica`, `MicaAlt`, or `Acrylic`) was actually accepted on `hwnd` (`TKR-07`).
+///
+/// `gpui-fast-windows` logs and discards `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` errors,
+/// so querying `DwmIsCompositionEnabled` and `DwmGetWindowAttribute` lets Mosaic deterministically
+/// detect runtime backdrop failures and fall back to opaque `Solid` tokens.
+pub fn verify_dwm_backdrop(hwnd: isize, expected: EffectiveBackdrop) -> Result<(), String> {
+    if expected == EffectiveBackdrop::Opaque {
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+            DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute, DwmIsCompositionEnabled,
+        };
+
+        let mut composition_enabled: i32 = 0;
+        // SAFETY: `composition_enabled` is a valid 4-byte BOOL output buffer.
+        let comp_hr = unsafe { DwmIsCompositionEnabled(&raw mut composition_enabled) };
+        if comp_hr != 0 || composition_enabled == 0 {
+            return Err(format!(
+                "DwmIsCompositionEnabled disabled (HRESULT=0x{comp_hr:08x}, enabled={composition_enabled})"
+            ));
+        }
+
+        let expected_type = match expected {
+            EffectiveBackdrop::Mica => DWMSBT_MAINWINDOW,
+            EffectiveBackdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
+            EffectiveBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+            EffectiveBackdrop::Opaque => return Ok(()),
+        };
+
+        let mut actual_type: i32 = 0;
+        // SAFETY: `hwnd` is a live window handle; `actual_type` matches `DWM_SYSTEMBACKDROP_TYPE`.
+        let attr_hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd as *mut c_void,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&raw mut actual_type).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if attr_hr != 0 {
+            return Err(format!(
+                "DwmGetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) HRESULT=0x{attr_hr:08x}"
+            ));
+        }
+        if actual_type != expected_type {
+            return Err(format!(
+                "DWMWA_SYSTEMBACKDROP_TYPE mismatch (expected={expected_type}, actual={actual_type})"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err("non-Windows host cannot apply DWM system backdrop".to_owned())
     }
 }
 
@@ -90,14 +156,6 @@ pub fn restore_dwm_default_corners(hwnd: isize) -> Result<(), i32> {
 
 #[cfg(windows)]
 fn query_windows_build_number() -> Option<u32> {
-    // Debug-only override for testing Win10 fallback (`gpui-windows.md` §1); release ignores it.
-    if cfg!(debug_assertions)
-        && let Ok(val) = std::env::var("MOSAIC_DEBUG_WIN_BUILD")
-        && let Ok(parsed) = val.trim().parse::<u32>()
-    {
-        return Some(parsed);
-    }
-
     #[repr(C)]
     struct RtlOsVersionInfoW {
         dw_os_version_info_size: u32,
@@ -173,17 +231,40 @@ fn query_reduce_motion() -> bool {
     ok != 0 && enabled == 0
 }
 
+/// Reads Windows Settings -> Personalization -> Colors -> Transparency effects
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`).
 #[cfg(windows)]
 fn query_system_transparency() -> bool {
-    // Debug-only override for testing reduced-transparency fallback without altering host settings.
-    if cfg!(debug_assertions)
-        && let Ok(val) = std::env::var("MOSAIC_DEBUG_SYSTEM_TRANSPARENCY")
-    {
-        return !matches!(val.trim(), "0" | "false" | "off");
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    // Default true; full WinRT `UISettings.AdvancedEffectsEnabled` integration can narrow this
-    // when transparency is turned off at the OS level.
-    true
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_wide("EnableTransparency");
+    let mut data: u32 = 1;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+
+    // SAFETY: Null-terminated UTF-16 pointers and 4-byte output buffer remain valid for the call.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast::<c_void>(),
+            &raw mut data_len,
+        )
+    };
+    if status == 0 {
+        data != 0
+    } else {
+        // Key absent on fresh profiles means OS default (transparency enabled).
+        true
+    }
 }
 
 #[cfg(test)]

@@ -2,11 +2,13 @@
 //! (`DESIGN.md` & `#2`):
 //! 1. Zero `FontWeight::MEDIUM` (Windows DirectWrite two-weight rule: 400 + 600 only).
 //! 2. Zero raw colour literals outside `crates/mosaic-core/src/theme.rs` (only `transparent_black()`
-//!    in `crates/mosaic-app/src/root_plugin.rs` is exempt).
+//!    in `crates/mosaic-app/src/root_plugin.rs` is exempt; `theme_bridge.rs` is the sole projection
+//!    site constructing `Hsla` from `RgbaColor::to_hsla()`).
 //! 3. Zero `.dropdown_menu(` usage (use flat opaque `.shadow_none()` `Popover` instead).
 //! 4. Zero unguarded `Tooltip::new(` calls.
 //! 5. Zero `.cached(` in `crates/mosaic-app/src/title_bar.rs` (breaks Windows 11 Snap Layouts).
-//! 6. Zero `PointerEvents::None` inside `.style_when(` in `crates/mosaic-nsh/src/`.
+//! 6. Zero `PointerEvents::None` inside `.style_when(` in `crates/mosaic-nsh/src/` (UTF-8 safe).
+//! 7. Zero `.cursor_pointer()` on desktop command buttons in `title_bar.rs` / `settings_popover.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,6 +68,20 @@ fn contains_hex_color_literal(line: &str) -> bool {
     false
 }
 
+/// UTF-8 safe check for `PointerEvents::None` inside `.style_when(...)` (never slices mid-char).
+fn has_style_when_pointer_events_none(source: &str) -> bool {
+    let mut rest = source;
+    while let Some(pos) = rest.find(".style_when(") {
+        let after = &rest[pos..];
+        let window: String = after.chars().take(240).collect();
+        if window.contains("PointerEvents::None") {
+            return true;
+        }
+        rest = &after[".style_when(".len()..];
+    }
+    false
+}
+
 fn relative_unix(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -96,8 +112,10 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
         let lines = production_lines(&content);
 
         let is_theme_source = rel == "crates/mosaic-core/src/theme.rs";
+        let is_theme_bridge = rel == "crates/mosaic-app/src/theme_bridge.rs";
         let is_root_plugin = rel == "crates/mosaic-app/src/root_plugin.rs";
         let is_title_bar = rel == "crates/mosaic-app/src/title_bar.rs";
+        let is_settings_popover = rel == "crates/mosaic-app/src/settings_popover.rs";
         let is_nsh_crate = rel.starts_with("crates/mosaic-nsh/src/");
 
         for (line_no, code) in &lines {
@@ -109,8 +127,12 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
             // 2. No raw colour literals outside `mosaic-core/src/theme.rs`
             if !is_theme_source {
                 for pattern in [
-                    "RgbaColor::from_hex",
-                    "RgbaColor::new",
+                    "RgbaColor::solid(",
+                    "RgbaColor::rgba(",
+                    "AdaptiveColor::new(",
+                    "AdaptiveColor::rgb(",
+                    "gpui_kit::black(",
+                    "gpui_kit::white(",
                     "gpui_kit::rgb(",
                     "gpui_kit::rgba(",
                     "gpui_kit::hsla(",
@@ -126,6 +148,11 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
                             "{rel}:{line_no}: raw colour literal `{pattern}` outside mosaic-core/src/theme.rs"
                         ));
                     }
+                }
+                if !is_theme_bridge && code.contains("Hsla {") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: direct `Hsla {{` construction outside theme_bridge.rs"
+                    ));
                 }
                 if contains_hex_color_literal(code) {
                     violations.push(format!(
@@ -159,6 +186,13 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
                     "{rel}:{line_no}: forbidden `.cached(` in title_bar.rs"
                 ));
             }
+
+            // 7. Desktop anti-Web-inertia (`DA15`): no hand cursor on desktop command buttons
+            if (is_title_bar || is_settings_popover) && code.contains(".cursor_pointer(") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden `.cursor_pointer(` on desktop command control"
+                ));
+            }
         }
 
         // 6. Ban `PointerEvents::None` inside `.style_when(` in `mosaic-nsh`
@@ -168,18 +202,10 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
                 .map(|(_, l)| l.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let mut search_start = 0;
-            while let Some(pos) = joined[search_start..].find(".style_when(") {
-                let abs = search_start + pos;
-                let window_end = (abs + 240).min(joined.len());
-                let snippet = &joined[abs..window_end];
-                if snippet.contains("PointerEvents::None") {
-                    violations.push(format!(
-                        "{rel}: forbidden `PointerEvents::None` inside `.style_when(...)` (NSH footgun)"
-                    ));
-                    break;
-                }
-                search_start = abs + ".style_when(".len();
+            if has_style_when_pointer_events_none(&joined) {
+                violations.push(format!(
+                    "{rel}: forbidden `PointerEvents::None` inside `.style_when(...)` (NSH footgun)"
+                ));
             }
         }
     }
@@ -189,4 +215,13 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
         "Design Atlas style guard failed:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn style_when_guard_handles_multibyte_chinese_text_without_panicking() {
+    let safe_chinese = "view().child(text(\"支持 JPG、PNG、WebP、BMP、PDF；导出到新文件\")).style_when(active, |s| s.opacity(0.5))";
+    assert!(!has_style_when_pointer_events_none(safe_chinese));
+
+    let bad_chinese = "view().child(text(\"支持中文标题\")).style_when(disabled, |s| s.pointer_events(PointerEvents::None))";
+    assert!(has_style_when_pointer_events_none(bad_chinese));
 }

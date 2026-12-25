@@ -44,10 +44,25 @@ pub fn to_nsh_appearance(appearance: ResolvedAppearance) -> NshAppearance {
     }
 }
 
+/// Formats an explicit comma-separated UI font stack (`ui_font, cjk_1, cjk_2, ...`) so
+/// `nsh-platform-gpui`'s `GpuiTextEngine` installs Simplified Chinese `FontFallbacks` explicitly.
+pub fn build_nsh_sans_stack(ui_font: &str, cjk_fallbacks: &[String]) -> String {
+    let mut stack = vec![ui_font.to_owned()];
+    for fb in cjk_fallbacks {
+        if !stack
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fb))
+        {
+            stack.push(fb.clone());
+        }
+    }
+    stack.join(", ")
+}
+
 /// Installs the resolved `style:native-glass (terracotta)` tokens into GPUI Kit's global `Theme`.
 ///
 /// Mode switching happens first so `Theme::edit`'s mode reload never overwrites custom tokens,
-/// followed by `apply_semantic_tokens`, `theme.shadow = false`, and opaque popover overrides.
+/// followed by `apply_semantic_tokens`, `theme.shadow = false`, `selection`, and opaque popover overrides.
 pub fn apply_to_gpui_theme(
     resolved: &ResolvedMaterial,
     ui_font: &str,
@@ -97,6 +112,8 @@ pub fn apply_to_gpui_theme(
 
         theme.apply_semantic_tokens(&sem);
         theme.shadow = false;
+        // `apply_semantic_tokens` does not copy `colors.selection` into `theme.colors.selection`.
+        theme.colors.selection = to_gpui_hsla(t.selection);
         theme.colors.title_bar = to_gpui_hsla(t.bar_bg);
         theme.colors.title_bar_border = to_gpui_hsla(t.divider);
         theme.colors.popover = to_gpui_hsla(t.flyout_bg);
@@ -105,8 +122,13 @@ pub fn apply_to_gpui_theme(
 }
 
 /// Projects `ThemeTokens` into an `nsh_platform_gpui::Theme` so every Embedded NSH Surface
-/// renders channel-for-channel identical colours, radii, and fonts to the GPUI Kit host.
-pub fn to_nsh_theme(tokens: ThemeTokens, ui_font: &str, mono_font: &str) -> NshTheme {
+/// renders channel-for-channel identical colours, radii, and explicit CJK font fallback stack.
+pub fn to_nsh_theme(
+    tokens: ThemeTokens,
+    ui_font: &str,
+    cjk_fallbacks: &[String],
+    mono_font: &str,
+) -> NshTheme {
     let mut nsh = NshTheme::default();
     let card = tokens.card_bg.over(tokens.window_bg);
     let tile = tokens.tile_bg.over(tokens.window_bg);
@@ -146,18 +168,20 @@ pub fn to_nsh_theme(tokens: ThemeTokens, ui_font: &str, mono_font: &str) -> NshT
         nsh.set_color(name, AdaptiveColor::from(to_nsh_hsla(c)));
     }
     nsh.set_number("radius", RADIUS_CONTROL);
-    nsh.set_font(nsh_core::element::FONT_SANS, ui_font.to_owned());
+    let sans_stack = build_nsh_sans_stack(ui_font, cjk_fallbacks);
+    nsh.set_font(nsh_core::element::FONT_SANS, sans_stack);
     nsh.set_font(nsh_core::element::FONT_MONO, mono_font.to_owned());
     nsh
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{to_gpui_hsla, to_nsh_hsla, to_nsh_theme};
-    use mosaic_core::theme::{ThemeTokens, UI_FONT_CANDIDATES};
+    use super::{build_nsh_sans_stack, to_gpui_hsla, to_nsh_hsla, to_nsh_theme};
+    use mosaic_core::theme::{CJK_FONT_FALLBACKS, ThemeTokens, UI_FONT_CANDIDATES};
 
     #[test]
     fn gpui_and_nsh_hsla_channels_match_identically_across_all_six_groups() {
+        let cjk: Vec<String> = CJK_FONT_FALLBACKS.iter().map(|s| (*s).to_owned()).collect();
         for tokens in [
             ThemeTokens::light(),
             ThemeTokens::dark(),
@@ -184,11 +208,25 @@ mod tests {
                 assert!((g.a - n.a).abs() < 1e-6);
             }
 
-            let nsh = to_nsh_theme(tokens, UI_FONT_CANDIDATES[0], "Consolas");
+            let nsh = to_nsh_theme(tokens, UI_FONT_CANDIDATES[0], &cjk, "Consolas");
             assert_eq!(nsh.primary.light, to_nsh_hsla(tokens.accent));
             assert_eq!(nsh.foreground.light, to_nsh_hsla(tokens.ink));
             assert_eq!(nsh.background.light, to_nsh_hsla(tokens.canvas_bg));
             assert_eq!(nsh.popover.light, to_nsh_hsla(tokens.flyout_bg));
         }
+    }
+
+    #[test]
+    fn nsh_sans_stack_preserves_simplified_chinese_fallback_order() {
+        let cjk: Vec<String> = CJK_FONT_FALLBACKS.iter().map(|s| (*s).to_owned()).collect();
+        let stack = build_nsh_sans_stack("Segoe UI Variable Text", &cjk);
+        let yahei = stack
+            .find("Microsoft YaHei UI")
+            .expect("Microsoft YaHei UI present in NSH sans stack");
+        let yugothic = stack
+            .find("Yu Gothic UI")
+            .expect("Yu Gothic UI present in NSH sans stack");
+        assert!(yahei < yugothic);
+        assert!(stack.starts_with("Segoe UI Variable Text, Microsoft YaHei UI"));
     }
 }

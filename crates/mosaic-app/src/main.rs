@@ -4,17 +4,23 @@
 
 mod pixel_mark;
 mod root_plugin;
+mod settings_popover;
 mod shell;
 mod theme_bridge;
 mod title_bar;
 
 use gpui_kit::{
     AppContext as _, Bounds, Font, Pixels, Size, TaskExt as _, TextSystem, TitlebarOptions,
-    WindowBounds, WindowOptions, base::LayoutDirection, base::Root, px, size,
+    WindowBounds, WindowOptions,
+    base::{LayoutDirection, Root},
+    px, size,
 };
 use mosaic_core::{
     material::{BackdropPreference, MaterialInput, resolve_material},
-    theme::{MONO_FONT_CANDIDATES, ThemeMode, UI_FONT_CANDIDATES},
+    theme::{
+        CJK_FONT_FALLBACKS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
+        MIN_WINDOW_WIDTH, MONO_FONT_CANDIDATES, ThemeMode, UI_FONT_CANDIDATES,
+    },
     windows_os::query_os_capabilities,
 };
 
@@ -23,23 +29,15 @@ use crate::{
     shell::{MosaicShell, to_gpui_background_appearance},
 };
 
-/// Desired minimum window dimensions (`DESIGN.md` & `#2`).
-const DESIRED_MIN_WIDTH: f32 = 900.0;
-const DESIRED_MIN_HEIGHT: f32 = 600.0;
-
-/// Desired initial window dimensions.
-const DESIRED_INIT_WIDTH: f32 = 1280.0;
-const DESIRED_INIT_HEIGHT: f32 = 800.0;
-
 /// Clamps `900×600` minimum window bounds against the primary display's visible work area
 /// (`gpui-windows.md` §1) so small or high-DPI monitors never trap the window off-screen.
 pub fn resolve_window_min_size(visible_bounds: Option<Bounds<Pixels>>) -> Size<Pixels> {
-    clamp_size_to_visible(DESIRED_MIN_WIDTH, DESIRED_MIN_HEIGHT, visible_bounds)
+    clamp_size_to_visible(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, visible_bounds)
 }
 
 /// Clamps `1280×800` initial window bounds against the primary display's visible work area.
 pub fn resolve_initial_window_size(visible_bounds: Option<Bounds<Pixels>>) -> Size<Pixels> {
-    clamp_size_to_visible(DESIRED_INIT_WIDTH, DESIRED_INIT_HEIGHT, visible_bounds)
+    clamp_size_to_visible(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, visible_bounds)
 }
 
 fn clamp_size_to_visible(
@@ -60,19 +58,22 @@ fn clamp_size_to_visible(
     }
 }
 
-/// Verifies font installation via `resolve_font` + `get_font_for_id` (`gpui-windows.md` §5),
-/// ensuring we detect whether DirectWrite loaded the requested family directly rather than
-/// silently substituting an unrelated fallback.
+/// Verifies whether a single font family resolves directly via DirectWrite (`resolve_font` +
+/// `get_font_for_id`, `gpui-windows.md` §5) rather than silently substituting an unrelated fallback.
+fn is_font_directly_installed(candidate: &str, text_system: &TextSystem) -> bool {
+    let query = Font {
+        family: candidate.to_owned().into(),
+        ..Font::default()
+    };
+    let font_id = text_system.resolve_font(&query);
+    text_system
+        .get_font_for_id(font_id)
+        .is_some_and(|resolved| resolved.family.eq_ignore_ascii_case(candidate))
+}
+
 fn probe_installed_font(candidates: &[&str], text_system: &TextSystem) -> (String, bool) {
     for &candidate in candidates {
-        let query = Font {
-            family: candidate.to_owned().into(),
-            ..Font::default()
-        };
-        let font_id = text_system.resolve_font(&query);
-        if let Some(resolved) = text_system.get_font_for_id(font_id)
-            && resolved.family.eq_ignore_ascii_case(candidate)
-        {
+        if is_font_directly_installed(candidate, text_system) {
             return (candidate.to_owned(), true);
         }
     }
@@ -80,11 +81,27 @@ fn probe_installed_font(candidates: &[&str], text_system: &TextSystem) -> (Strin
     (fallback, false)
 }
 
+/// Filters `CJK_FONT_FALLBACKS` against DirectWrite installation checks while preserving
+/// Simplified Chinese (`Microsoft YaHei UI`) priority before Japanese/Korean fallbacks.
+fn probe_cjk_fallbacks(candidates: &[&str], text_system: &TextSystem) -> (Vec<String>, bool) {
+    let verified: Vec<String> = candidates
+        .iter()
+        .copied()
+        .filter(|candidate| is_font_directly_installed(candidate, text_system))
+        .map(str::to_owned)
+        .collect();
+    if verified.is_empty() {
+        (candidates.iter().map(|s| (*s).to_owned()).collect(), false)
+    } else {
+        (verified, true)
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    // Register `nsh/base` UI set for pure-Rust embedded NSH surfaces (QuickJS disabled).
-    nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry()]);
+    // Register shared `mosaic_nsh` UI sets for pure-Rust embedded NSH surfaces (QuickJS disabled).
+    nsh_platform_gpui::set_ui_sets(mosaic_nsh::ui_sets());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -95,12 +112,20 @@ fn main() {
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
 
             let (ui_font, ui_direct) = probe_installed_font(UI_FONT_CANDIDATES, cx.text_system());
+            let (cjk_fallbacks, cjk_direct) =
+                probe_cjk_fallbacks(CJK_FONT_FALLBACKS, cx.text_system());
             let (mono_font, mono_direct) =
                 probe_installed_font(MONO_FONT_CANDIDATES, cx.text_system());
+            let primary_cjk = cjk_fallbacks
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Microsoft YaHei UI");
             let font_probe_summary = format!(
-                "字体: {} ({}) / {} ({})",
+                "字体: {} ({}) + {} ({}) / {} ({})",
                 ui_font,
                 if ui_direct { "DirectWrite" } else { "回退" },
+                primary_cjk,
+                if cjk_direct { "DirectWrite" } else { "回退" },
                 mono_font,
                 if mono_direct { "DirectWrite" } else { "回退" },
             );
@@ -116,7 +141,10 @@ fn main() {
                 runtime_backdrop_error: None,
                 os: initial_os,
             });
-            cx.set_global(ActiveMaterialGlobal(initial_resolved.clone()));
+            cx.set_global(ActiveMaterialGlobal {
+                resolved: initial_resolved.clone(),
+                cjk_fallbacks: cjk_fallbacks.clone(),
+            });
 
             let visible_bounds = cx.primary_display().map(|d| d.visible_bounds());
             let min_size = resolve_window_min_size(visible_bounds);
@@ -138,7 +166,16 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| MosaicShell::new(ui_font, mono_font, font_probe_summary, window, cx))
+                cx.new(|cx| {
+                    MosaicShell::new(
+                        ui_font,
+                        cjk_fallbacks,
+                        mono_font,
+                        font_probe_summary,
+                        window,
+                        cx,
+                    )
+                })
             })
             .detach_and_log_err(cx);
 

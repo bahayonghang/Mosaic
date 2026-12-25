@@ -16,7 +16,6 @@ mosaic-nsh.workspace = true
 gpui-kit.workspace = true
 nsh-platform-gpui.workspace = true
 nsh-core.workspace = true
-nsh-base.workspace = true
 log.workspace = true
 env_logger.workspace = true
 

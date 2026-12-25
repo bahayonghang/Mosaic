@@ -3730,7 +3730,6 @@ dependencies = [
  "log",
  "mosaic-core",
  "mosaic-nsh",
- "nsh-base",
  "nsh-core",
  "nsh-platform-gpui",
  "raw-window-handle",

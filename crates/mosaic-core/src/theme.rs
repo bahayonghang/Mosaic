@@ -51,13 +51,19 @@ pub const MONO_FONT_CANDIDATES: &[&str] = &["Cascadia Mono", "Cascadia Code", "C
 /// Explicit locale-grouped CJK fallback chain placing Simplified Chinese (`Microsoft YaHei UI`)
 /// ahead of Japanese fallback faces (`Yu Gothic UI`, `Meiryo`).
 pub const CJK_FONT_FALLBACKS: &[&str] = &[
-    "Segoe UI Variable Text",
-    "Segoe UI",
     "Microsoft YaHei UI",
     "Microsoft YaHei",
     "Yu Gothic UI",
     "Meiryo",
     "Segoe UI Symbol",
+];
+
+/// Mosaic's canonical 4×4 `PixelMark` opacity grid (`None` = terracotta accent core).
+pub const PIXEL_MARK_TILES: [[Option<f32>; 4]; 4] = [
+    [Some(0.18), Some(0.32), Some(0.12), Some(0.26)],
+    [Some(0.40), None, None, Some(0.20)],
+    [Some(0.14), None, None, Some(0.36)],
+    [Some(0.30), Some(0.10), Some(0.24), Some(0.16)],
 ];
 
 /// User-selected theme mode (`DESIGN.md` & `ADR-0003`).
@@ -305,7 +311,7 @@ impl ThemeTokens {
             selection: RgbaColor::solid(0xEEE3DE),
             border: RgbaColor::solid(0xE0E0E0),
             divider: RgbaColor::solid(0xE4E4E4),
-            control_edge: RgbaColor::solid(0x747474),
+            control_edge: RgbaColor::solid(0x757575),
             ink: RgbaColor::solid(0x1A1A1A),
             muted: RgbaColor::solid(0x595959),
             accent: RgbaColor::solid(0x9E3E14),
@@ -349,8 +355,8 @@ impl ThemeTokens {
         Self::oled()
     }
 
-    /// Returns all surface colours for opacity verification.
-    pub fn all_surfaces(self) -> [(&'static str, RgbaColor); 10] {
+    /// Returns every token role for exhaustive opacity verification on OLED/Opaque groups.
+    pub fn all_tokens(self) -> [(&'static str, RgbaColor); 20] {
         [
             ("window_bg", self.window_bg),
             ("content_bg", self.content_bg),
@@ -360,8 +366,18 @@ impl ThemeTokens {
             ("hover", self.hover),
             ("pressed", self.pressed),
             ("selection", self.selection),
+            ("border", self.border),
+            ("divider", self.divider),
+            ("control_edge", self.control_edge),
+            ("ink", self.ink),
+            ("muted", self.muted),
+            ("accent", self.accent),
+            ("accent_text", self.accent_text),
+            ("on_accent", self.on_accent),
+            ("danger", self.danger),
             ("canvas_bg", self.canvas_bg),
             ("flyout_bg", self.flyout_bg),
+            ("flyout_border", self.flyout_border),
         ]
     }
 }
@@ -382,17 +398,13 @@ mod tests {
         );
 
         if require_all_opaque {
-            for (role, color) in t.all_surfaces() {
+            for (role, color) in t.all_tokens() {
                 assert!(
                     (color.a - 1.0).abs() < f32::EPSILON,
-                    "{name}: opaque group surface `{role}` had alpha {}",
+                    "{name}: opaque group token `{role}` had alpha {}",
                     color.a
                 );
             }
-            assert!(
-                (t.control_edge.a - 1.0).abs() < f32::EPSILON,
-                "{name}: opaque control_edge must be alpha 1.0"
-            );
         }
 
         let painted_surfaces = [
@@ -404,10 +416,11 @@ mod tests {
             ("hover", t.hover.over(t.window_bg)),
             ("pressed", t.pressed.over(t.window_bg)),
             ("selection", t.selection.over(t.window_bg)),
+            ("canvas_bg", t.canvas_bg),
             ("flyout_bg", t.flyout_bg),
         ];
 
-        // Normal text roles >= 4.5:1 across all painted surfaces.
+        // Normal text roles >= 4.5:1 across all painted surfaces including canvas_bg.
         for (surf_name, bg) in painted_surfaces {
             for (fg_name, fg) in [
                 ("ink", t.ink),
@@ -422,13 +435,14 @@ mod tests {
             }
         }
 
-        // Danger text on primary surfaces >= 4.5:1.
+        // Danger text on primary surfaces + canvas_bg >= 4.5:1.
         for (surf_name, bg) in [
             ("window_bg", t.window_bg),
             ("content_bg", t.content_bg.over(t.window_bg)),
             ("tile_bg", t.tile_bg.over(t.window_bg)),
             ("card_bg", t.card_bg.over(t.window_bg)),
             ("bar_bg", t.bar_bg.over(t.window_bg)),
+            ("canvas_bg", t.canvas_bg),
             ("flyout_bg", t.flyout_bg),
         ] {
             let ratio = t.danger.over(bg).contrast_ratio(bg);
@@ -445,13 +459,16 @@ mod tests {
             "{name}: on_accent on accent contrast {on_accent_ratio:.2} < 4.5"
         );
 
-        // control_edge and accent focus ring >= 3.0:1 across interactive surfaces.
+        // control_edge and accent focus ring >= 3.0:1 across all interactive surfaces (incl. hover, pressed, canvas_bg).
         for (surf_name, bg) in [
             ("window_bg", t.window_bg),
             ("content_bg", t.content_bg.over(t.window_bg)),
             ("tile_bg", t.tile_bg.over(t.window_bg)),
             ("card_bg", t.card_bg.over(t.window_bg)),
             ("bar_bg", t.bar_bg.over(t.window_bg)),
+            ("hover", t.hover.over(t.window_bg)),
+            ("pressed", t.pressed.over(t.window_bg)),
+            ("canvas_bg", t.canvas_bg),
             ("flyout_bg", t.flyout_bg),
         ] {
             let edge_ratio = t.control_edge.over(bg).contrast_ratio(bg);
