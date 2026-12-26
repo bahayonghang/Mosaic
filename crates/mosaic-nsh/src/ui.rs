@@ -913,9 +913,9 @@ pub fn ui_pixel_mark_lg() -> View {
     grid
 }
 
-/// Sidebar container pane binding `theme().sidebar` and `1px` right divider (`FolderTreeSurface`).
-pub fn ui_sidebar_container() -> View {
-    view()
+/// One scroll region keeps the rows reachable even if the wrapped header fills the pane.
+pub fn ui_sidebar_container() -> Scroll {
+    scroll()
         .flex_1()
         .w_full()
         .h_full()
@@ -925,7 +925,7 @@ pub fn ui_sidebar_container() -> View {
         .border_color(move || theme().sidebar_border)
 }
 
-/// Keep the header outside the scroll region; wrap controls rather than shrinking labels.
+/// Wrap folder actions rather than shrinking labels.
 pub fn ui_sidebar_header() -> View {
     view()
         .w_full()

@@ -318,6 +318,66 @@ fn larger_rendered_names_keep_a_full_line_and_a_separate_remove_target() {
     }
 }
 
+#[test]
+fn short_tree_can_scroll_from_folder_commands_to_a_document_during_export() {
+    use crate::folder_tree::{
+        FOLDER_TREE_ACTION_CHANNEL, FOLDER_TREE_STATE_EVENT, FolderTreeSurface,
+        FolderTreeSurfaceState,
+    };
+    use mosaic_core::workspace::{DocumentKind, ImportDocumentInput, Workspace};
+
+    let mut workspace = Workspace::new();
+    workspace.import_batch(vec![
+        ImportDocumentInput::from_path(r"D:\group\example.pdf", DocumentKind::Pdf)
+            .with_folder(r"D:\group", vec![]),
+    ]);
+    let state = FolderTreeSurfaceState::from_workspace_with_export_busy(&workspace, true);
+    assert!(state.tree.has_folders);
+    let snapshot = serde_json::to_value(state).unwrap();
+    // Remaining height below the title strip and multi-line PDF export status.
+    for (width, height) in [(240., 240.), (180., 180.)] {
+        let (mut app, _) = mount_with_engine(
+            FullEmText,
+            Root::of::<FolderTreeSurface>(),
+            FOLDER_TREE_ACTION_CHANNEL,
+            width,
+            3.,
+        );
+        app.host_event(FOLDER_TREE_STATE_EVENT, &snapshot);
+        let batch = app.commit().unwrap();
+        let row = control(&batch, "example.pdf").expect("expanded PDF row");
+        let window = Size::new(Points(width), Points(height));
+        app.set_viewport(window);
+        apply_font_scale(&mut app, window, 3.);
+        let update = app.commit().unwrap();
+        let (scroller, content) = update
+            .items
+            .iter()
+            .chain(&batch.items)
+            .find_map(|item| match item {
+                MountItem::ScrollContent { id, size } => Some((*id, *size)),
+                _ => None,
+            })
+            .unwrap();
+        let viewport = app.measure(scroller).unwrap().frame.size.height;
+        assert!(
+            viewport >= app.measure(row).unwrap().frame.size.height,
+            "{width}: {viewport:?}"
+        );
+        app.set_scroll_offset(
+            scroller,
+            nsh_core::Point::new(Points(0.), content.height - viewport),
+            0,
+        );
+        app.commit();
+        let rect = app.measure(row).unwrap();
+        assert!(
+            rect.page.y.0 >= 0. && rect.page.y + rect.frame.size.height <= window.height,
+            "{rect:?}"
+        );
+    }
+}
+
 // ApproxTextEngine budgets 0.55 em even for Chinese. Model full-em advances
 // without changing the mounted font sizes, line heights or viewport.
 struct FullEmText;

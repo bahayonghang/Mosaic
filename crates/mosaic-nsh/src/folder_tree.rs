@@ -315,15 +315,13 @@ pub fn FolderTreeSurface() -> impl IntoElement {
                     ))
                 })),
         )
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(
-            view().w_full().flex_col().p(px(SPACE_XS)).child(each(
-                rows,
-                |row| row.row_key.clone(),
-                move |row_sig, _index| {
-                    dynamic(move || render_tree_row(row_sig.get(), state.get().export_busy))
-                },
-            )),
-        ))
+        .child(view().w_full().flex_col().p(px(SPACE_XS)).child(each(
+            rows,
+            |row| row.row_key.clone(),
+            move |row_sig, _index| {
+                dynamic(move || render_tree_row(row_sig.get(), state.get().export_busy))
+            },
+        )))
 }
 
 #[cfg(test)]
