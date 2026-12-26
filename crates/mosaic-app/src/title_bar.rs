@@ -2,9 +2,9 @@
 //! Settings/About trigger, and `46×32` native Windows 11 Snap Layouts controls.
 
 use gpui_kit::{
-    AnyElement, ClickEvent, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    WindowControlArea,
+    AnyElement, ClickEvent, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, WindowControlArea,
     component::{Icon, IconName, Sizable as _},
     div,
     prelude::FluentBuilder as _,
@@ -20,7 +20,7 @@ use mosaic_core::{
 
 use crate::{
     pixel_mark::pixel_mark_sm, settings_popover::render_settings_popover, shell::MosaicShell,
-    theme_bridge::to_gpui_hsla,
+    sidebar_host::render_sidebar_chrome_toggle, theme_bridge::to_gpui_hsla,
 };
 
 /// Snapshot of shell state needed to paint the uncached `32px` title bar.
@@ -29,6 +29,10 @@ pub struct TitleBarProps<'a> {
     pub material: &'a MaterialInput,
     pub resolved: &'a ResolvedMaterial,
     pub font_probe_summary: &'a str,
+    pub settings_trigger_focus: FocusHandle,
+    pub has_open_documents: bool,
+    pub sidebar_collapsed: bool,
+    pub active_doc_title: Option<(&'a str, bool)>,
 }
 
 fn appearance_label(appearance: ResolvedAppearance) -> &'static str {
@@ -104,6 +108,59 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyEle
                         .child(badge_text),
                 ),
         )
+        .when(props.has_open_documents, |this| {
+            let shell_sidebar = props.shell.clone();
+            this.child(
+                div()
+                    .h_full()
+                    .px_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(render_sidebar_chrome_toggle(
+                        props.sidebar_collapsed,
+                        &tokens,
+                        move |_, cx| {
+                            let _ = shell_sidebar.update(cx, |s, cx| s.toggle_sidebar(cx));
+                        },
+                    )),
+            )
+        })
+        .when_some(
+            props.active_doc_title,
+            |this, (doc_title, is_unexported)| {
+                this.child(
+                    div()
+                        .id("titlebar-active-doc")
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .window_control_area(WindowControlArea::Drag)
+                        .when(is_unexported, |row| {
+                            row.child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(to_gpui_hsla(tokens.accent)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .max_w(px(280.0))
+                                .truncate()
+                                .text_size(px(META_PX))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_hsla(tokens.ink))
+                                .child(doc_title.to_owned()),
+                        ),
+                )
+            },
+        )
         .child(
             // Continuous drag region
             div()
@@ -120,8 +177,10 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyEle
                 }),
         )
         .child(
-            // Persistent always-reachable Settings & About trigger
+            // Persistent always-reachable Settings & About trigger with tracked focus handle
             div()
+                .id("titlebar-settings-trigger-slot")
+                .track_focus(&props.settings_trigger_focus)
                 .h_full()
                 .px_1()
                 .flex()

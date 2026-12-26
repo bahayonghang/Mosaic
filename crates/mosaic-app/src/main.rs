@@ -19,10 +19,11 @@ use gpui_kit::{
     px, size,
 };
 use mosaic_core::{
-    material::{BackdropPreference, MaterialInput, resolve_material},
+    material::{MaterialInput, resolve_material},
+    settings::load_settings,
     theme::{
         CJK_FONT_FALLBACKS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
-        MIN_WINDOW_WIDTH, MONO_FONT_CANDIDATES, ThemeMode, UI_FONT_CANDIDATES,
+        MIN_WINDOW_WIDTH, MONO_FONT_CANDIDATES, UI_FONT_CANDIDATES,
     },
     windows_os::query_os_capabilities,
 };
@@ -134,13 +135,14 @@ fn main() {
             );
             log::info!("{font_probe_summary}");
 
-            // Seed OS capability + R1 material state before the first window frame
+            // Seed OS capability + persisted settings + R1 material state before first frame
             let initial_os = query_os_capabilities(false);
+            let initial_settings = load_settings(initial_os.windows_build);
             cx.set_reduce_motion(initial_os.reduce_motion);
             let initial_resolved = resolve_material(&MaterialInput {
-                theme: ThemeMode::System,
-                backdrop: BackdropPreference::Mica,
-                in_app_reduce_transparency: false,
+                theme: initial_settings.theme,
+                backdrop: initial_settings.backdrop,
+                in_app_reduce_transparency: initial_settings.reduce_transparency,
                 runtime_backdrop_error: None,
                 os: initial_os,
             });

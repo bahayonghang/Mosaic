@@ -4531,7 +4531,6 @@ name = "mosaic-core"
 version = "0.3.0-alpha.1"
 dependencies = [
  "directories",
- "same-file",
  "serde",
  "serde_json",
  "tempfile",

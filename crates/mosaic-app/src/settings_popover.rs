@@ -83,6 +83,41 @@ pub fn render_settings_popover(
                 .gap_3()
                 .text_color(to_gpui_hsla(tokens.ink));
 
+            // 0. Embedded NSH Settings & About surface launchers
+            let shell_open_settings = shell.clone();
+            let settings_state_entity = cx.entity();
+            let shell_open_about = shell.clone();
+            let about_state_entity = cx.entity();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(section_heading("工作台面板", &tokens))
+                    .child(menu_option_row(
+                        "open-nsh-settings".to_owned(),
+                        "打开完整设置（导出后缀与外观）…",
+                        false,
+                        &tokens,
+                        move |window, cx| {
+                            let _ =
+                                shell_open_settings.update(cx, |s, cx| s.open_settings(window, cx));
+                            settings_state_entity.update(cx, |st, cx| st.dismiss(window, cx));
+                        },
+                    ))
+                    .child(menu_option_row(
+                        "open-nsh-about".to_owned(),
+                        "关于 Mosaic…",
+                        false,
+                        &tokens,
+                        move |window, cx| {
+                            let _ = shell_open_about.update(cx, |s, cx| s.open_about(window, cx));
+                            about_state_entity.update(cx, |st, cx| st.dismiss(window, cx));
+                        },
+                    )),
+            );
+            panel = panel.child(menu_divider(&tokens));
+
             // 1. Theme mode section
             let mut theme_group = div()
                 .flex()
