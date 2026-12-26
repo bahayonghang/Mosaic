@@ -61,6 +61,9 @@ use crate::{
     },
     overlay_guard::{OverlayInputGuard, OverlayKeyHandling},
     root_plugin::ActiveMaterialGlobal,
+    shortcuts::{
+        ShortcutContext, ShortcutDecision, SpacePanState, WorkspaceShortcut, route_key_down,
+    },
     sidebar_host::{SidebarHostState, render_sidebar_container, render_sidebar_resize_handle},
     status_bar::{StatusBarCallbacks, StatusBarProps, render_status_bar},
     theme_bridge::{apply_to_gpui_theme, to_gpui_hsla, to_nsh_appearance, to_nsh_theme},
@@ -150,6 +153,34 @@ impl ImageEditSession {
     fn is_at_default_sizes(&self) -> bool {
         self.sizes == self.default_sizes
     }
+
+    /// Incrementally undoes the most recent **Mosaic Operation** strictly inside its
+    /// **Dirty Region** (never full-page replay) and rebuilds the display-rotated `RenderImage`
+    /// (`#6` AC1).
+    fn undo_incremental(&mut self, rotation_quarter_turns: u8) -> Option<Option<DirtyRect>> {
+        let (w, h) = (self.surface.width(), self.surface.height());
+        let (_op, dirty) = self.redaction.undo(w, h)?;
+        if let Some(rect) = dirty {
+            self.surface
+                .recompute_dirty_rect(rect, self.redaction.ops(), None);
+        }
+        self.rebuild_render_image(rotation_quarter_turns);
+        Some(dirty)
+    }
+
+    /// Incrementally redoes the next undone **Mosaic Operation** strictly inside its
+    /// **Dirty Region** (never full-page replay) and rebuilds the display-rotated `RenderImage`
+    /// (`#6` AC1).
+    fn redo_incremental(&mut self, rotation_quarter_turns: u8) -> Option<Option<DirtyRect>> {
+        let (w, h) = (self.surface.width(), self.surface.height());
+        let (_op, dirty) = self.redaction.redo(w, h)?;
+        if let Some(rect) = dirty {
+            self.surface
+                .recompute_dirty_rect(rect, self.redaction.ops(), None);
+        }
+        self.rebuild_render_image(rotation_quarter_turns);
+        Some(dirty)
+    }
 }
 
 enum DocLoadState {
@@ -199,8 +230,7 @@ pub struct MosaicShell {
     viewport_cache: ViewportSessionCache,
     toolbar_cache: ToolbarSessionCache,
     render_gen: RenderGeneration,
-    space_pressed: bool,
-    is_panning: bool,
+    space_pan: SpacePanState,
     pointer_vp: Option<(f32, f32)>,
     rect_drag_start_vp: Option<(f32, f32)>,
     rect_preview: Option<DirtyRect>,
@@ -212,6 +242,7 @@ pub struct MosaicShell {
     resize_origin_width: f32,
     toast: Option<ImportToast>,
     root_focus: FocusHandle,
+    viewport_focus: FocusHandle,
     empty_state_view: Entity<AppView>,
     folder_tree_view: Entity<AppView>,
     settings_view: Entity<AppView>,
@@ -383,6 +414,9 @@ impl MosaicShell {
         .detach();
 
         let root_focus = cx.focus_handle();
+        let viewport_focus = cx.focus_handle();
+        let toolbar_cache =
+            ToolbarSessionCache::with_focus_handles(cx.focus_handle(), cx.focus_handle());
         let settings_trigger_focus = cx.focus_handle();
         let overlay_guard = OverlayInputGuard::new(settings_trigger_focus);
 
@@ -394,6 +428,20 @@ impl MosaicShell {
                 this.reset_transient_interaction();
             }
             this.refresh_os_and_sync(window, cx, false);
+        });
+        let viewport_for_root_blur = viewport_focus.clone();
+        let sub_root_blur = cx.on_blur(&root_focus, window, move |this, window, cx| {
+            if !viewport_for_root_blur.is_focused(window) && this.space_pan.reset() {
+                this.viewport_cache.reset_pan();
+                cx.notify();
+            }
+        });
+        let root_for_viewport_blur = root_focus.clone();
+        let sub_viewport_blur = cx.on_blur(&viewport_focus, window, move |this, window, cx| {
+            if !root_for_viewport_blur.is_focused(window) && this.space_pan.reset() {
+                this.viewport_cache.reset_pan();
+                cx.notify();
+            }
         });
 
         let mut shell = Self {
@@ -410,10 +458,9 @@ impl MosaicShell {
             active_tool: MosaicTool::Rect,
             viewport: ViewportState::default(),
             viewport_cache: ViewportSessionCache::new(),
-            toolbar_cache: ToolbarSessionCache::new(),
+            toolbar_cache,
             render_gen: RenderGeneration::new(),
-            space_pressed: false,
-            is_panning: false,
+            space_pan: SpacePanState::new(),
             pointer_vp: None,
             rect_drag_start_vp: None,
             rect_preview: None,
@@ -425,22 +472,28 @@ impl MosaicShell {
             resize_origin_width: 0.0,
             toast: None,
             root_focus,
+            viewport_focus,
             empty_state_view,
             folder_tree_view,
             settings_view,
             about_view,
             confirm_dialog_view,
-            _subscriptions: vec![sub_appearance, sub_activation],
+            _subscriptions: vec![
+                sub_appearance,
+                sub_activation,
+                sub_root_blur,
+                sub_viewport_blur,
+            ],
         };
 
+        shell.root_focus.focus(window, cx);
         shell.sync_visual_state(window, cx);
         shell.push_all_surface_states(cx);
         shell
     }
 
     fn reset_transient_interaction(&mut self) {
-        self.space_pressed = false;
-        self.is_panning = false;
+        self.space_pan.reset();
         self.rect_drag_start_vp = None;
         self.rect_preview = None;
         self.active_brush_stroke = None;
@@ -656,6 +709,128 @@ impl MosaicShell {
         }
     }
 
+    /// Incrementally undoes the top **Mosaic Operation** on the active page using only its
+    /// **Dirty Region**, updates document `version` / **Unexported State**, and syncs Folder Tree
+    /// & toolbar enabled states (`#6` AC1).
+    pub fn undo_active_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return false;
+        };
+        let rotation = self
+            .workspace
+            .document(&doc_id)
+            .map(|d| d.rotation_quarter_turns)
+            .unwrap_or(0);
+        let has_ops = {
+            let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) else {
+                return false;
+            };
+            self.rect_drag_start_vp = None;
+            self.rect_preview = None;
+            self.active_brush_stroke = None;
+            self.render_gen.cancel_all();
+            if session.undo_incremental(rotation).is_none() {
+                return false;
+            }
+            session.redaction.has_ops()
+        };
+        if let Some(doc) = self.workspace.document_mut(&doc_id) {
+            doc.set_has_ops(has_ops);
+        }
+        self.push_folder_tree_state(cx);
+        cx.notify();
+        true
+    }
+
+    /// Incrementally redoes the next undone **Mosaic Operation** on the active page using only
+    /// its **Dirty Region**, updates document `version` / **Unexported State**, and syncs Folder
+    /// Tree & toolbar enabled states (`#6` AC1).
+    pub fn redo_active_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return false;
+        };
+        let rotation = self
+            .workspace
+            .document(&doc_id)
+            .map(|d| d.rotation_quarter_turns)
+            .unwrap_or(0);
+        let has_ops = {
+            let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) else {
+                return false;
+            };
+            self.rect_drag_start_vp = None;
+            self.rect_preview = None;
+            self.active_brush_stroke = None;
+            self.render_gen.cancel_all();
+            if session.redo_incremental(rotation).is_none() {
+                return false;
+            }
+            session.redaction.has_ops()
+        };
+        if let Some(doc) = self.workspace.document_mut(&doc_id) {
+            doc.set_has_ops(has_ops);
+        }
+        self.push_folder_tree_state(cx);
+        cx.notify();
+        true
+    }
+
+    /// Rotates an active image document in 90° steps (`delta = -1` CCW, `+1` CW).
+    ///
+    /// Strictly disabled for PDFs, excluded from undo/redo history, preserves stored unrotated
+    /// **Mosaic Operations**, increments `version` / `has_edits`, and immediately updates canvas
+    /// rendering, pointer inverse-mapping, rect previews, and status-bar `W × H` dimensions
+    /// (`#6` AC2).
+    pub fn rotate_active_image(&mut self, delta: i8, cx: &mut Context<Self>) -> bool {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return false;
+        };
+        if !matches!(self.doc_sessions.get(&doc_id), Some(DocLoadState::Ready(_))) {
+            return false;
+        }
+        let new_rotation = {
+            let Some(doc) = self.workspace.document_mut(&doc_id) else {
+                return false;
+            };
+            if !doc.can_rotate() {
+                return false;
+            }
+            let prev_version = doc.version;
+            doc.rotate_quarter_turns(delta);
+            if doc.version == prev_version {
+                return false;
+            }
+            doc.rotation_quarter_turns
+        };
+        self.rect_drag_start_vp = None;
+        self.rect_preview = None;
+        self.active_brush_stroke = None;
+        self.render_gen.cancel_all();
+        if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
+            session.rebuild_render_image(new_rotation);
+        }
+        self.viewport.set_rotation_quarter_turns(new_rotation);
+        self.push_folder_tree_state(cx);
+        cx.notify();
+        true
+    }
+
+    /// Entry point for `Ctrl+S` and toolbar Export (full non-overwriting export pipeline lands in `#7`).
+    fn trigger_export_current(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .workspace
+            .active_document()
+            .is_none_or(|doc| !doc.has_effective_edits())
+        {
+            return;
+        }
+        self.toast = Some(ImportToast::error("导出流程将在工单 #7 接入"));
+        cx.notify();
+    }
+
+    /// Entry point for `PageUp` / `PageDown` multi-page PDF navigation (lands in `#8`).
+    fn navigate_active_page(&mut self, _delta: i32, _cx: &mut Context<Self>) {}
+
     fn handle_viewport_pointer_down(
         &mut self,
         button: MouseButton,
@@ -667,8 +842,8 @@ impl MosaicShell {
         }
         self.pointer_vp = Some(pos_vp);
 
-        if should_start_pan(button, self.active_tool, self.space_pressed) {
-            self.is_panning = true;
+        if should_start_pan(button, self.active_tool, self.space_pan.space_pressed) {
+            self.space_pan.is_panning = true;
             cx.notify();
             return;
         }
@@ -716,7 +891,7 @@ impl MosaicShell {
         }
         self.pointer_vp = Some(pos_vp);
 
-        if self.is_panning {
+        if self.space_pan.is_panning {
             return;
         }
 
@@ -765,8 +940,8 @@ impl MosaicShell {
         cx: &mut Context<Self>,
     ) {
         self.pointer_vp = Some(pos_vp);
-        if self.is_panning {
-            self.is_panning = false;
+        if self.space_pan.is_panning {
+            self.space_pan.is_panning = false;
             cx.notify();
             return;
         }
@@ -988,6 +1163,7 @@ impl MosaicShell {
                         }
                         RemovalOutcome::NotFound => {}
                         RemovalOutcome::NeedsConfirm { doc_id, file_name } => {
+                            self.reset_transient_interaction();
                             self.overlay_guard
                                 .open_confirm(ConfirmDialogKind::RemoveDocument {
                                     doc_id,
@@ -1011,6 +1187,7 @@ impl MosaicShell {
                             total_count,
                             unexported_count,
                         } => {
+                            self.reset_transient_interaction();
                             self.overlay_guard
                                 .open_confirm(ConfirmDialogKind::ResetWorkspace {
                                     total_count,
@@ -1111,72 +1288,62 @@ impl MosaicShell {
             OverlayKeyHandling::PassThrough => {}
         }
 
-        if self
-            .sidebar
-            .handle_key_down(event, self.overlay_guard.is_overlay_active())
-        {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
+        let decision = route_key_down(
+            event,
+            ShortcutContext {
+                overlay_active: self.overlay_guard.is_overlay_active(),
+                has_open_documents: !self.workspace.is_empty(),
+                root_focus: &self.root_focus,
+                canvas_focus: &self.viewport_focus,
+            },
+            window,
+            cx,
+        );
 
-        let ks = &event.keystroke;
-        if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
-            match ks.key.as_str() {
-                "o" | "O" => {
-                    cx.stop_propagation();
-                    self.trigger_open_files(window, cx);
-                }
-                "," => {
-                    cx.stop_propagation();
-                    self.open_settings(window, cx);
-                }
-                "+" | "=" if !self.workspace.is_empty() => {
-                    cx.stop_propagation();
-                    self.viewport.zoom_in_step();
-                    cx.notify();
-                }
-                "-" if !self.workspace.is_empty() => {
-                    cx.stop_propagation();
-                    self.viewport.zoom_out_step();
-                    cx.notify();
-                }
-                "0" if !self.workspace.is_empty() => {
-                    cx.stop_propagation();
-                    let (w, h) = (self.viewport.viewport_width, self.viewport.viewport_height);
-                    self.viewport.fit_to_viewport(w, h);
-                    cx.notify();
-                }
-                _ => {}
-            }
+        let ShortcutDecision::Execute(shortcut) = decision else {
             return;
-        }
+        };
 
-        if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-            if ks.key == "space" && !self.workspace.is_empty() {
-                if !self.space_pressed {
-                    self.space_pressed = true;
+        cx.stop_propagation();
+        match shortcut {
+            WorkspaceShortcut::OpenFiles => self.trigger_open_files(window, cx),
+            WorkspaceShortcut::ExportCurrent => self.trigger_export_current(window, cx),
+            WorkspaceShortcut::Undo => {
+                self.undo_active_page(cx);
+            }
+            WorkspaceShortcut::Redo => {
+                self.redo_active_page(cx);
+            }
+            WorkspaceShortcut::ZoomIn => {
+                self.viewport.zoom_in_step();
+                cx.notify();
+            }
+            WorkspaceShortcut::ZoomOut => {
+                self.viewport.zoom_out_step();
+                cx.notify();
+            }
+            WorkspaceShortcut::ZoomFit => {
+                let (w, h) = (self.viewport.viewport_width, self.viewport.viewport_height);
+                self.viewport.fit_to_viewport(w, h);
+                cx.notify();
+            }
+            WorkspaceShortcut::SelectTool(tool) => self.set_active_tool(tool, cx),
+            WorkspaceShortcut::DecreaseBrushRadius => self.step_active_brush_radius(false, cx),
+            WorkspaceShortcut::IncreaseBrushRadius => self.step_active_brush_radius(true, cx),
+            WorkspaceShortcut::PreviousPage => self.navigate_active_page(-1, cx),
+            WorkspaceShortcut::NextPage => self.navigate_active_page(1, cx),
+            WorkspaceShortcut::EngageSpacePan => {
+                if self.space_pan.engage() {
                     cx.notify();
                 }
-                return;
             }
-            if !self.workspace.is_empty() {
-                match ks.key.as_str() {
-                    "r" | "R" => self.set_active_tool(MosaicTool::Rect, cx),
-                    "b" | "B" => self.set_active_tool(MosaicTool::Brush, cx),
-                    "h" | "H" => self.set_active_tool(MosaicTool::Hand, cx),
-                    "[" => self.step_active_brush_radius(false, cx),
-                    "]" => self.step_active_brush_radius(true, cx),
-                    _ => {}
-                }
-            }
+            WorkspaceShortcut::ToggleSidebar => self.toggle_sidebar(cx),
+            WorkspaceShortcut::OpenSettings => self.open_settings(window, cx),
         }
     }
 
     fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "space" && self.space_pressed {
-            self.space_pressed = false;
-            self.is_panning = false;
+        if self.space_pan.release_if_space(event) {
             self.viewport_cache.reset_pan();
             cx.notify();
         }
@@ -1380,6 +1547,11 @@ impl Render for MosaicShell {
             let sw_block = shell_weak.clone();
             let sw_brush = shell_weak.clone();
             let sw_reset = shell_weak.clone();
+            let sw_undo = shell_weak.clone();
+            let sw_redo = shell_weak.clone();
+            let sw_rot_ccw = shell_weak.clone();
+            let sw_rot_cw = shell_weak.clone();
+            let sw_export = shell_weak.clone();
             let toolbar = render_toolbar(
                 ToolbarProps {
                     available_width: editor_pane_width,
@@ -1390,7 +1562,8 @@ impl Render for MosaicShell {
                     has_active_doc: active_render_image.is_some(),
                     can_undo,
                     can_redo,
-                    can_rotate: active_render_image.is_some(),
+                    can_rotate: active_doc.is_some_and(|d| d.can_rotate())
+                        && active_render_image.is_some(),
                     can_export: active_doc.is_some_and(|d| d.has_effective_edits()),
                     can_export_all: self.workspace.has_unexported(),
                     tokens: &tokens,
@@ -1408,6 +1581,31 @@ impl Render for MosaicShell {
                     })),
                     on_reset_sizes: Some(Rc::new(move |_, cx| {
                         let _ = sw_reset.update(cx, |s, cx| s.reset_active_sizes(cx));
+                    })),
+                    on_undo: Some(Rc::new(move |_, cx| {
+                        let _ = sw_undo.update(cx, |s, cx| {
+                            s.undo_active_page(cx);
+                        });
+                    })),
+                    on_redo: Some(Rc::new(move |_, cx| {
+                        let _ = sw_redo.update(cx, |s, cx| {
+                            s.redo_active_page(cx);
+                        });
+                    })),
+                    on_rotate_ccw: Some(Rc::new(move |_, cx| {
+                        let _ = sw_rot_ccw.update(cx, |s, cx| {
+                            s.rotate_active_image(-1, cx);
+                        });
+                    })),
+                    on_rotate_cw: Some(Rc::new(move |_, cx| {
+                        let _ = sw_rot_cw.update(cx, |s, cx| {
+                            s.rotate_active_image(1, cx);
+                        });
+                    })),
+                    on_export: Some(Rc::new(move |window, cx| {
+                        let _ = sw_export.update(cx, |s, cx| {
+                            s.trigger_export_current(window, cx);
+                        });
                     })),
                     ..ToolbarCallbacks::default()
                 },
@@ -1454,8 +1652,8 @@ impl Render for MosaicShell {
                         tool: self.active_tool,
                         block_size: active_sizes.block_size,
                         brush_radius: active_sizes.brush_radius,
-                        space_pressed: self.space_pressed,
-                        is_panning: self.is_panning,
+                        space_pressed: self.space_pan.space_pressed,
+                        is_panning: self.space_pan.is_panning,
                         pointer_vp: self.pointer_vp,
                         rect_preview: self.rect_preview,
                         tokens: &tokens,
@@ -1463,6 +1661,7 @@ impl Render for MosaicShell {
                     },
                     ViewportCallbacks {
                         session_cache: self.viewport_cache.clone(),
+                        focus_handle: Some(self.viewport_focus.clone()),
                         on_resize: Some(Rc::new(move |w, h, _, cx| {
                             let _ = sw_resize.update(cx, |s, cx| {
                                 s.viewport.on_viewport_resize(w, h);
@@ -1590,7 +1789,7 @@ impl Render for MosaicShell {
             .flex_col()
             .text_color(to_gpui_hsla(tokens.ink))
             .capture_key_down(cx.listener(Self::handle_key_down))
-            .on_key_up(cx.listener(Self::handle_key_up))
+            .capture_key_up(cx.listener(Self::handle_key_up))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 if this.resizing_sidebar {
                     let delta = f32::from(event.position.x) - this.resize_origin_x;
@@ -1694,5 +1893,528 @@ impl Render for MosaicShell {
                     }),
             )
             .child(status_bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::{
+        AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+        ParentElement as _, Render, Styled as _, TestAppContext, Window, base::Root, div, px, size,
+        test::TestWindowExt as _,
+    };
+    use mosaic_core::{
+        image_loader::SourceImage,
+        mosaic::render_full_reference,
+        mosaic_types::{DirtyRect, MosaicOp, MosaicTool, SourcePoint},
+        theme::ThemeTokens,
+        workspace::{DocumentKind, ImportDocumentInput, Workspace},
+    };
+
+    use crate::{
+        shortcuts::{ShortcutContext, ShortcutDecision, WorkspaceShortcut, route_key_down},
+        status_bar::{
+            STATUS_DIMENSIONS_ID, StatusBarCallbacks, StatusBarProps, format_dimensions,
+            render_status_bar,
+        },
+        toolbar::{
+            TOOLBAR_EXPORT_ID, TOOLBAR_REDO_ID, TOOLBAR_ROTATE_CCW_ID, TOOLBAR_ROTATE_CW_ID,
+            TOOLBAR_UNDO_ID, ToolbarCallbacks, ToolbarProps, ToolbarSessionCache, render_toolbar,
+        },
+        viewport::{
+            ViewportCallbacks, ViewportRenderProps, ViewportSessionCache, ViewportState,
+            render_viewport,
+        },
+    };
+
+    use super::ImageEditSession;
+
+    fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {
+        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[
+                    ((x * 5 + y * 11) % 256) as u8,
+                    ((x * 13 + y * 3 + 40) % 256) as u8,
+                    ((x * 7 + y * 17 + 90) % 256) as u8,
+                    255,
+                ]);
+            }
+        }
+        Arc::new(SourceImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    #[test]
+    fn undo_redo_incremental_and_rotation_preserve_pixels_ops_and_unexported_state() {
+        let source = make_asymmetric_source(64, 32);
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![
+            ImportDocumentInput::from_path(r"D:\sample.png", DocumentKind::Image),
+            ImportDocumentInput::from_path(r"D:\doc.pdf", DocumentKind::Pdf),
+        ]);
+        let img_id = ws.documents()[0].id.clone();
+        let pdf_id = ws.documents()[1].id.clone();
+
+        let mut session = ImageEditSession::from_source(Arc::clone(&source), 0);
+        let mut vp = ViewportState::new(64, 32);
+        vp.fit_to_viewport(600.0, 400.0);
+
+        let rect_op = MosaicOp::Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 16.0,
+            height: 8.0,
+            block_size: 8,
+        };
+        let stroke_op = MosaicOp::Stroke {
+            points: vec![SourcePoint::new(40.0, 12.0), SourcePoint::new(52.0, 20.0)],
+            radius: 4.0,
+            block_size: 8,
+        };
+
+        // Commit rect + stroke
+        assert!(session.surface.apply_op(&rect_op, None).is_some());
+        session.redaction.push_op(rect_op.clone());
+        session.rebuild_render_image(0);
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(session.redaction.has_ops());
+
+        assert!(session.surface.apply_op(&stroke_op, None).is_some());
+        session.redaction.push_op(stroke_op.clone());
+        session.rebuild_render_image(0);
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(session.redaction.has_ops());
+
+        assert_eq!(
+            session.surface.composite_rgba(),
+            render_full_reference(&source, session.redaction.ops()).as_slice()
+        );
+        assert!(session.redaction.can_undo());
+        assert!(!session.redaction.can_redo());
+
+        // Incremental undo of stroke_op recomputes ONLY its dirty rect (< full image)
+        let dirty = session.undo_incremental(0).expect("undo stroke").unwrap();
+        assert!(dirty.width < 64 || dirty.height < 32);
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(session.redaction.has_ops());
+        assert_eq!(
+            session.surface.composite_rgba(),
+            render_full_reference(&source, session.redaction.ops()).as_slice()
+        );
+        assert!(session.redaction.can_undo());
+        assert!(session.redaction.can_redo());
+
+        // Incremental redo restores exact pixels
+        assert!(session.redo_incremental(0).is_some());
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(session.redaction.has_ops());
+        assert_eq!(
+            session.surface.composite_rgba(),
+            render_full_reference(&source, session.redaction.ops()).as_slice()
+        );
+
+        // Undo once, then apply a new op -> clears redo_stack
+        assert!(session.undo_incremental(0).is_some());
+        assert!(session.redaction.can_redo());
+        let rect_op_2 = MosaicOp::Rect {
+            x: 32.0,
+            y: 16.0,
+            width: 16.0,
+            height: 8.0,
+            block_size: 8,
+        };
+        assert!(session.surface.apply_op(&rect_op_2, None).is_some());
+        session.redaction.push_op(rect_op_2.clone());
+        assert!(!session.redaction.can_redo());
+        let stored_ops = session.redaction.ops().to_vec();
+
+        // Rotate 90° CW -> swaps RenderImage & viewport display dimensions, keeps stored ops unrotated
+        assert!(ws.document_mut(&img_id).unwrap().rotate_cw());
+        let rot = ws.document(&img_id).unwrap().rotation_quarter_turns;
+        session.rebuild_render_image(rot);
+        vp.set_rotation_quarter_turns(rot);
+
+        let img_90 = session.render_image.as_ref().expect("rotated render image");
+        assert_eq!((img_90.size(0).width.0, img_90.size(0).height.0), (32, 64));
+        assert_eq!(vp.display_dimensions(), (32, 64));
+        assert_eq!(session.redaction.ops(), stored_ops.as_slice());
+
+        // Undo both ops while rotated 90° CW -> rotation stays 90° (excluded from undo)
+        assert!(session.undo_incremental(rot).is_some());
+        assert!(session.undo_incremental(rot).is_some());
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(session.redaction.has_ops());
+        assert!(!session.redaction.has_ops());
+        assert!(session.redaction.can_redo());
+        assert_eq!(ws.document(&img_id).unwrap().rotation_quarter_turns, 1);
+        assert!(ws.document(&img_id).unwrap().has_edits);
+        assert!(ws.document(&img_id).unwrap().is_unexported());
+
+        // AC2(a): Rotated export clears Unexported State
+        ws.document_mut(&img_id).unwrap().mark_exported();
+        assert!(!ws.document(&img_id).unwrap().is_unexported());
+
+        // AC2(b): Subsequent rotation re-marks Unexported State without clearing redo_stack
+        assert!(ws.document_mut(&img_id).unwrap().rotate_cw());
+        assert!(ws.document(&img_id).unwrap().is_unexported());
+        assert!(session.redaction.can_redo());
+
+        // AC2(c): Rotating back to 0° with zero ops clears BOTH has_edits and Unexported State
+        assert!(ws.document_mut(&img_id).unwrap().rotate_ccw());
+        assert!(ws.document_mut(&img_id).unwrap().rotate_ccw());
+        let doc = ws.document(&img_id).unwrap();
+        assert_eq!(doc.rotation_quarter_turns, 0);
+        assert!(!doc.has_edits);
+        assert!(!doc.has_effective_edits());
+        assert!(!doc.is_unexported());
+
+        // PDF rotation remains disabled
+        assert!(!ws.document(&pdf_id).unwrap().can_rotate());
+        assert!(!ws.document_mut(&pdf_id).unwrap().rotate_cw());
+    }
+
+    struct EditingWorkbenchHarness {
+        workspace: Workspace,
+        session: ImageEditSession,
+        viewport: ViewportState,
+        viewport_cache: ViewportSessionCache,
+        toolbar_cache: ToolbarSessionCache,
+        root_focus: FocusHandle,
+        canvas_focus: FocusHandle,
+        tool: MosaicTool,
+    }
+
+    impl EditingWorkbenchHarness {
+        fn new(cx: &mut Context<Self>) -> Self {
+            let source = make_asymmetric_source(64, 32);
+            let mut workspace = Workspace::new();
+            workspace.import_batch(vec![
+                ImportDocumentInput::from_path(r"D:\photo.png", DocumentKind::Image),
+                ImportDocumentInput::from_path(r"D:\spec.pdf", DocumentKind::Pdf),
+            ]);
+            let session = ImageEditSession::from_source(source, 0);
+            let mut viewport = ViewportState::new(64, 32);
+            viewport.fit_to_viewport(800.0, 500.0);
+            Self {
+                workspace,
+                session,
+                viewport,
+                viewport_cache: ViewportSessionCache::new(),
+                toolbar_cache: ToolbarSessionCache::with_focus_handles(
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                ),
+                root_focus: cx.focus_handle(),
+                canvas_focus: cx.focus_handle(),
+                tool: MosaicTool::Rect,
+            }
+        }
+
+        fn active_rotation(&self) -> u8 {
+            self.workspace
+                .active_document()
+                .map(|d| d.rotation_quarter_turns)
+                .unwrap_or(0)
+        }
+
+        fn apply_rect_op(&mut self, op: MosaicOp, cx: &mut Context<Self>) {
+            let rot = self.active_rotation();
+            if self.session.surface.apply_op(&op, None).is_some() {
+                self.session.redaction.push_op(op);
+                self.session.rebuild_render_image(rot);
+                if let Some(id) = self.workspace.active_document_id().map(str::to_owned)
+                    && let Some(doc) = self.workspace.document_mut(&id)
+                {
+                    doc.set_has_ops(self.session.redaction.has_ops());
+                }
+                cx.notify();
+            }
+        }
+
+        fn undo(&mut self, cx: &mut Context<Self>) {
+            let rot = self.active_rotation();
+            if self.session.undo_incremental(rot).is_some() {
+                if let Some(id) = self.workspace.active_document_id().map(str::to_owned)
+                    && let Some(doc) = self.workspace.document_mut(&id)
+                {
+                    doc.set_has_ops(self.session.redaction.has_ops());
+                }
+                cx.notify();
+            }
+        }
+
+        fn redo(&mut self, cx: &mut Context<Self>) {
+            let rot = self.active_rotation();
+            if self.session.redo_incremental(rot).is_some() {
+                if let Some(id) = self.workspace.active_document_id().map(str::to_owned)
+                    && let Some(doc) = self.workspace.document_mut(&id)
+                {
+                    doc.set_has_ops(self.session.redaction.has_ops());
+                }
+                cx.notify();
+            }
+        }
+
+        fn rotate(&mut self, delta: i8, cx: &mut Context<Self>) {
+            let Some(id) = self.workspace.active_document_id().map(str::to_owned) else {
+                return;
+            };
+            let new_rot = {
+                let Some(doc) = self.workspace.document_mut(&id) else {
+                    return;
+                };
+                if !doc.can_rotate() {
+                    return;
+                }
+                doc.rotate_quarter_turns(delta);
+                doc.rotation_quarter_turns
+            };
+            self.session.rebuild_render_image(new_rot);
+            self.viewport.set_rotation_quarter_turns(new_rot);
+            cx.notify();
+        }
+    }
+
+    impl Render for EditingWorkbenchHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tokens = ThemeTokens::light();
+            let active_doc = self.workspace.active_document();
+            let can_rotate = active_doc.is_some_and(|d| d.can_rotate());
+            let can_export = active_doc.is_some_and(|d| d.has_effective_edits());
+            let can_export_all = self.workspace.has_unexported();
+            let weak_undo = cx.weak_entity();
+            let weak_redo = cx.weak_entity();
+            let weak_ccw = cx.weak_entity();
+            let weak_cw = cx.weak_entity();
+
+            div()
+                .id("editing-workbench-root")
+                .size_full()
+                .flex()
+                .flex_col()
+                .track_focus(&self.root_focus)
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let decision = route_key_down(
+                        event,
+                        ShortcutContext {
+                            overlay_active: false,
+                            has_open_documents: !this.workspace.is_empty(),
+                            root_focus: &this.root_focus,
+                            canvas_focus: &this.canvas_focus,
+                        },
+                        window,
+                        cx,
+                    );
+                    if let ShortcutDecision::Execute(shortcut) = decision {
+                        cx.stop_propagation();
+                        match shortcut {
+                            WorkspaceShortcut::Undo => this.undo(cx),
+                            WorkspaceShortcut::Redo => this.redo(cx),
+                            WorkspaceShortcut::SelectTool(t) => {
+                                this.tool = t;
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                }))
+                .child(render_toolbar(
+                    ToolbarProps {
+                        available_width: 1100.0,
+                        tool: self.tool,
+                        block_size: self.session.sizes.block_size,
+                        brush_radius: self.session.sizes.brush_radius,
+                        at_default_sizes: self.session.is_at_default_sizes(),
+                        has_active_doc: true,
+                        can_undo: self.session.redaction.can_undo(),
+                        can_redo: self.session.redaction.can_redo(),
+                        can_rotate,
+                        can_export,
+                        can_export_all,
+                        tokens: &tokens,
+                    },
+                    ToolbarCallbacks {
+                        session_cache: self.toolbar_cache.clone(),
+                        on_undo: Some(Rc::new(move |_, cx| {
+                            let _ = weak_undo.update(cx, |s, cx| s.undo(cx));
+                        })),
+                        on_redo: Some(Rc::new(move |_, cx| {
+                            let _ = weak_redo.update(cx, |s, cx| s.redo(cx));
+                        })),
+                        on_rotate_ccw: Some(Rc::new(move |_, cx| {
+                            let _ = weak_ccw.update(cx, |s, cx| s.rotate(-1, cx));
+                        })),
+                        on_rotate_cw: Some(Rc::new(move |_, cx| {
+                            let _ = weak_cw.update(cx, |s, cx| s.rotate(1, cx));
+                        })),
+                        ..ToolbarCallbacks::default()
+                    },
+                ))
+                .child(div().flex_1().min_h_0().w_full().child(render_viewport(
+                    ViewportRenderProps {
+                        state: &self.viewport,
+                        image: self.session.render_image.clone(),
+                        tool: self.tool,
+                        block_size: self.session.sizes.block_size,
+                        brush_radius: self.session.sizes.brush_radius,
+                        space_pressed: false,
+                        is_panning: false,
+                        pointer_vp: None,
+                        rect_preview: None,
+                        tokens: &tokens,
+                        overlay_active: false,
+                    },
+                    ViewportCallbacks {
+                        session_cache: self.viewport_cache.clone(),
+                        focus_handle: Some(self.canvas_focus.clone()),
+                        ..ViewportCallbacks::default()
+                    },
+                )))
+                .child(render_status_bar(
+                    StatusBarProps {
+                        active_doc_name: active_doc.map(|d| d.display_name.as_str()),
+                        doc_count: self.workspace.len(),
+                        display_dimensions: Some(self.viewport.display_dimensions()),
+                        zoom: self.viewport.zoom,
+                        is_fitted: self.viewport.is_fitted,
+                        has_active_doc: true,
+                        os_summary: "Win Build 26100",
+                        motion_summary: "标准动效",
+                        font_probe_summary: "字体: Segoe UI",
+                        pdf_page_nav: None,
+                    },
+                    &tokens,
+                    StatusBarCallbacks::default(),
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn seam3_editing_undo_redo_rotation_syncs_toolbar_status_bar_and_rotated_pointer_mapping(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut harness_entity = None;
+        let window_handle = cx.open_window(size(px(1100.0), px(640.0)), |window, cx| {
+            let view = cx.new(EditingWorkbenchHarness::new);
+            harness_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let harness = harness_entity.expect("editing workbench mounted");
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let canvas_focus = harness.read(cx).canvas_focus.clone();
+            canvas_focus.focus(window, cx);
+            window.render_frame(cx);
+
+            // Initial state: 64 × 32, undo/redo/export disabled, rotate enabled.
+            assert_eq!(
+                format_dimensions(Some(harness.read(cx).viewport.display_dimensions())),
+                Some("64 × 32".to_owned())
+            );
+            assert!(window.find(STATUS_DIMENSIONS_ID).visible());
+            assert_eq!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+            assert_ne!(window.find(TOOLBAR_ROTATE_CW_ID).disabled(), Some(true));
+
+            // Commit one MosaicOp -> Undo & Export enable, Redo stays disabled.
+            harness.update(cx, |this, cx| {
+                this.apply_rect_op(
+                    MosaicOp::Rect {
+                        x: 8.0,
+                        y: 8.0,
+                        width: 16.0,
+                        height: 8.0,
+                        block_size: 8,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_ne!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+            assert_ne!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+
+            // Ctrl+Z undoes to 0 ops -> Undo & Export disable, Redo enables.
+            window.press("ctrl-z", cx);
+            assert_eq!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_ne!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+
+            // Ctrl+Shift+Z redoes -> Undo & Export re-enable.
+            window.press("ctrl-shift-z", cx);
+            assert_ne!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+            assert_ne!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+
+            // Ctrl+Z then Ctrl+Y also redoes cleanly.
+            window.press("ctrl-z", cx);
+            assert_ne!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+            window.press("ctrl-y", cx);
+            assert_ne!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_REDO_ID).disabled(), Some(true));
+
+            // Click Rotate CW -> dimensions swap to 32 × 64 and rotated pointer mapping aligns!
+            window.click(TOOLBAR_ROTATE_CW_ID, cx);
+            assert_eq!(harness.read(cx).viewport.display_dimensions(), (32, 64));
+            assert_eq!(
+                format_dimensions(Some(harness.read(cx).viewport.display_dimensions())),
+                Some("32 × 64".to_owned())
+            );
+            let vp = harness.read(cx).viewport.clone();
+            let p0 = vp.source_to_viewport(8.0, 8.0);
+            let p1 = vp.source_to_viewport(24.0, 16.0);
+            assert_eq!(
+                vp.rect_preview_source(p0, p1, 8),
+                Some(DirtyRect::new(8, 8, 16, 8)),
+                "rect preview in 90° rotated viewport must inverse-map back to unrotated source grid"
+            );
+
+            // Undo while rotated reverts ONLY the op; rotation remains 90° and Export stays enabled!
+            window.press("ctrl-z", cx);
+            assert_eq!(harness.read(cx).viewport.display_dimensions(), (32, 64));
+            assert_eq!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+            assert_ne!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+
+            // Rotate CCW back to 0° with zero ops -> Export disables & dimensions return to 64 × 32.
+            window.click(TOOLBAR_ROTATE_CCW_ID, cx);
+            assert_eq!(harness.read(cx).viewport.display_dimensions(), (64, 32));
+            assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+
+            // Switch to PDF document -> rotation buttons become strictly disabled and inert.
+            let pdf_id = harness.read(cx).workspace.documents()[1].id.clone();
+            harness.update(cx, |this, cx| {
+                this.workspace.select_document(&pdf_id);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find(TOOLBAR_ROTATE_CW_ID).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_ROTATE_CCW_ID).disabled(), Some(true));
+            window.click(TOOLBAR_ROTATE_CW_ID, cx);
+            assert_eq!(
+                harness
+                    .read(cx)
+                    .workspace
+                    .active_document()
+                    .unwrap()
+                    .rotation_quarter_turns,
+                0
+            );
+        })
+        .unwrap();
     }
 }

@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Corners, CursorStyle, Div, InteractiveElement as _, IntoElement,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, RenderImage, ScrollDelta, ScrollEvent, Stateful, Styled as _, Window, canvas, div,
-    point, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, Bounds, Corners, CursorStyle, Div, FocusHandle, InteractiveElement as _,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, RenderImage, ScrollDelta, ScrollEvent, Stateful, Styled as _,
+    Window, canvas, div, point, prelude::FluentBuilder as _, px, size,
 };
 use mosaic_core::{
     mosaic_types::{DirtyRect, MosaicTool, RECT_MIN_CLICK_PX, SourcePoint, ZOOM_MAX, ZOOM_MIN},
@@ -99,9 +99,13 @@ impl ViewportState {
         }
     }
 
-    /// Sets clockwise 90° quarter turns normalized into `0..4`.
+    /// Sets clockwise 90° quarter turns normalized into `0..4`, re-fitting immediately when in
+    /// fitted mode so rotated `W × H` dimensions stay centered inside the viewport.
     pub fn set_rotation_quarter_turns(&mut self, turns: u8) {
         self.rotation_quarter_turns = turns % 4;
+        if self.is_fitted && self.viewport_width > 0.0 && self.viewport_height > 0.0 {
+            self.fit_to_viewport(self.viewport_width, self.viewport_height);
+        }
     }
 
     /// Display dimensions after applying clockwise `rotation_quarter_turns` (`90°`/`270°` swap W/H).
@@ -458,6 +462,8 @@ pub type ViewportPointerUpCallback = Rc<dyn Fn(MouseButton, (f32, f32), &mut Win
 pub struct ViewportCallbacks {
     /// Persist this across frames on the owning view so continuous panning and bounds stay intact.
     pub session_cache: ViewportSessionCache,
+    /// Optional keyboard focus handle for the redaction canvas (`Space` pan focus isolation).
+    pub focus_handle: Option<FocusHandle>,
     pub on_resize: Option<ViewportResizeCallback>,
     pub on_wheel_zoom: Option<ViewportWheelZoomCallback>,
     pub on_pan_delta: Option<ViewportPanCallback>,
@@ -631,6 +637,10 @@ pub fn render_viewport(props: ViewportRenderProps<'_>, callbacks: ViewportCallba
         None
     };
 
+    let focus_root = callbacks.focus_handle.clone();
+    let focus_down_l = callbacks.focus_handle.clone();
+    let focus_down_m = callbacks.focus_handle;
+
     let bounds_wheel = bounds_cell.clone();
     let on_wheel_zoom = callbacks.on_wheel_zoom.clone();
 
@@ -661,6 +671,7 @@ pub fn render_viewport(props: ViewportRenderProps<'_>, callbacks: ViewportCallba
 
     let root = div()
         .id(VIEWPORT_CONTAINER_ID)
+        .when_some(focus_root, |this, fh| this.track_focus(&fh))
         .relative()
         .size_full()
         .overflow_hidden()
@@ -680,6 +691,9 @@ pub fn render_viewport(props: ViewportRenderProps<'_>, callbacks: ViewportCallba
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
+                if let Some(ref fh) = focus_down_l {
+                    fh.focus(window, cx);
+                }
                 let origin = bounds_down_l.get().origin;
                 let pos = (
                     f32::from(event.position.x - origin.x),
@@ -696,6 +710,9 @@ pub fn render_viewport(props: ViewportRenderProps<'_>, callbacks: ViewportCallba
         .on_mouse_down(
             MouseButton::Middle,
             move |event: &MouseDownEvent, window, cx| {
+                if let Some(ref fh) = focus_down_m {
+                    fh.focus(window, cx);
+                }
                 let origin = bounds_down_m.get().origin;
                 let pos = (
                     f32::from(event.position.x - origin.x),

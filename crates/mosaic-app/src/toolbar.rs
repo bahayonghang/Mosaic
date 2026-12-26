@@ -8,9 +8,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Role,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas,
+    Anchor, AnyElement, App, Bounds, Div, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Role, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, canvas,
     component::{
         Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -127,12 +128,14 @@ pub type ToolSelectCallback = Rc<dyn Fn(MosaicTool, &mut Window, &mut App)>;
 /// Callback invoked when a per-document mosaic size slider value changes.
 pub type SliderChangeCallback = Rc<dyn Fn(u32, &mut Window, &mut App)>;
 
-/// Per-slider bounds and drag-state cache so continuous slider dragging survives `cx.notify()`
-/// re-renders without per-frame layout queries.
+/// Per-slider bounds, focus handle, and drag-state cache so continuous slider dragging and
+/// keyboard focus (`Space` / arrow keys) survive `cx.notify()` re-renders without per-frame layout
+/// queries.
 #[derive(Clone, Debug)]
 struct SliderInteractionCache {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     dragging: Rc<Cell<bool>>,
+    focus_handle: Option<FocusHandle>,
 }
 
 impl Default for SliderInteractionCache {
@@ -143,6 +146,7 @@ impl Default for SliderInteractionCache {
                 size(px(0.0), px(22.0)),
             ))),
             dragging: Rc::new(Cell::new(false)),
+            focus_handle: None,
         }
     }
 }
@@ -157,6 +161,28 @@ pub struct ToolbarSessionCache {
 impl ToolbarSessionCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a session cache carrying dedicated keyboard focus handles for both slider tracks.
+    pub fn with_focus_handles(block_focus: FocusHandle, brush_focus: FocusHandle) -> Self {
+        Self {
+            block: SliderInteractionCache {
+                focus_handle: Some(block_focus),
+                ..SliderInteractionCache::default()
+            },
+            brush: SliderInteractionCache {
+                focus_handle: Some(brush_focus),
+                ..SliderInteractionCache::default()
+            },
+        }
+    }
+
+    pub fn block_slider_focus(&self) -> Option<&FocusHandle> {
+        self.block.focus_handle.as_ref()
+    }
+
+    pub fn brush_slider_focus(&self) -> Option<&FocusHandle> {
+        self.brush.focus_handle.as_ref()
     }
 }
 
@@ -187,6 +213,34 @@ fn finish_toolbar_element(el: Stateful<Div>) -> AnyElement {
 #[cfg(not(test))]
 fn finish_toolbar_element(el: Stateful<Div>) -> AnyElement {
     el.into_any_element()
+}
+
+#[cfg(test)]
+fn finish_focusable_toolbar_element(
+    el: Stateful<Div>,
+    focus_handle: Option<FocusHandle>,
+    tab_stop: bool,
+) -> AnyElement {
+    use gpui_kit::test::TestSupportExt as _;
+    let observed = el.test_support();
+    match focus_handle {
+        Some(fh) => observed
+            .track_focus(&fh.tab_stop(tab_stop))
+            .into_any_element(),
+        None => observed.into_any_element(),
+    }
+}
+
+#[cfg(not(test))]
+fn finish_focusable_toolbar_element(
+    el: Stateful<Div>,
+    focus_handle: Option<FocusHandle>,
+    tab_stop: bool,
+) -> AnyElement {
+    match focus_handle {
+        Some(fh) => el.track_focus(&fh.tab_stop(tab_stop)).into_any_element(),
+        None => el.into_any_element(),
+    }
 }
 
 fn vertical_divider(tokens: &ThemeTokens) -> AnyElement {
@@ -257,7 +311,8 @@ fn render_size_slider(
     let cb_dec = on_change.clone();
     let cb_inc = on_change.clone();
     let cb_down = on_change.clone();
-    let cb_move = on_change;
+    let cb_move = on_change.clone();
+    let cb_key = on_change;
 
     let bounds_cell = cache.bounds;
     if f32::from(bounds_cell.get().size.width) <= 0.0 {
@@ -267,6 +322,8 @@ fn render_size_slider(
         ));
     }
     let dragging = cache.dragging;
+    let focus_track = cache.focus_handle.clone();
+    let focus_down = cache.focus_handle;
 
     let bounds_canvas = bounds_cell.clone();
     let bounds_down = bounds_cell.clone();
@@ -280,7 +337,7 @@ fn render_size_slider(
     let disabled = spec.disabled;
     let fallback_w = spec.track_width;
 
-    let track_el = finish_toolbar_element(
+    let track_el = finish_focusable_toolbar_element(
         div()
             .id(spec.track_id)
             .role(Role::Slider)
@@ -292,11 +349,31 @@ fn render_size_slider(
             .flex_shrink_0()
             .items_center()
             .cursor_default()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if disabled || event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let next = match event.keystroke.key.as_str() {
+                    "left" | "down" => Some(dec_val),
+                    "right" | "up" => Some(inc_val),
+                    "space" | "enter" => Some(if clamped < max { inc_val } else { dec_val }),
+                    _ => None,
+                };
+                if let Some(val) = next {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = cb_key {
+                        cb(val, window, cx);
+                    }
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
                     if disabled {
                         return;
+                    }
+                    if let Some(ref fh) = focus_down {
+                        fh.focus(window, cx);
                     }
                     drag_down.set(true);
                     let b = bounds_down.get();
@@ -358,6 +435,8 @@ fn render_size_slider(
                     .border_1()
                     .border_color(thumb_border),
             ),
+        focus_track,
+        !disabled,
     );
 
     let dec_btn = Button::new(spec.dec_id)

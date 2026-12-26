@@ -155,32 +155,52 @@ pub struct MosaicDocument {
     pub relative_parts: Vec<String>,
     pub version: u64,
     pub exported_version: Option<u64>,
+    #[serde(default)]
+    pub has_ops: bool,
     pub has_edits: bool,
     pub rotation_quarter_turns: u8,
 }
 
 impl MosaicDocument {
-    /// Whether this document currently has at least one edit or non-zero image rotation.
-    pub fn has_effective_edits(&self) -> bool {
-        self.has_edits || !self.rotation_quarter_turns.is_multiple_of(4)
+    /// Whether this document supports 90° image rotation (`DocumentKind::Image` only).
+    pub fn can_rotate(&self) -> bool {
+        self.kind == DocumentKind::Image
     }
 
-    /// **Unexported State** (`GLOSSARY.md`): true when edited or rotated and not yet exported at
-    /// the current `version`.
+    /// Recomputes `has_edits = has_ops || rotation_quarter_turns % 4 != 0` (`#6` AC2).
+    fn recompute_has_edits(&mut self) {
+        self.has_edits = self.has_ops || !self.rotation_quarter_turns.is_multiple_of(4);
+    }
+
+    /// Whether this document currently has at least one **Mosaic Operation** or non-zero image
+    /// rotation (`has_edits = has_ops || rotation != 0`).
+    pub fn has_effective_edits(&self) -> bool {
+        self.has_ops || !self.rotation_quarter_turns.is_multiple_of(4)
+    }
+
+    /// **Unexported State** (`GLOSSARY.md`, `#6` AC2): strictly determined by
+    /// `has_edits && version != exported_version`.
     pub fn is_unexported(&self) -> bool {
         self.has_effective_edits() && self.exported_version != Some(self.version)
     }
 
-    /// Records an edit mutation (advances `version` and sets `has_edits`).
-    pub fn record_edit(&mut self) {
-        self.has_edits = true;
+    /// Synchronizes whether this document currently has at least one active **Mosaic Operation**
+    /// (used after push, undo, and redo), recomputes `has_edits`, and advances `version`.
+    pub fn set_has_ops(&mut self, has_ops: bool) {
+        self.has_ops = has_ops;
+        self.recompute_has_edits();
         self.version = self.version.saturating_add(1);
     }
 
-    /// Clears non-rotation edit operations and advances `version`.
+    /// Records a **Mosaic Operation** mutation (sets `has_ops`, recomputes `has_edits`, and
+    /// advances `version`).
+    pub fn record_edit(&mut self) {
+        self.set_has_ops(true);
+    }
+
+    /// Clears non-rotation **Mosaic Operations**, recomputes `has_edits`, and advances `version`.
     pub fn clear_edits(&mut self) {
-        self.has_edits = false;
-        self.version = self.version.saturating_add(1);
+        self.set_has_ops(false);
     }
 
     /// Marks the current `version` as exported.
@@ -189,13 +209,38 @@ impl MosaicDocument {
     }
 
     /// Rotates an image document in 90-degree quarter-turn steps (no-op for PDFs).
+    ///
+    /// Excluded from undo/redo history, never mutates stored unrotated **Mosaic Operations**,
+    /// recomputes `has_edits = has_ops || rotation != 0`, and increments `version` (`#6` AC2).
     pub fn rotate_quarter_turns(&mut self, delta: i8) {
-        if self.kind != DocumentKind::Image {
+        if !self.can_rotate() {
             return;
         }
         let next = (i16::from(self.rotation_quarter_turns) + i16::from(delta)).rem_euclid(4) as u8;
+        if next == self.rotation_quarter_turns {
+            return;
+        }
         self.rotation_quarter_turns = next;
+        self.recompute_has_edits();
         self.version = self.version.saturating_add(1);
+    }
+
+    /// Rotates an image document 90° clockwise; returns `false` for PDFs.
+    pub fn rotate_cw(&mut self) -> bool {
+        if !self.can_rotate() {
+            return false;
+        }
+        self.rotate_quarter_turns(1);
+        true
+    }
+
+    /// Rotates an image document 90° counter-clockwise; returns `false` for PDFs.
+    pub fn rotate_ccw(&mut self) -> bool {
+        if !self.can_rotate() {
+            return false;
+        }
+        self.rotate_quarter_turns(-1);
+        true
     }
 
     /// Returns folder tree keys from outermost import root to immediate parent folder.
@@ -380,6 +425,7 @@ impl Workspace {
                 relative_parts: input.relative_parts,
                 version: 0,
                 exported_version: None,
+                has_ops: false,
                 has_edits: false,
                 rotation_quarter_turns: 0,
             });
@@ -974,18 +1020,224 @@ mod tests {
         assert!(!ws.document(&img_id).unwrap().is_unexported());
 
         // Non-zero rotation bumps version -> unexported again; rotating back to 0 clears rotation edit.
-        ws.document_mut(&img_id).unwrap().has_edits = false;
+        ws.document_mut(&img_id).unwrap().clear_edits();
         ws.document_mut(&img_id).unwrap().rotate_quarter_turns(1);
         assert_eq!(ws.document(&img_id).unwrap().rotation_quarter_turns, 1);
+        assert!(ws.document(&img_id).unwrap().has_edits);
         assert!(ws.document(&img_id).unwrap().is_unexported());
         ws.document_mut(&img_id).unwrap().rotate_quarter_turns(-1);
         assert_eq!(ws.document(&img_id).unwrap().rotation_quarter_turns, 0);
+        assert!(!ws.document(&img_id).unwrap().has_edits);
         assert!(!ws.document(&img_id).unwrap().is_unexported());
 
         // PDF documents ignore rotation.
         ws.document_mut(&pdf_id).unwrap().rotate_quarter_turns(1);
         assert_eq!(ws.document(&pdf_id).unwrap().rotation_quarter_turns, 0);
         assert!(!ws.document(&pdf_id).unwrap().is_unexported());
+    }
+
+    #[test]
+    fn rotation_unexported_state_contract_covers_all_three_ac2_cases_and_undo_to_empty() {
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![
+            loose_image(r"D:\photo.jpg"),
+            ImportDocumentInput::from_path(r"D:\report.pdf", DocumentKind::Pdf),
+        ]);
+        let img_id = ws.documents()[0].id.clone();
+        let pdf_id = ws.documents()[1].id.clone();
+
+        // Baseline: zero ops, 0° rotation -> has_edits == false, is_unexported == false.
+        let doc = ws.document(&img_id).unwrap();
+        assert!(doc.can_rotate());
+        assert!(!doc.has_ops);
+        assert!(!doc.has_edits);
+        assert!(!doc.has_effective_edits());
+        assert!(!doc.is_unexported());
+        assert_eq!(doc.version, 0);
+
+        // (a) Rotate 90° CW -> counts as edit & increments version; exporting clears Unexported State.
+        let doc = ws.document_mut(&img_id).unwrap();
+        assert!(doc.rotate_cw());
+        assert_eq!(doc.rotation_quarter_turns, 1);
+        assert_eq!(doc.version, 1);
+        assert!(!doc.has_ops);
+        assert!(doc.has_edits);
+        assert!(doc.has_effective_edits());
+        assert!(doc.is_unexported());
+
+        doc.mark_exported();
+        assert_eq!(doc.exported_version, Some(1));
+        assert!(doc.has_edits);
+        assert!(doc.has_effective_edits());
+        assert!(
+            !doc.is_unexported(),
+            "AC2(a): rotated export must clear Unexported State"
+        );
+
+        // (b) Subsequent rotation increments version and re-marks Unexported State.
+        assert!(doc.rotate_cw());
+        assert_eq!(doc.rotation_quarter_turns, 2);
+        assert_eq!(doc.version, 2);
+        assert!(doc.has_edits);
+        assert!(doc.has_effective_edits());
+        assert!(
+            doc.is_unexported(),
+            "AC2(b): subsequent rotation must re-mark Unexported State"
+        );
+
+        // (c) Rotating back to 0° with zero ops clears BOTH has_edits AND Unexported State.
+        assert!(doc.rotate_ccw());
+        assert_eq!(doc.rotation_quarter_turns, 1);
+        assert!(doc.has_edits);
+        assert!(doc.is_unexported());
+
+        assert!(doc.rotate_ccw());
+        assert_eq!(doc.rotation_quarter_turns, 0);
+        assert_eq!(doc.version, 4);
+        assert_eq!(doc.exported_version, Some(1));
+        assert!(
+            !doc.has_edits,
+            "AC2(c): rotating back to 0° with zero ops must clear has_edits"
+        );
+        assert!(
+            !doc.has_effective_edits(),
+            "AC2(c): rotating back to 0° with zero ops must clear has_effective_edits"
+        );
+        assert!(
+            !doc.is_unexported(),
+            "AC2(c): rotating back to 0° with zero ops must clear Unexported State"
+        );
+
+        // Undo-to-empty-ops clears has_edits & Unexported State when rotation == 0.
+        doc.record_edit();
+        assert!(doc.has_ops);
+        assert!(doc.has_edits);
+        assert!(doc.is_unexported());
+        doc.set_has_ops(false);
+        assert!(!doc.has_ops);
+        assert!(!doc.has_edits);
+        assert!(!doc.has_effective_edits());
+        assert!(!doc.is_unexported());
+
+        // With both ops and rotation: undoing all ops preserves has_edits while rotated != 0,
+        // and rotating back to 0° then clears both has_edits and Unexported State.
+        doc.record_edit();
+        assert!(doc.rotate_ccw());
+        assert_eq!(doc.rotation_quarter_turns, 3);
+        doc.set_has_ops(false);
+        assert!(doc.has_edits);
+        assert!(doc.has_effective_edits());
+        assert!(doc.is_unexported());
+        assert!(doc.rotate_cw());
+        assert_eq!(doc.rotation_quarter_turns, 0);
+        assert!(!doc.has_edits);
+        assert!(!doc.has_effective_edits());
+        assert!(!doc.is_unexported());
+
+        // With ops kept while rotating back to 0°: has_edits & Unexported State remain true.
+        doc.record_edit();
+        assert!(doc.rotate_cw());
+        assert!(doc.rotate_ccw());
+        assert_eq!(doc.rotation_quarter_turns, 0);
+        assert!(doc.has_ops);
+        assert!(doc.has_edits);
+        assert!(doc.is_unexported());
+
+        // PDF rotation is strictly disabled and never bumps version or has_edits.
+        let pdf = ws.document_mut(&pdf_id).unwrap();
+        assert!(!pdf.can_rotate());
+        assert!(!pdf.rotate_cw());
+        assert!(!pdf.rotate_ccw());
+        assert_eq!(pdf.rotation_quarter_turns, 0);
+        assert_eq!(pdf.version, 0);
+        assert!(!pdf.has_edits);
+        assert!(!pdf.is_unexported());
+    }
+
+    #[test]
+    fn image_rotation_preserves_unrotated_mosaic_ops_and_stays_excluded_from_undo_redo() {
+        use std::sync::Arc;
+
+        use crate::image_loader::SourceImage;
+        use crate::mosaic::{MosaicSurfaceBuffer, PageRedactionState, render_full_reference};
+        use crate::mosaic_types::{MosaicOp, SourcePoint};
+
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![loose_image(r"D:\scan.png")]);
+        let img_id = ws.documents()[0].id.clone();
+
+        let mut rgba = Vec::with_capacity(64 * 48 * 4);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                rgba.extend_from_slice(&[(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8, 255]);
+            }
+        }
+        let source = Arc::new(SourceImage {
+            width: 64,
+            height: 48,
+            rgba,
+        });
+        let mut surface = MosaicSurfaceBuffer::new(Arc::clone(&source));
+        let mut redaction = PageRedactionState::new();
+
+        let rect_op = MosaicOp::Rect {
+            x: 8.0,
+            y: 16.0,
+            width: 24.0,
+            height: 16.0,
+            block_size: 8,
+        };
+        let stroke_op = MosaicOp::Stroke {
+            points: vec![SourcePoint::new(40.0, 20.0), SourcePoint::new(52.0, 32.0)],
+            radius: 6.0,
+            block_size: 8,
+        };
+
+        assert!(surface.apply_op(&rect_op, None).is_some());
+        redaction.push_op(rect_op.clone());
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(redaction.has_ops());
+
+        assert!(surface.apply_op(&stroke_op, None).is_some());
+        redaction.push_op(stroke_op.clone());
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(redaction.has_ops());
+
+        let snapshot_ops = redaction.ops().to_vec();
+        let snapshot_composite = surface.composite_rgba().to_vec();
+
+        // Rotate through 90° -> 180° -> 270° -> 0°: stored unrotated ops and undo/redo history are unchanged.
+        for expected_rot in [1u8, 2, 3, 0] {
+            let doc = ws.document_mut(&img_id).unwrap();
+            assert!(doc.rotate_cw());
+            assert_eq!(doc.rotation_quarter_turns, expected_rot);
+            assert_eq!(redaction.ops(), snapshot_ops.as_slice());
+            assert!(!redaction.can_redo());
+            assert_eq!(surface.composite_rgba(), snapshot_composite.as_slice());
+        }
+
+        // Undo while rotated 90° CW: rotation stays 90° (excluded from undo), only stroke_op reverts.
+        assert!(ws.document_mut(&img_id).unwrap().rotate_cw());
+        let (_undone, dirty) = redaction.undo(source.width, source.height).expect("undo");
+        surface.recompute_dirty_rect(dirty.unwrap(), redaction.ops(), None);
+        ws.document_mut(&img_id)
+            .unwrap()
+            .set_has_ops(redaction.has_ops());
+
+        assert_eq!(ws.document(&img_id).unwrap().rotation_quarter_turns, 1);
+        assert_eq!(redaction.ops(), &[rect_op]);
+        assert!(redaction.can_redo());
+        assert_eq!(
+            surface.composite_rgba(),
+            render_full_reference(&source, redaction.ops()).as_slice()
+        );
+
+        // Rotating again must NOT clear redo_stack because rotation is excluded from undo/redo.
+        assert!(ws.document_mut(&img_id).unwrap().rotate_cw());
+        assert_eq!(ws.document(&img_id).unwrap().rotation_quarter_turns, 2);
+        assert!(redaction.can_redo());
     }
 
     #[test]
