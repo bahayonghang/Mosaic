@@ -12,3 +12,5 @@ workspace = true
 mosaic-core.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
+serde.workspace = true
+serde_json.workspace = true

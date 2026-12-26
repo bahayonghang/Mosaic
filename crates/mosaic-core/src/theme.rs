@@ -36,6 +36,14 @@ pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub const MIN_WINDOW_WIDTH: f32 = 900.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 600.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+pub const SETTINGS_RAIL_WIDTH: f32 = 232.0;
+pub const SETTINGS_RAIL_COLLAPSED_WIDTH: f32 = 54.0;
+pub const SETTINGS_RAIL_BREAKPOINT: f32 = 760.0;
+pub const SETTING_CARD_MIN_HEIGHT: f32 = 64.0;
+pub const SETTING_LABEL_WRAP_MIN_WIDTH: f32 = 120.0;
 
 /// Primary UI font family preference order for Windows DirectWrite.
 pub const UI_FONT_CANDIDATES: &[&str] = &[

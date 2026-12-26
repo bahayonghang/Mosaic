@@ -2,10 +2,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod import_actions;
+mod overlay_guard;
 mod pixel_mark;
 mod root_plugin;
 mod settings_popover;
 mod shell;
+mod sidebar_host;
 mod theme_bridge;
 mod title_bar;
 
