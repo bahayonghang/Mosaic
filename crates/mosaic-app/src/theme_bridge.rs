@@ -67,6 +67,7 @@ pub fn apply_to_gpui_theme(
     resolved: &ResolvedMaterial,
     ui_font: &str,
     mono_font: &str,
+    body_px: f32,
     cx: &mut App,
 ) {
     let target_mode = to_gpui_mode(resolved.appearance);
@@ -104,8 +105,8 @@ pub fn apply_to_gpui_theme(
         sem.radius.lg = px(RADIUS_CARD);
         sem.typography.sans = ui_font.into();
         sem.typography.mono = mono_font.into();
-        sem.typography.md.size = px(BODY_PX);
-        sem.typography.mono_md.size = px(CODE_PX);
+        sem.typography.md.size = px(body_px);
+        sem.typography.mono_md.size = px(body_px * (CODE_PX / BODY_PX));
         sem.shadow.sm.clear();
         sem.shadow.md.clear();
         sem.shadow.lg.clear();

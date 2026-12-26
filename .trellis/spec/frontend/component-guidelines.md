@@ -10,6 +10,12 @@
 - **One projection bridge**: `crates/mosaic-app/src/theme_bridge.rs` is the sole site constructing GPUI or NSH `Hsla` values via `RgbaColor::to_hsla()` (`apply_to_gpui_theme` and `to_nsh_theme`). When switching GPUI polarity, update `theme.mode` first so mode reload never clobbers custom semantic tokens; explicitly set `theme.shadow = false`, `theme.colors.selection`, `title_bar`, and opaque `popover` fields afterward.
 - **Root transparency isolation**: Only `crates/mosaic-app/src/root_plugin.rs` may call `transparent_black()` (strictly when `resolved.root_transparent` is `true` for Windows 11 translucent Material Tiers; otherwise it paints solid `window_bg`).
 
+## Type and measurement
+
+- `mosaic_core::theme` owns the logical sizes: body and actual command labels 15, metadata and numeric readouts 14, group headings 17, page headings 24. Use relative leading (1.5, 1.4, 1.4, 1.25 respectively) and weights 400/600. A compact control may reduce padding, not its label.
+- `MosaicShell::sync_typography` combines body size and Windows accessibility text enlargement once. GPUI Kit sets the effective body as `rem`; use `META_REM` and `TITLE_REM` for secondary roles. NSH receives the same ratio to the default body via `AppView::set_font_scale` on every surface. NSH logical text tokens stay unscaled. Never apply monitor DPI, app zoom or document zoom to this calculation.
+- Measure in the current window text style, including the installed family, verified Chinese-first fallback chain, `tnum` and the actual weight. Recompute on reflow; do not cache widths by label alone. Account for fixed icon geometry and rem-based internal gaps. Use the named-icon fallback before a line or its font metrics exceed the fixed caption strip. Keep full filenames recoverable outside it.
+
 ## Static Style Guards (`crates/mosaic-app/tests/style_guard.rs`)
 
 CI statically scans every production file under `crates/{mosaic-core,mosaic-nsh,mosaic-app}/src/**/*.rs` (stopping at `#[cfg(test)]`) and fails on any violation of these seven rules:

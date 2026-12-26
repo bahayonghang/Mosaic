@@ -18,14 +18,17 @@ use gpui_kit::{
     },
     div, point,
     prelude::FluentBuilder as _,
-    px, size,
+    px, relative, size,
 };
 use mosaic_core::{
     mosaic_types::{
         BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, MosaicTool,
         step_brush_radius,
     },
-    theme::{RADIUS_CARD, RADIUS_CONTROL, TOOLBAR_HEIGHT, ThemeTokens},
+    theme::{
+        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, RADIUS_CARD, RADIUS_CONTROL, TOOLBAR_HEIGHT,
+        ThemeTokens,
+    },
 };
 
 use crate::theme_bridge::to_gpui_hsla;
@@ -63,26 +66,107 @@ pub enum ToolbarTier {
     OverflowMenu,
 }
 
-// Reserve a full em per CJK character, tabular size readouts and the actual fixed
-// controls, including icon gaps. Extra space goes to the gap before Export.
-fn select_toolbar_tier(width: f32, tool: MosaicTool, em: f32) -> ToolbarTier {
-    let sliders = match tool {
-        MosaicTool::Rect => 1.0,
-        MosaicTool::Brush => 2.0,
-        MosaicTool::Hand => 0.0,
-    };
-    let full = 440.0 + 16.0 * em + sliders * (148.0 + 6.5 * em);
-    let compact = 404.0 + 10.0 * em + sliders * (128.0 + 4.5 * em);
-    let icons = 368.0 + 2.0 * em + sliders * (116.0 + 4.5 * em);
-    if width >= full {
-        ToolbarTier::FullLabels
-    } else if width >= compact {
-        ToolbarTier::CompactLabels
-    } else if width >= icons {
-        ToolbarTier::IconsOnly
-    } else {
-        ToolbarTier::OverflowMenu
+const STEPPER_WIDTH: f32 = 24.0;
+
+impl ToolbarTier {
+    fn track_width(self) -> f32 {
+        match self {
+            Self::FullLabels | Self::OverflowMenu => 80.0,
+            Self::CompactLabels => 60.0,
+            Self::IconsOnly => 48.0,
+        }
     }
+}
+
+// A Size(22) Kit button paints a 16.5px icon and uses a half-rem gap before its
+// label. Budget those separately: rem changes but the icon and padding do not.
+fn select_toolbar_tier(
+    window: &Window,
+    props: &ToolbarProps<'_>,
+    meta: f32,
+    readouts: [f32; 2],
+) -> (ToolbarTier, bool) {
+    let em = f32::from(window.rem_size());
+    let command =
+        |text, weight| 16.0 + 17.0 + (em / 2.0).ceil() + text_width(window, text, em, weight);
+    let normal = FontWeight::NORMAL;
+    let sliders = match props.tool {
+        MosaicTool::Rect => 1,
+        MosaicTool::Brush => 2,
+        MosaicTool::Hand => 0,
+    };
+    // Outer padding, history divider, export + caret and eight gaps (including the spacer).
+    let base = 16.0 + 9.0 + command("导出", FontWeight::SEMIBOLD) + 32.0 + 8.0 * 4.0;
+    let rotation = if props.can_rotate {
+        9.0 + 64.0 + 12.0
+    } else {
+        0.0
+    };
+    let tools = [
+        ("矩形", MosaicTool::Rect),
+        ("画笔", MosaicTool::Brush),
+        ("抓手", MosaicTool::Hand),
+    ];
+    let labeled_tools = tools
+        .into_iter()
+        .map(|(text, tool)| {
+            command(
+                text,
+                if props.tool == tool {
+                    FontWeight::SEMIBOLD
+                } else {
+                    normal
+                },
+            )
+        })
+        .sum::<f32>();
+    for tier in [
+        ToolbarTier::FullLabels,
+        ToolbarTier::CompactLabels,
+        ToolbarTier::IconsOnly,
+    ] {
+        let full = tier == ToolbarTier::FullLabels;
+        let icons = tier == ToolbarTier::IconsOnly;
+        let mut width = base + rotation + if icons { 96.0 } else { labeled_tools };
+        width += if full {
+            command("撤销", normal) + command("重做", normal)
+        } else {
+            64.0
+        };
+        if sliders > 0 {
+            // Divider, sizes, reset, and the gaps introduced by those three children.
+            width += 9.0
+                + 12.0
+                + if icons {
+                    32.0
+                } else {
+                    command(if full { "重置大小" } else { "重置" }, normal)
+                };
+            let names = if full {
+                ["颗粒大小", "笔刷半径"]
+            } else {
+                ["颗粒", "半径"]
+            };
+            for i in 0..sliders {
+                width += text_width(window, names[i], meta, normal)
+                    + readouts[i]
+                    + 2.0 * STEPPER_WIDTH
+                    + 16.0
+                    + tier.track_width();
+            }
+            if sliders == 2 {
+                width += 8.0;
+            }
+        }
+        if width <= props.available_width {
+            return (tier, false);
+        }
+    }
+    let more = base + 96.0 + 64.0 + 9.0 + 8.0 + command("大小", normal);
+    (
+        ToolbarTier::OverflowMenu,
+        sliders > 0 && more <= props.available_width,
+    )
 }
 
 /// Linearly maps a slider track local X coordinate into `[min, max]` with clean clamping.
@@ -434,11 +518,8 @@ fn render_size_slider(
 
     let dec_btn = Button::new(spec.dec_id)
         .ghost()
-        .xsmall()
-        .compact()
+        .with_size(px(STEPPER_WIDTH))
         .icon(Icon::new(IconName::Minus).xsmall())
-        .accessibility_label(format!("减小{}", spec.aria_name))
-        .tooltip(format!("减小{}", spec.aria_name))
         .disabled(disabled || clamped <= min)
         .on_click(move |_, window, cx| {
             if let Some(ref cb) = cb_dec {
@@ -448,11 +529,8 @@ fn render_size_slider(
 
     let inc_btn = Button::new(spec.inc_id)
         .ghost()
-        .xsmall()
-        .compact()
+        .with_size(px(STEPPER_WIDTH))
         .icon(Icon::new(IconName::Plus).xsmall())
-        .accessibility_label(format!("增大{}", spec.aria_name))
-        .tooltip(format!("增大{}", spec.aria_name))
         .disabled(disabled || clamped >= max)
         .on_click(move |_, window, cx| {
             if let Some(ref cb) = cb_inc {
@@ -471,13 +549,24 @@ fn render_size_slider(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_size(px(spec.meta))
+                .line_height(relative(META_LINE_HEIGHT))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(label_color)
                 .child(spec.label),
         )
-        .child(dec_btn)
+        .child(HintedButton::new(
+            spec.dec_id,
+            dec_btn,
+            format!("减小{}", spec.aria_name),
+            &tokens,
+        ))
         .child(track_el)
-        .child(inc_btn)
+        .child(HintedButton::new(
+            spec.inc_id,
+            inc_btn,
+            format!("增大{}", spec.aria_name),
+            &tokens,
+        ))
         .child(
             div()
                 .w(px(spec.value_width))
@@ -485,6 +574,7 @@ fn render_size_slider(
                 .text_right()
                 .whitespace_nowrap()
                 .text_size(px(spec.meta))
+                .line_height(relative(META_LINE_HEIGHT))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(value_color)
                 .child(clamped.to_string()),
@@ -563,7 +653,7 @@ fn menu_row(
 }
 
 fn control_height(em: f32) -> f32 {
-    ((em * 1.5 + 8.0) / 4.0).ceil().max(8.0) * 4.0
+    ((em * BODY_LINE_HEIGHT + 8.0) / 4.0).ceil().max(8.0) * 4.0
 }
 
 fn export_menu(
@@ -596,7 +686,14 @@ fn export_menu(
         .track_focus(&toggle);
     popup(
         "toolbar-export-popover",
-        (em * 4.0 + 80.0).max(180.0),
+        (text_width(window, "全部导出", em, FontWeight::NORMAL).max(text_width(
+            window,
+            "另存为…",
+            em,
+            FontWeight::NORMAL,
+        )) + em / 2.0
+            + 56.0)
+            .max(180.0),
         &tokens,
     )
     .trigger(trigger)
@@ -667,9 +764,10 @@ pub fn render_toolbar(
 ) -> AnyElement {
     let tokens = *props.tokens;
     let em = f32::from(window.rem_size());
-    let meta = em - 1.0;
+    let meta = em * META_REM;
     let height = control_height(em);
-    let tier = select_toolbar_tier(props.available_width, props.tool, em);
+    let readouts = ["88", "888"].map(|text| text_width(window, text, meta, FontWeight::SEMIBOLD));
+    let (tier, show_more_label) = select_toolbar_tier(window, &props, meta, readouts);
     let disabled = !props.has_active_doc;
     let show_labels = matches!(tier, ToolbarTier::FullLabels | ToolbarTier::CompactLabels);
     let full = tier == ToolbarTier::FullLabels;
@@ -780,12 +878,8 @@ pub fn render_toolbar(
         }
     }
     let overflow_focus = block_focus.filter(|_| show_sizes && !disabled).cloned();
-    let size_controls = move |window: &Window| {
-        let track_width = match tier {
-            ToolbarTier::FullLabels | ToolbarTier::OverflowMenu => 80.0,
-            ToolbarTier::CompactLabels => 60.0,
-            ToolbarTier::IconsOnly => 48.0,
-        };
+    let size_controls = move || {
+        let track_width = tier.track_width();
         let detailed = full || overflow;
         let mut sizes = div()
             .flex()
@@ -805,7 +899,7 @@ pub fn render_toolbar(
                 min: BLOCK_SIZE_MIN,
                 max: BLOCK_SIZE_MAX,
                 track_width,
-                value_width: text_width(window, "88", meta).max(meta * 1.5),
+                value_width: readouts[0],
                 meta,
                 disabled,
                 use_ten_percent_step: false,
@@ -827,7 +921,7 @@ pub fn render_toolbar(
                     min: BRUSH_RADIUS_MIN,
                     max: BRUSH_RADIUS_MAX,
                     track_width,
-                    value_width: text_width(window, "888", meta).max(meta * 2.25),
+                    value_width: readouts[1],
                     meta,
                     disabled,
                     use_ten_percent_step: true,
@@ -843,7 +937,7 @@ pub fn render_toolbar(
     if !overflow && show_sizes {
         content = content
             .child(vertical_divider(&tokens))
-            .child(size_controls(window))
+            .child(size_controls())
             .child(action_button(
                 ActionButtonSpec {
                     id: TOOLBAR_RESET_SIZES_ID,
@@ -869,10 +963,8 @@ pub fn render_toolbar(
             .icon(Icon::new(IconName::Ellipsis))
             .h(px(height))
             .px(px(8.0))
-            .when(
-                show_sizes && props.available_width >= 400.0 && em <= 24.0,
-                |b| b.child(label("大小", em)),
-            );
+            .when(show_more_label, |b| b.child(label("大小", em)))
+            .when(!show_more_label, |b| b.w(px(32.0)).px_0());
         let more = popup(
             TOOLBAR_OVERFLOW_POPOVER_ID,
             (em * 7.0 + 192.0).max(300.0),
@@ -896,13 +988,13 @@ pub fn render_toolbar(
                 toggle.focus(window, cx);
             }
         })
-        .content(move |_, window, cx| {
+        .content(move |_, _, cx| {
             let mut panel = div()
                 .id(TOOLBAR_OVERFLOW_PANEL_ID)
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .when(show_sizes, |menu| menu.child(size_controls(window)));
+                .when(show_sizes, |menu| menu.child(size_controls()));
             for (id, icon, text, visible, disabled, cb) in [
                 (
                     TOOLBAR_RESET_SIZES_ID,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{
     AnyElement, App, Div, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Task, div,
-    px,
+    px, relative, rems,
 };
 use mosaic_core::{
     import_scanner::{
@@ -15,7 +15,10 @@ use mosaic_core::{
         PDF_EXTENSIONS, format_import_toast, scan_import_paths,
     },
     overlay::OverlayStack,
-    theme::{META_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeTokens},
+    theme::{
+        META_LINE_HEIGHT, META_REM, RADIUS_CARD, SPACE_SM, TITLE_LINE_HEIGHT, TITLE_REM,
+        ThemeTokens,
+    },
     workspace::ImportBatchOutcome,
 };
 
@@ -152,14 +155,16 @@ pub fn render_drop_overlay_banner(
             .border_color(to_gpui_hsla(tokens.accent))
             .child(
                 div()
-                    .text_size(px(TITLE_PX))
+                    .text_size(rems(TITLE_REM))
+                    .line_height(relative(TITLE_LINE_HEIGHT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_hsla(tokens.ink))
                     .child("松开以导入图片、PDF 或文件夹"),
             )
             .child(
                 div()
-                    .text_size(px(META_PX))
+                    .text_size(rems(META_REM))
+                    .line_height(relative(META_LINE_HEIGHT))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(to_gpui_hsla(tokens.muted))
                     .child("支持 JPG、PNG、WebP、BMP、PDF"),

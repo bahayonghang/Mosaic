@@ -15,11 +15,11 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
-use mosaic_core::theme::{RADIUS_CONTROL, RADIUS_PILL, ThemeTokens};
+use mosaic_core::theme::{META_LINE_HEIGHT, META_REM, RADIUS_CONTROL, RADIUS_PILL, ThemeTokens};
 
-use crate::theme_bridge::to_gpui_hsla;
+use crate::{theme_bridge::to_gpui_hsla, toolbar::command::HintedButton};
 
 /// Stable element IDs for `PageNav` controls and Seam 3 regression tests.
 pub const PAGE_NAV_CONTAINER_ID: &str = "status-bar-page-nav";
@@ -292,11 +292,11 @@ impl Render for PageNav {
         let prev_disabled = self.current_page <= 1;
         let next_disabled = self.current_page >= self.page_count;
         let badge_bg = to_gpui_hsla(tokens.selection.over(tokens.bar_bg.over(tokens.window_bg)));
-        let meta = f32::from(window.rem_size()) - 1.0;
+        let meta = f32::from(window.rem_size()) * META_REM;
         let digits = self.page_count.ilog10() + 1;
-        let digit = crate::toolbar::command::text_width(window, "8", meta);
+        let digit = crate::toolbar::command::text_width(window, "8", meta, FontWeight::NORMAL);
         let input_width = (digit * digits as f32 + 20.0).max(36.0);
-        let height = (meta * 1.5 + 6.0).max(28.0);
+        let height = (meta * META_LINE_HEIGHT + 6.0).ceil().max(28.0);
 
         let weak_prev = cx.weak_entity();
         let weak_next = cx.weak_entity();
@@ -311,23 +311,28 @@ impl Render for PageNav {
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(4.0))
+                .line_height(relative(META_LINE_HEIGHT))
                 .child(
-                    Button::new(PAGE_NAV_PREV_ID)
-                        .ghost()
-                        .with_size(px(20.0))
-                        .w(px(28.0))
-                        .h(px(height))
-                        .icon(Icon::new(IconName::ChevronLeft).xsmall())
-                        .accessibility_label("上一页")
-                        .tooltip("上一页 (PageUp)")
-                        .disabled(prev_disabled)
-                        .text_color(to_gpui_hsla(tokens.ink))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_prev.update(cx, |this, cx| {
-                                let target = this.current_page.saturating_sub(1).max(1);
-                                this.navigate_to(target, window, cx);
-                            });
-                        }),
+                    HintedButton::new(
+                        PAGE_NAV_PREV_ID,
+                        Button::new(PAGE_NAV_PREV_ID)
+                            .ghost()
+                            .with_size(px(20.0))
+                            .w(px(28.0))
+                            .h(px(height))
+                            .icon(Icon::new(IconName::ChevronLeft).xsmall())
+                            .disabled(prev_disabled)
+                            .text_color(to_gpui_hsla(tokens.ink))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_prev.update(cx, |this, cx| {
+                                    let target = this.current_page.saturating_sub(1).max(1);
+                                    this.navigate_to(target, window, cx);
+                                });
+                            }),
+                        "上一页",
+                        &tokens,
+                    )
+                    .hint("上一页 (PageUp)"),
                 )
                 .child(
                     div()
@@ -345,7 +350,8 @@ impl Render for PageNav {
                                 .aria_label("跳转到指定页码")
                                 .accessibility_id(PAGE_NAV_INPUT_ID)
                                 .rounded(px(RADIUS_CONTROL))
-                                .text_size(px(meta)),
+                                .text_size(px(meta))
+                                .line_height(relative(META_LINE_HEIGHT)),
                         ),
                 )
                 .child(finish_nav_element(
@@ -359,22 +365,27 @@ impl Render for PageNav {
                         .child(format!("/ {}", self.page_count)),
                 ))
                 .child(
-                    Button::new(PAGE_NAV_NEXT_ID)
-                        .ghost()
-                        .with_size(px(20.0))
-                        .w(px(28.0))
-                        .h(px(height))
-                        .icon(Icon::new(IconName::ChevronRight).xsmall())
-                        .accessibility_label("下一页")
-                        .tooltip("下一页 (PageDown)")
-                        .disabled(next_disabled)
-                        .text_color(to_gpui_hsla(tokens.ink))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_next.update(cx, |this, cx| {
-                                let target = (this.current_page + 1).min(this.page_count.max(1));
-                                this.navigate_to(target, window, cx);
-                            });
-                        }),
+                    HintedButton::new(
+                        PAGE_NAV_NEXT_ID,
+                        Button::new(PAGE_NAV_NEXT_ID)
+                            .ghost()
+                            .with_size(px(20.0))
+                            .w(px(28.0))
+                            .h(px(height))
+                            .icon(Icon::new(IconName::ChevronRight).xsmall())
+                            .disabled(next_disabled)
+                            .text_color(to_gpui_hsla(tokens.ink))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_next.update(cx, |this, cx| {
+                                    let target =
+                                        (this.current_page + 1).min(this.page_count.max(1));
+                                    this.navigate_to(target, window, cx);
+                                });
+                            }),
+                        "下一页",
+                        &tokens,
+                    )
+                    .hint("下一页 (PageDown)"),
                 )
                 .when(self.current_page_has_ops, |this| {
                     this.child(finish_nav_element(

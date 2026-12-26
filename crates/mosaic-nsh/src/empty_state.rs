@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::{
     UiButtonSize, UiButtonVariant, UiTextRole, ui_badge, ui_button, ui_card, ui_pixel_mark_lg,
-    ui_surface_canvas, ui_text,
+    ui_scroll_canvas, ui_surface_canvas, ui_text,
 };
 
 /// Host channel emitted by `EmptyStateSurface` when the user invokes a workspace import action.
@@ -63,61 +63,60 @@ pub fn EmptyStateSurface() -> impl IntoElement {
         );
     };
 
-    ui_surface_canvas().child(
-        ui_card()
-            .w(px(460.0))
-            .max_w_full()
-            .items_center()
-            .gap_4()
-            .child(ui_pixel_mark_lg())
-            .child(
-                view()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .child(ui_text(
-                        move || {
-                            if dragging.get() {
-                                SharedString::from("松开以导入图片、PDF 或文件夹")
-                            } else {
-                                SharedString::from("拖入图片、PDF 或文件夹")
-                            }
-                        },
-                        UiTextRole::Title,
-                    ))
-                    .child(ui_text("支持 JPG、PNG、WebP、BMP、PDF", UiTextRole::Meta))
-                    .child(ui_text("导出到新文件，不覆盖原文件", UiTextRole::Body)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(ui_button(
-                        "打开文件",
-                        UiButtonVariant::Primary,
-                        UiButtonSize::Md,
-                        on_open_files,
-                    ))
-                    .child(ui_button(
-                        "打开文件夹",
-                        UiButtonVariant::Secondary,
-                        UiButtonSize::Md,
-                        on_open_folder,
-                    )),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(ui_badge("Ctrl+O"))
-                    .child(ui_text("打开文件", UiTextRole::Meta)),
-            ),
-    )
+    let card = ui_card()
+        .w(|| px(460.0 * font_scale().max(1.0)))
+        .max_w_full()
+        .items_center()
+        .gap_4()
+        .child(ui_pixel_mark_lg())
+        .child(
+            view()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(ui_text(
+                    move || {
+                        if dragging.get() {
+                            SharedString::from("松开以导入图片、PDF 或文件夹")
+                        } else {
+                            SharedString::from("拖入图片、PDF 或文件夹")
+                        }
+                    },
+                    UiTextRole::Display,
+                ))
+                .child(ui_text("支持 JPG、PNG、WebP、BMP、PDF", UiTextRole::Meta))
+                .child(ui_text("导出到新文件，不覆盖原文件", UiTextRole::Body)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(ui_button(
+                    "打开文件",
+                    UiButtonVariant::Primary,
+                    UiButtonSize::Md,
+                    on_open_files,
+                ))
+                .child(ui_button(
+                    "打开文件夹",
+                    UiButtonVariant::Secondary,
+                    UiButtonSize::Md,
+                    on_open_folder,
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(ui_badge("Ctrl+O"))
+                .child(ui_text("打开文件", UiTextRole::Meta)),
+        );
+    ui_scroll_canvas().child(ui_surface_canvas().child(card))
 }
 
 #[cfg(test)]

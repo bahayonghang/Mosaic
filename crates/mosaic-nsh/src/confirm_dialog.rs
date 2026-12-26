@@ -92,8 +92,7 @@ fn render_tabular_metric(label: &'static str, value: usize) -> View {
         .gap(px(SPACE_SM))
         .child(ui_text(label, UiTextRole::Meta))
         .child(
-            ui_text(SharedString::from(value.to_string()), UiTextRole::Body)
-                .tabular_nums()
+            ui_text(SharedString::from(value.to_string()), UiTextRole::Meta)
                 .font_weight(FontWeight::SEMIBOLD),
         )
 }
@@ -114,7 +113,7 @@ fn render_dialog_card(kind: &ConfirmDialogKind) -> AnyElement {
     }
 
     ui_card()
-        .w(px(420.0))
+        .w_full()
         .gap(px(SPACE_MD))
         .child(ui_text(SharedString::from(copy.title), UiTextRole::Title))
         .child(ui_text(
@@ -126,6 +125,7 @@ fn render_dialog_card(kind: &ConfirmDialogKind) -> AnyElement {
             view()
                 .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(SPACE_SM))
@@ -157,17 +157,17 @@ pub fn ConfirmDialogSurface() -> impl IntoElement {
         }
     });
 
-    view()
-        .flex_1()
-        .w_full()
-        .h_full()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .child(dynamic(move || match state.get().dialog {
-            Some(kind) => vec![render_dialog_card(&kind)],
-            None => Vec::new(),
-        }))
+    scroll().flex_1().child(
+        view()
+            .w_full()
+            .min_h(move || window().height)
+            .p(px(20.0))
+            .justify_center()
+            .child(dynamic(move || match state.get().dialog {
+                Some(kind) => vec![render_dialog_card(&kind)],
+                None => Vec::new(),
+            })),
+    )
 }
 
 #[cfg(test)]

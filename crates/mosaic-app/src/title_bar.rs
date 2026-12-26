@@ -4,8 +4,8 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, WindowControlArea, anchored,
+    MouseButton, ParentElement as _, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowControlArea, anchored,
     assets::IconName as LucideIcon,
     component::{
         Icon, IconName, Sizable as _,
@@ -26,7 +26,7 @@ use crate::{
     shell::MosaicShell,
     sidebar_host::render_sidebar_chrome_toggle,
     theme_bridge::to_gpui_hsla,
-    toolbar::command::{HintedButton, label, text_width},
+    toolbar::command::{HintedButton, label, text_metrics},
 };
 
 /// Snapshot of shell state needed to paint the uncached `32px` title bar.
@@ -55,7 +55,8 @@ fn active_name(
     let reveal = *hovered || focus.is_focused(window);
     let focus = focus.clone();
     let name: SharedString = name.to_owned().into();
-    let text_fits = em * BODY_LINE_HEIGHT <= TITLEBAR_HEIGHT;
+    let text_fits = em * BODY_LINE_HEIGHT <= TITLEBAR_HEIGHT - 2.0
+        && text_metrics(window, name.clone(), em, FontWeight::SEMIBOLD).1 <= TITLEBAR_HEIGHT - 2.0;
     let color = to_gpui_hsla(tokens.accent);
     div()
         .id("titlebar-active-doc")
@@ -100,10 +101,25 @@ fn active_name(
             )
         })
         .when(!text_fits, |row| {
-            row.child(Icon::new(IconName::File).small())
+            row.child(Icon::new(IconName::File).with_size(px(16.0)))
         })
         .when(reveal, |row| {
-            row.child(deferred(
+            let scroll =
+                window.use_keyed_state("titlebar-name-scroll", cx, |_, _| ScrollHandle::new());
+            let scroll = scroll.read(cx).clone();
+            let keys = scroll.clone();
+            row.on_key_down(move |event, window, cx| {
+                let step = px(em * BODY_LINE_HEIGHT);
+                let y = match event.keystroke.key.as_str() {
+                    "up" => keys.offset().y + step,
+                    "down" => keys.offset().y - step,
+                    _ => return,
+                };
+                keys.set_offset(point(px(0.), y.clamp(-keys.max_offset().y, px(0.))));
+                window.refresh();
+                cx.stop_propagation();
+            })
+            .child(deferred(
                 anchored()
                     .position(point(px(48.0), px(TITLEBAR_HEIGHT + 4.0)))
                     .snap_to_window()
@@ -113,6 +129,10 @@ fn active_name(
                             .role(Role::Tooltip)
                             .aria_label(name.clone())
                             .max_w(window.viewport_size().width - px(96.0))
+                            .max_h(window.viewport_size().height - px(TITLEBAR_HEIGHT + 16.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .occlude()
                             .px(px(12.0))
                             .py(px(8.0))
                             .whitespace_normal()
@@ -122,7 +142,7 @@ fn active_name(
                             .shadow_none()
                             .border_color(to_gpui_hsla(tokens.flyout_border))
                             .rounded(px(RADIUS_CONTROL))
-                            .child(name)
+                            .child(div().id("titlebar-name-text").child(name).test_support())
                             .test_support(),
                     ),
             ))
@@ -139,9 +159,23 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
     let is_maximized = window.is_maximized();
     let em = f32::from(window.rem_size());
     let room = f32::from(window.viewport_size().width) - 3.0 * CAPTION_BUTTON_WIDTH;
-    let labels = (em * BODY_LINE_HEIGHT <= 28.0
-        && room >= 320.0 + text_width(window, "收起侧边栏", em) + text_width(window, "设置", em))
-    .then_some(em);
+    let (settings_width, settings_height) = text_metrics(window, "设置", em, FontWeight::NORMAL);
+    let (sidebar_width, sidebar_height) = if props.has_open_documents {
+        let text = if props.sidebar_collapsed {
+            "展开侧边栏"
+        } else {
+            "收起侧边栏"
+        };
+        text_metrics(window, text, em, FontWeight::NORMAL)
+    } else {
+        (0.0, 0.0)
+    };
+    let labels = ((em * BODY_LINE_HEIGHT)
+        .max(settings_height)
+        .max(sidebar_height)
+        <= 28.0
+        && room >= 320.0 + sidebar_width + settings_width)
+        .then_some(em);
     div()
         .id("mosaic-title-bar")
         .w_full()
@@ -314,7 +348,7 @@ fn render_caption_button(
                 }
             })
         })
-        .child(Icon::new(icon).xsmall())
+        .child(Icon::new(icon).with_size(px(12.0)))
         .test_support()
         .into_any_element()
 }

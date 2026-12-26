@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage, Styled as _,
-    Subscription, Window, WindowAppearance, WindowBackgroundAppearance, div,
-    prelude::FluentBuilder as _, px,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowAppearance,
+    WindowBackgroundAppearance, div, prelude::FluentBuilder as _, px, relative, rems,
 };
 use mosaic_core::{
     export::{export_image_non_overwriting, export_image_save_as},
@@ -33,9 +34,10 @@ use mosaic_core::{
         zoom_render_dimensions,
     },
     settings::{AppSettings, SettingsStore, load_settings, validate_and_normalize_export_suffix},
-    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_PX},
+    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_LINE_HEIGHT, TITLE_REM},
     windows_os::{
-        query_os_capabilities, restore_dwm_default_corners, sync_dwm_dark_mode, verify_dwm_backdrop,
+        query_os_capabilities, query_text_scale, restore_dwm_default_corners, sync_dwm_dark_mode,
+        verify_dwm_backdrop,
     },
     workspace::{DocumentKind, RemovalOutcome, ResetOutcome, Workspace},
 };
@@ -671,10 +673,11 @@ impl MosaicShell {
             };
             apply(window);
             let mut scale = window.scale_factor();
-            cx.observe_window_bounds(window, move |_, window, _| {
+            cx.observe_window_bounds(window, move |shell, window, cx| {
                 if window.scale_factor() != scale {
                     scale = window.scale_factor();
                     apply(window);
+                    shell.sync_visual_state(window, cx);
                 }
             })
         };
@@ -2538,7 +2541,21 @@ impl MosaicShell {
             resolved: resolved.clone(),
             cjk_fallbacks: self.cjk_fallbacks.clone(),
         });
-        apply_to_gpui_theme(&resolved, &self.ui_font, &self.mono_font, cx);
+        self.sync_typography(BODY_PX, query_text_scale(), window, cx);
+    }
+
+    /// The native window converts logical coordinates to device pixels. Only
+    /// combine text preferences here; never feed DPI or document zoom into rem.
+    fn sync_typography(
+        &self,
+        body_px: f32,
+        os_scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = &self.resolved;
+        let effective_body = body_px * os_scale;
+        apply_to_gpui_theme(resolved, &self.ui_font, &self.mono_font, effective_body, cx);
 
         let nsh_theme = to_nsh_theme(
             resolved.tokens,
@@ -2557,6 +2574,8 @@ impl MosaicShell {
             surface.update(cx, |view, cx| {
                 view.set_theme(Some(theme_clone), cx);
                 view.set_appearance(nsh_appearance, cx);
+                // Replaces, rather than compounds, NSH's system text scale.
+                view.set_font_scale(Some(effective_body / BODY_PX), cx);
             });
         }
 
@@ -2617,6 +2636,7 @@ impl Render for MosaicShell {
                 .flex_1()
                 .min_h_0()
                 .bg(to_gpui_hsla(tokens.canvas_bg));
+            let scale = f32::from(window.rem_size()) / BODY_PX;
             return host.child(match layer {
                 OverlayLayer::Settings => stage
                     .id("mosaic-overlay-settings")
@@ -2628,14 +2648,21 @@ impl Render for MosaicShell {
                     .justify_center()
                     .child(
                         div()
-                            .w(px(460.0))
-                            .h(px(280.0))
+                            .id("mosaic-confirm-frame")
+                            .w(px(460.0 * scale))
+                            .h(px(300.0 * scale))
+                            .max_w(window.viewport_size().width - px(32.0))
+                            .max_h(
+                                window.viewport_size().height
+                                    - px(mosaic_core::theme::TITLEBAR_HEIGHT + 32.0),
+                            )
                             .rounded(px(RADIUS_CARD))
                             .shadow_none()
                             .border_1()
                             .border_color(to_gpui_hsla(tokens.flyout_border))
                             .bg(to_gpui_hsla(tokens.flyout_bg))
-                            .child(self.confirm_dialog_view.clone()),
+                            .child(self.confirm_dialog_view.clone())
+                            .test_support(),
                     ),
             });
         }
@@ -2835,19 +2862,23 @@ impl Render for MosaicShell {
             let editor_body = if let Some(msg) = load_status {
                 div()
                     .id("mosaic-doc-load-status")
+                    .overflow_y_scroll()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
+                    .child(div().flex_1().min_h_0())
                     .gap(px(SPACE_SM))
                     .p_6()
                     .bg(to_gpui_hsla(tokens.canvas_bg))
                     .child(
                         div()
-                            .text_size(px(TITLE_PX))
+                            .text_size(rems(TITLE_REM))
+                            .line_height(relative(TITLE_LINE_HEIGHT))
+                            .flex_shrink_0()
+                            .max_w_full()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_hsla(tokens.ink))
                             .child(
@@ -2858,10 +2889,13 @@ impl Render for MosaicShell {
                     )
                     .child(
                         div()
-                            .text_size(px(BODY_PX))
+                            .text_size(rems(1.0))
+                            .flex_shrink_0()
+                            .max_w_full()
                             .text_color(to_gpui_hsla(tokens.muted))
                             .child(msg),
                     )
+                    .child(div().flex_1().min_h_0())
                     .into_any_element()
             } else {
                 let sw_resize = shell_weak.clone();
@@ -3096,6 +3130,9 @@ impl Render for MosaicShell {
         .child(status_bar)
     }
 }
+
+#[cfg(test)]
+mod glyphs;
 
 #[cfg(test)]
 mod tests {
@@ -3510,10 +3547,19 @@ mod tests {
                 TOOLBAR_EXPORT_MENU_ID, TOOLBAR_OVERFLOW_TRIGGER_ID, TOOLBAR_TOOL_BRUSH_ID,
             },
         };
-        use gpui_kit::{App, Entity, VisualTestContext, component::Theme};
+        use gpui_kit::{App, Entity, VisualTestContext};
+
+        // The default headless shaper emits no glyph sprites. Use the real platform
+        // text system without creating a native window or another NSH executor.
+        let glyphs = super::glyphs::Glyphs::new();
+        *cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            Some("seam3_production_workbench_and_settings"),
+            glyphs.clone(),
+        );
 
         fn seed_documents(shell: &Entity<MosaicShell>, cx: &mut App) -> String {
-            let long_name = format!("{} 2026.pdf", "合成测试文件名与页码".repeat(10));
+            let long_name = format!("{} 2026.pdf", "合成测试文件名与页码-A".repeat(20));
             shell.update(cx, |s, cx| {
                 s.workspace.import_batch(vec![
                     ImportDocumentInput::from_path("folder/sub/image.png", DocumentKind::Image)
@@ -3575,6 +3621,18 @@ mod tests {
                 window.find("titlebar-settings-trigger").label(),
                 Some("设置")
             );
+            for id in [
+                "titlebar-settings-trigger",
+                crate::sidebar_host::SIDEBAR_TOGGLE_BUTTON_ID,
+            ] {
+                let target = window.find(id).bounds();
+                assert!(target.bottom() <= px(32.));
+                if em >= 20. {
+                    assert_eq!(target.size.width, px(32.));
+                } else {
+                    assert!(target.size.width > px(32.));
+                }
+            }
             if let Some(name) = pdf_name
                 && sidebar == 420.
             {
@@ -3587,7 +3645,16 @@ mod tests {
                     }
                 }
                 assert_eq!(window.find("titlebar-full-name").label(), Some(name));
-                assert!(window.find("titlebar-full-name").bounds().top() >= px(32.));
+                let revealed = window.find("titlebar-full-name").bounds();
+                assert!(
+                    revealed.top() >= px(32.) && revealed.bottom() <= window.viewport_size().height,
+                    "name at {em}: {revealed:?}"
+                );
+                if em == 45. && window.viewport_size().width == px(900.) {
+                    let top = window.find("titlebar-name-text").bounds().top();
+                    window.press("down", cx);
+                    assert!(window.find("titlebar-name-text").bounds().top() < top);
+                }
                 window.focus_next(cx);
                 window.render_frame(cx);
                 assert!(window.try_find("titlebar-full-name").is_none());
@@ -3616,7 +3683,12 @@ mod tests {
             }
             let export = window.find(TOOLBAR_EXPORT_ID).bounds();
             let menu = window.find(TOOLBAR_EXPORT_MENU_ID).bounds();
-            assert!(export.right() <= menu.left() && menu.right() <= pane.right());
+            assert!(
+                export.right() <= menu.left() && menu.right() <= pane.right(),
+                "{width}/{sidebar}/{em} PDF={pdf}: {export:?}, menu {menu:?}, pane {pane:?}, brush {:?}, overflow {}",
+                window.find(TOOLBAR_TOOL_BRUSH_ID).bounds(),
+                window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some(),
+            );
             assert!(window.find(TOOLBAR_TOOL_BRUSH_ID).visible());
             let zoom = window.find(STATUS_ZOOM_OUT_ID).bounds();
             assert_eq!(
@@ -3810,6 +3882,15 @@ mod tests {
             assert!(!vcx.simulate_close());
             wait_for_surface(vcx, &["退出 Mosaic？", "取消", "仍然退出"], &["返回工作台"]);
             vcx.update(|window, cx| {
+                let frame = window.find("mosaic-confirm-frame").bounds();
+                assert_eq!(
+                    frame.size.width,
+                    (window.viewport_size().width - px(32.)).min(px(920.))
+                );
+                assert_eq!(
+                    frame.size.height,
+                    (window.viewport_size().height - px(64.)).min(px(600.))
+                );
                 assert!(
                     shell
                         .read(cx)
@@ -3958,7 +4039,12 @@ mod tests {
             }
             check_settings_launcher(&shell, &mut vcx);
             vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| s.sync_typography(15., 1., window, cx));
                 window.render_frame(cx);
+                assert_eq!(window.rem_size(), px(15.));
+                assert!(window.find("titlebar-settings-trigger").visible());
+                glyphs.assert_painted("设置", 15.);
+                glyphs.assert_painted("打开文件夹", 15.);
                 assert!(window.try_find(TOOLBAR_CONTAINER_ID).is_none());
                 assert!(window.try_find(STATUS_ZOOM_FIT_ID).is_none());
                 let long_name = seed_documents(&shell, cx);
@@ -3979,9 +4065,15 @@ mod tests {
                         );
                         cx.notify();
                     });
-                    // 30px also exercises title icons at an enlarged effective size.
-                    for em in [14., 15., 20., 30.] {
-                        Theme::update(cx, |theme| theme.font_size = px(em));
+                    for (body, os, em, meta) in [
+                        (14., 1., 14., 13.066667),
+                        (15., 1., 15., 14.),
+                        (20., 1., 20., 18.666667),
+                        (15., 1.5, 22.5, 21.),
+                        (20., 2.25, 45., 42.),
+                        (20., 1.5, 30., 28.),
+                    ] {
+                        shell.update(cx, |s, cx| s.sync_typography(body, os, window, cx));
                         for sidebar in [0., 240., 420.] {
                             shell.update(cx, |s, cx| {
                                 if sidebar == 0. {
@@ -4003,14 +4095,75 @@ mod tests {
                                 pdf.then_some(long_name.as_str()),
                             );
                             check_chrome(&shell, window, cx, width, sidebar, em, pdf);
+                            glyphs.assert_painted("导出", em);
+                            glyphs.assert_painted("适应", em);
+                            glyphs.assert_painted("400", meta);
+                            glyphs.assert_painted("96", meta);
+                            glyphs.assert_painted("800%", meta);
+                            if width == 1280. && em == 15. && !pdf {
+                                match sidebar {
+                                    240. => glyphs.assert_painted("重置", 15.),
+                                    0. => glyphs.assert_painted("重置大小", 15.),
+                                    _ => {}
+                                }
+                            }
+                            if pdf {
+                                glyphs.assert_painted("本页已打码", meta);
+                                glyphs.assert_painted("2", meta);
+                            } else if sidebar == 420. {
+                                window.click(TOOLBAR_EXPORT_MENU_ID, cx);
+                                for (id, text) in [
+                                    (crate::toolbar::TOOLBAR_SAVE_AS_ID, "另存为…"),
+                                    (crate::toolbar::TOOLBAR_EXPORT_ALL_ID, "全部导出"),
+                                ] {
+                                    assert!(window.find(id).visible());
+                                    glyphs.assert_painted(text, em);
+                                }
+                                window.press("escape", cx);
+                            }
                         }
                     }
                 }
             });
+            for em in [15., 30.] {
+                vcx.update(|window, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.sync_typography(15., em / 15., window, cx);
+                        s.toast = Some(super::ShellToast::export_success("合成示例.jpg".into()));
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    let toast = window.find(crate::export_actions::EXPORT_TOAST_ID).bounds();
+                    let reveal = window
+                        .find(crate::export_actions::EXPORT_TOAST_OPEN_FOLDER_ID)
+                        .bounds();
+                    assert!(toast.left() >= px(0.) && toast.right() <= px(width));
+                    assert!(toast.bottom() <= window.find(STATUS_BAR_CONTAINER_ID).bounds().top());
+                    assert!(reveal.size.height >= px(em * 1.5));
+                    glyphs.assert_painted("打开文件夹", em);
+                    glyphs.assert_painted("已导出：合成示例.jpg", em);
+                    window.click(crate::export_actions::EXPORT_TOAST_DISMISS_ID, cx);
+                    assert!(
+                        window
+                            .try_find(crate::export_actions::EXPORT_TOAST_ID)
+                            .is_none()
+                    );
+                    assert!(
+                        shell.read(cx).active_brush_stroke.is_none(),
+                        "toast dismissal reached brush at {em}px"
+                    );
+                });
+            }
             let drop_path = dir.path().join("dropped.png");
             image::RgbaImage::new(1, 1).save(&drop_path).unwrap();
             check_settings_over_pdf(&mut vcx, &shell, drop_path);
+            glyphs.assert_painted("仍然退出", 30.);
+            glyphs.assert_painted("导出", 48.);
+            glyphs.assert_painted("_打码版", 30.);
+            glyphs.assert_readout_font("800%", gpui_kit::FontWeight::NORMAL);
+            glyphs.assert_readout_font("400", gpui_kit::FontWeight::SEMIBOLD);
             check_tree_roundtrip(&mut vcx, &shell);
+            glyphs.assert_painted("文件", 34.);
             check_batch_only_export(&mut vcx, &shell);
             check_interrupted_brush(&mut vcx, &shell);
         }

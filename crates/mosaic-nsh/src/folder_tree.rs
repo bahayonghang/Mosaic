@@ -264,7 +264,7 @@ pub fn FolderTreeSurface() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(SPACE_XS))
-                        .child(ui_text("文件", UiTextRole::Body).font_weight(FontWeight::SEMIBOLD))
+                        .child(ui_text("文件", UiTextRole::Title))
                         .child(ui_tabular_meta_text(move || {
                             SharedString::from(state.get().tree.total_documents.to_string())
                         })),

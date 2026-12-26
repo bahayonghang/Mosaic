@@ -213,6 +213,8 @@ Switch colourways with `apply style:native-glass --force --palette <preset|hue:N
 
 ## Typography
 
+GPUI Kit and Embedded NSH both apply the default roles below to rendered controls. Compact variants change padding, not glyph size. Use unitless leading and measure after applying the resolved font, tabular features and Windows text scale.
+
 - Prefer host OS native variable sans stacks (`Segoe UI Variable`, `SF Pro`, system CJK fallbacks) with tabular numerals (`tnum`) enabled on counters, metrics, and slider readouts.
 - On Windows stock DirectWrite, use `NORMAL` (400) and `SEMIBOLD` (600) only; avoid `500` on mixed Latin/CJK chains.
 

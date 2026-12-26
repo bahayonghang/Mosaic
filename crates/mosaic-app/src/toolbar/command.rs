@@ -8,21 +8,44 @@ use gpui_kit::{
     component::{Selectable, button::Button},
     deferred, div, point,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
-use mosaic_core::theme::{RADIUS_CONTROL, ThemeTokens};
+use mosaic_core::theme::{BODY_LINE_HEIGHT, RADIUS_CONTROL, ThemeTokens};
 
-/// Measure with the current root's font, fallback families and OpenType features.
-pub(crate) fn text_width(window: &Window, text: &'static str, size: f32) -> f32 {
+/// Shape through the current root (including tnum and verified fallbacks).
+/// DirectWrite's line box only reports the requested face, not taller fallback runs.
+pub(crate) fn text_metrics(
+    window: &Window,
+    text: impl Into<SharedString>,
+    size: f32,
+    weight: FontWeight,
+) -> (f32, f32) {
     let mut style = window.text_style();
-    style.font_weight = FontWeight::SEMIBOLD;
-    f32::from(
-        window
-            .text_system()
-            .shape_line(text.into(), px(size), &[style.to_run(text.len())], None)
-            .width,
+    style.font_weight = weight;
+    let text = text.into();
+    let run = style.to_run(text.len());
+    let system = window.text_system();
+    let size = px(size);
+    let line = system.layout_line(text, size, &[run], None);
+    let mut ascent = line.ascent;
+    let mut descent = line.descent.abs();
+    for run in &line.runs {
+        ascent = ascent.max(system.ascent(run.font_id, size));
+        descent = descent.max(system.descent(run.font_id, size).abs());
+    }
+    (
+        f32::from(line.width).ceil(),
+        f32::from(ascent + descent).ceil(),
     )
-    .ceil()
+}
+
+pub(crate) fn text_width(
+    window: &Window,
+    text: &'static str,
+    size: f32,
+    weight: FontWeight,
+) -> f32 {
+    text_metrics(window, text, size, weight).0
 }
 
 /// The content of a Kit button otherwise inherits the button variant's smaller text size.
@@ -31,6 +54,7 @@ pub(crate) fn label(text: &'static str, em: f32) -> impl IntoElement {
         .flex_shrink_0()
         .whitespace_nowrap()
         .text_size(px(em))
+        .line_height(relative(BODY_LINE_HEIGHT))
         .child(text)
 }
 
@@ -58,6 +82,11 @@ impl HintedButton {
             tokens: *tokens,
             focus: None,
         }
+    }
+
+    pub fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = hint.into();
+        self
     }
 
     pub fn track_focus(mut self, handle: &FocusHandle) -> Self {
@@ -114,6 +143,7 @@ impl RenderOnce for HintedButton {
                     .py(px(4.0))
                     .text_color(to_gpui_hsla(tokens.ink))
                     .text_size(window.rem_size())
+                    .line_height(relative(BODY_LINE_HEIGHT))
                     .font_weight(FontWeight::NORMAL)
                     .child(self.hint);
                 row.child(deferred(

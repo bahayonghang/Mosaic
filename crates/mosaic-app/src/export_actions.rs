@@ -14,13 +14,13 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative, rems,
 };
 use mosaic_core::{
     export::{ExportImageFormat, build_default_export_path},
     overlay::{ConfirmDialogKind, OverlayStack},
     settings::{DEFAULT_EXPORT_SUFFIX, validate_and_normalize_export_suffix},
-    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, ThemeTokens},
+    theme::{BODY_LINE_HEIGHT, RADIUS_CARD, SPACE_SM, ThemeTokens},
     workspace::Workspace,
 };
 
@@ -331,15 +331,20 @@ pub fn render_shell_toast(
     finish_toast_element(
         div()
             .id(EXPORT_TOAST_ID)
+            // The message scrolls over the editor; neither a wheel event nor
+            // pressing its actions may reach the zoom or brush underneath.
+            .occlude()
             .role(Role::Status)
             .aria_label(toast.message.clone())
             .max_w(px(560.0))
+            .text_size(rems(1.0))
+            .line_height(relative(BODY_LINE_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(SPACE_SM))
-            .px_3()
-            .py_2()
+            .px(px(12.0))
+            .py(px(8.0))
             .rounded(px(RADIUS_CARD))
             .shadow_none()
             .bg(to_gpui_hsla(tokens.flyout_bg))
@@ -357,7 +362,10 @@ pub fn render_shell_toast(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(BODY_PX))
+                    .id("mosaic-toast-message")
+                    .max_h(px(160.0))
+                    .overflow_y_scroll()
+                    .whitespace_normal()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(to_gpui_hsla(tokens.ink))
                     .child(toast.message.clone()),
@@ -367,10 +375,18 @@ pub fn render_shell_toast(
                 this.child(
                     Button::new(EXPORT_TOAST_OPEN_FOLDER_ID)
                         .ghost()
-                        .xsmall()
-                        .compact()
+                        .with_size(px(22.0))
+                        .h(rems(BODY_LINE_HEIGHT + 0.5))
+                        .flex_shrink_0()
                         .icon(Icon::new(IconName::FolderOpen).xsmall())
-                        .label("打开文件夹")
+                        .child(
+                            div()
+                                .text_size(rems(1.0))
+                                .line_height(relative(BODY_LINE_HEIGHT))
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child("打开文件夹"),
+                        )
                         .accessibility_label("打开导出文件所在文件夹")
                         .text_color(to_gpui_hsla(tokens.accent_text))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -385,8 +401,8 @@ pub fn render_shell_toast(
             .child(
                 Button::new(EXPORT_TOAST_DISMISS_ID)
                     .ghost()
-                    .xsmall()
-                    .compact()
+                    .with_size(px(28.0))
+                    .flex_shrink_0()
                     .icon(Icon::new(IconName::WindowClose).xsmall())
                     .accessibility_label("关闭提示")
                     .text_color(to_gpui_hsla(tokens.muted))

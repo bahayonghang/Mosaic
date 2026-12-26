@@ -5,15 +5,16 @@
 //! reactive closures (`move || theme().*`) per NSH's one-time execution signal model.
 
 use mosaic_core::theme::{
-    BODY_PX, DISPLAY_PX, META_PX, PIXEL_MARK_TILES, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL,
-    RADIUS_PILL, SETTING_CARD_MIN_HEIGHT, SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT,
+    BODY_LINE_HEIGHT, BODY_PX, DISPLAY_LINE_HEIGHT, DISPLAY_PX, META_LINE_HEIGHT, META_PX,
+    PIXEL_MARK_TILES, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL, RADIUS_PILL,
+    SETTING_CARD_MIN_HEIGHT, SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT,
     SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    TITLE_PX, ThemeMode,
+    TITLE_LINE_HEIGHT, TITLE_PX, ThemeMode,
 };
 use nsh_base::{
     LinkOpenWith, button, input, link, radio, radio_group, switch, tab, tabs, theme, tooltip,
 };
-use nsh_core::{geometry::Axis, prelude::*};
+use nsh_core::{LineHeight, geometry::Axis, prelude::*};
 
 /// Returns the NSH UI registries required by Mosaic's pure-Rust embedded surfaces.
 pub fn ui_sets() -> Vec<nsh_core::element::Registry> {
@@ -56,7 +57,8 @@ pub enum UiTextRole {
 /// Opaque surface canvas wrapper binding `theme().background` so feature views never import `nsh_base::theme`.
 pub fn ui_surface_canvas() -> View {
     view()
-        .flex_1()
+        .w_full()
+        .min_h(move || window().height)
         .flex_col()
         .items_center()
         .justify_center()
@@ -83,19 +85,35 @@ pub fn ui_nav_rail(width: impl IntoReactive<Points>) -> View {
         .border_color(move || theme().sidebar_border)
 }
 
-/// Explicit `<Text>` wrapper enforcing `DESIGN.md` scale and two-weight DirectWrite discipline.
-pub fn ui_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Text {
-    let (size, weight, muted) = match role {
-        UiTextRole::Display => (DISPLAY_PX, FontWeight::SEMIBOLD, false),
-        UiTextRole::Title => (TITLE_PX, FontWeight::SEMIBOLD, false),
-        UiTextRole::Body => (BODY_PX, FontWeight::NORMAL, false),
-        UiTextRole::Meta => (META_PX, FontWeight::NORMAL, true),
+// NSH scales the font and its relative leading together. Only layout constraints
+// need the effective multiplier; applying it to text_size would enlarge twice.
+fn sized_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Text {
+    let (size, leading) = match role {
+        UiTextRole::Display => (DISPLAY_PX, DISPLAY_LINE_HEIGHT),
+        UiTextRole::Title => (TITLE_PX, TITLE_LINE_HEIGHT),
+        UiTextRole::Body => (BODY_PX, BODY_LINE_HEIGHT),
+        UiTextRole::Meta => (META_PX, META_LINE_HEIGHT),
     };
     text(content)
         .text_size(px(size))
-        .font_weight(weight)
+        .line_height(LineHeight::Multiple(leading))
+        .tabular_nums()
+}
+
+fn row_height(minimum: f32) -> Points {
+    let line = BODY_PX * font_scale() * BODY_LINE_HEIGHT;
+    px(minimum.max((line / SPACE_XS).ceil() * SPACE_XS + 2.0 * SPACE_XS))
+}
+
+/// Explicit `<Text>` wrapper enforcing `DESIGN.md` scale and two-weight DirectWrite discipline.
+pub fn ui_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Text {
+    sized_text(content, role)
+        .font_weight(match role {
+            UiTextRole::Display | UiTextRole::Title => FontWeight::SEMIBOLD,
+            UiTextRole::Body | UiTextRole::Meta => FontWeight::NORMAL,
+        })
         .text_color(move || {
-            if muted {
+            if role == UiTextRole::Meta {
                 theme().muted_foreground
             } else {
                 theme().foreground
@@ -110,8 +128,7 @@ pub fn ui_selectable_text(content: impl IntoReactive<SharedString>, role: UiText
 
 /// High-contrast semantic error/danger text (`theme().destructive`, WCAG AA `>= 4.5:1`).
 pub fn ui_danger_text(content: impl IntoReactive<SharedString>) -> Text {
-    text(content)
-        .text_size(px(META_PX))
+    sized_text(content, UiTextRole::Meta)
         .font_weight(FontWeight::NORMAL)
         .text_color(move || theme().destructive)
 }
@@ -194,8 +211,7 @@ where
         })
         .disabled_style(move |s| s.opacity(0.45))
         .child(
-            text(label)
-                .text_size(px(BODY_PX))
+            sized_text(label, UiTextRole::Body)
                 .font_weight(match variant {
                     UiButtonVariant::Primary => FontWeight::SEMIBOLD,
                     UiButtonVariant::Secondary | UiButtonVariant::Ghost => FontWeight::NORMAL,
@@ -413,7 +429,7 @@ pub fn ui_setting_card(
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SPACE_XS))
-        .child(ui_text(title, UiTextRole::Body));
+        .child(ui_text(title, UiTextRole::Title));
 
     if let Some(desc) = description {
         label_col = label_col.child(ui_text(desc, UiTextRole::Meta));
@@ -595,8 +611,7 @@ where
             let selected_label = selected_label.clone();
             move || {
                 let selected_weight = selected_label.clone();
-                text(label.clone())
-                    .text_size(px(BODY_PX))
+                sized_text(label.clone(), UiTextRole::Body)
                     .font_weight(FontWeight::NORMAL)
                     .style_when(
                         move || selected_weight.get(),
@@ -636,7 +651,7 @@ where
         .selection_color(move || color(theme().sidebar_accent))
         .on_change(on_change)
         .on_submit(on_submit)
-        .h(px(34.0))
+        .h(|| row_height(36.0))
         .px(px(SPACE_MD))
         .rounded(px(RADIUS_CONTROL))
         .border_1()
@@ -649,6 +664,8 @@ where
         })
         .bg(move || theme().background)
         .text_size(px(BODY_PX))
+        .line_height(LineHeight::Multiple(BODY_LINE_HEIGHT))
+        .tabular_nums()
         .font_weight(FontWeight::NORMAL)
         .text_color(move || theme().foreground)
         .focus_visible(move |s| {
@@ -737,8 +754,7 @@ where
         .py(px(2.0))
         .focus_visible(|s| s.border_2().border_color(move || theme().ring))
         .child(
-            text(label)
-                .text_size(px(BODY_PX))
+            sized_text(label, UiTextRole::Body)
                 .font_weight(FontWeight::NORMAL)
                 .text_color(move || {
                     theme()
@@ -821,11 +837,7 @@ pub fn ui_sidebar_header() -> View {
 
 /// Muted `tabular-nums` metadata counter text (e.g. sidebar totals, recursive folder counts).
 pub fn ui_tabular_meta_text(content: impl IntoReactive<SharedString>) -> Text {
-    text(content)
-        .tabular_nums()
-        .text_size(px(META_PX))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(move || theme().muted_foreground)
+    ui_text(content, UiTextRole::Meta)
 }
 
 // Child glyphs align with their parent label. Every guide runs through the
@@ -915,6 +927,7 @@ where
         .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
         .child(
             text(glyph.into())
+                .allow_font_scaling(false)
                 .text_size(px(BODY_PX))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(move || theme().muted_foreground),
@@ -941,7 +954,7 @@ where
 
     view()
         .w_full()
-        .h(px(32.0))
+        .h(|| row_height(32.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -980,17 +993,17 @@ where
                         .justify_center()
                         .child(
                             text(chevron)
+                                .allow_font_scaling(false)
                                 .text_size(px(META_PX))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )
                 .child(
-                    text(label)
+                    sized_text(label, UiTextRole::Body)
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(BODY_PX))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().sidebar_foreground),
                 )
@@ -1041,7 +1054,7 @@ where
 
     view()
         .w_full()
-        .h(px(32.0))
+        .h(|| row_height(32.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -1103,6 +1116,7 @@ where
                         .justify_center()
                         .child(
                             text(kind_glyph)
+                                .allow_font_scaling(false)
                                 .text_size(px(META_PX))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(move || {
@@ -1115,11 +1129,10 @@ where
                         ),
                 )
                 .child(
-                    text(label)
+                    sized_text(label, UiTextRole::Body)
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(BODY_PX))
                         .font_weight(if is_active {
                             FontWeight::SEMIBOLD
                         } else {

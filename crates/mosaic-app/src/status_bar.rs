@@ -11,14 +11,14 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, relative,
 };
 use mosaic_core::{
     mosaic_types::{ZOOM_MAX, ZOOM_MIN},
-    theme::{STATUSBAR_HEIGHT, ThemeTokens},
+    theme::{BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, STATUSBAR_HEIGHT, ThemeTokens},
 };
 
-use crate::theme_bridge::to_gpui_hsla;
+use crate::{theme_bridge::to_gpui_hsla, toolbar::command::HintedButton};
 
 /// Stable element IDs for status bar readouts and zoom controls.
 pub const STATUS_BAR_CONTAINER_ID: &str = "mosaic-status-bar";
@@ -85,8 +85,8 @@ pub fn render_status_bar(
         return gpui_kit::Empty.into_any_element();
     }
     let em = f32::from(window.rem_size());
-    let meta = em - 1.0;
-    let control_height = (em * 1.5 + 4.0).max(28.0);
+    let meta = em * META_REM;
+    let control_height = (em * BODY_LINE_HEIGHT + 4.0).ceil().max(28.0);
     let tokens = *tokens;
     let dims_text = format_dimensions(props.display_dimensions);
     let zoom_text = format_zoom_percent(props.zoom, props.has_active_doc);
@@ -141,15 +141,14 @@ pub fn render_status_bar(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(
+        .child(HintedButton::new(
+            STATUS_ZOOM_OUT_ID,
             Button::new(STATUS_ZOOM_OUT_ID)
                 .ghost()
                 .with_size(px(20.0))
                 .w(px(28.0))
                 .h(px(control_height))
                 .icon(Icon::new(IconName::Minus).xsmall())
-                .accessibility_label("缩小")
-                .tooltip("缩小")
                 .disabled(zoom_disabled || props.zoom <= ZOOM_MIN)
                 .text_color(to_gpui_hsla(tokens.ink))
                 .on_click(move |_, window, cx| {
@@ -157,7 +156,9 @@ pub fn render_status_bar(
                         cb(window, cx);
                     }
                 }),
-        )
+            "缩小",
+            &tokens,
+        ))
         .child(finish_status_element(
             div()
                 .id(STATUS_ZOOM_PERCENT_ID)
@@ -174,15 +175,14 @@ pub fn render_status_bar(
                 })
                 .child(zoom_text),
         ))
-        .child(
+        .child(HintedButton::new(
+            STATUS_ZOOM_IN_ID,
             Button::new(STATUS_ZOOM_IN_ID)
                 .ghost()
                 .with_size(px(20.0))
                 .w(px(28.0))
                 .h(px(control_height))
                 .icon(Icon::new(IconName::Plus).xsmall())
-                .accessibility_label("放大")
-                .tooltip("放大")
                 .disabled(zoom_disabled || props.zoom >= ZOOM_MAX)
                 .text_color(to_gpui_hsla(tokens.ink))
                 .on_click(move |_, window, cx| {
@@ -190,8 +190,11 @@ pub fn render_status_bar(
                         cb(window, cx);
                     }
                 }),
-        )
-        .child(
+            "放大",
+            &tokens,
+        ))
+        .child(HintedButton::new(
+            STATUS_ZOOM_FIT_ID,
             Button::new(STATUS_ZOOM_FIT_ID)
                 .ghost()
                 .with_size(px(20.0))
@@ -201,8 +204,6 @@ pub fn render_status_bar(
                 .w_auto()
                 .px(px(8.0))
                 .child(crate::toolbar::command::label("适应", em))
-                .accessibility_label("适应窗口")
-                .tooltip("适应窗口")
                 .selected(fit_active)
                 .disabled(zoom_disabled)
                 .text_color(if fit_active {
@@ -218,7 +219,9 @@ pub fn render_status_bar(
                         cb(window, cx);
                     }
                 }),
-        );
+            "适应窗口",
+            &tokens,
+        ));
 
     finish_status_element(
         div()
@@ -238,6 +241,7 @@ pub fn render_status_bar(
             .border_t_1()
             .border_color(to_gpui_hsla(tokens.divider))
             .text_size(px(meta))
+            .line_height(relative(META_LINE_HEIGHT))
             .text_color(to_gpui_hsla(tokens.muted))
             .child(left_section)
             .when(props.has_active_doc, |bar| bar.child(zoom_controls)),

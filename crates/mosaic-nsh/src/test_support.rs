@@ -7,10 +7,22 @@ use nsh_core::{
 };
 
 pub fn mount(root: Root, channel: &str, width: f32) -> (Core<ApproxTextEngine>, MountBatch) {
+    mount_scaled(root, channel, width, 1.0)
+}
+
+fn mount_scaled(
+    root: Root,
+    channel: &str,
+    width: f32,
+    font_scale: f32,
+) -> (Core<ApproxTextEngine>, MountBatch) {
     let window = Size::new(Points(width), Points(568.0));
     let mut app = Core::new(ApproxTextEngine, window);
+    // Like nsh-engine: the environment informs layout callbacks, the core scales glyphs.
+    app.set_font_scale(font_scale);
     app.set_environment(Environment {
         window,
+        font_scale,
         os: Os::Windows,
         idiom: Idiom::Desktop,
         ..Default::default()
@@ -42,6 +54,187 @@ pub fn text_contains(batch: &MountBatch, fragment: &str) -> bool {
         .items
         .iter()
         .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(fragment)))
+}
+
+/// Inspect the actual runs handed to the renderer, not their parent control or its theme.
+fn check_run(app: &Core<ApproxTextEngine>, batch: &MountBatch, label: &str, px: f32) {
+    let (id, style) = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. }
+                if text.text == label && (text.spans[0].style.font_size.0 - px).abs() < 0.01 =>
+            {
+                Some((*id, text.spans[0].style))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{label}: no {px}px run"));
+    let bounds = app.measure(id).unwrap();
+    assert!(matches!(style.font_weight, 400 | 600));
+    assert!(style.font_variant.has(nsh_core::FontVariant::TABULAR_NUMS));
+    assert!(style.line_height.0 >= px * 1.25, "{label}: {style:?}");
+    assert!(
+        bounds.frame.size.height.0 + 1.0 >= style.line_height.0,
+        "{label}: {bounds:?}"
+    );
+}
+
+#[test]
+fn commands_and_headings_reach_the_renderer_without_a_compact_discount() {
+    use crate::empty_state::WORKSPACE_ACTION_CHANNEL;
+    use crate::folder_tree::FOLDER_TREE_ACTION_CHANNEL;
+    use crate::settings_surface::SETTINGS_ACTION_CHANNEL;
+    use crate::{EmptyStateSurface, FolderTreeSurface, SettingsSurface};
+    for scale in [1.0, 2.0] {
+        let (app, batch) = mount_scaled(
+            Root::of::<EmptyStateSurface>(),
+            WORKSPACE_ACTION_CHANNEL,
+            900.0,
+            scale,
+        );
+        check_run(&app, &batch, "打开文件夹", 15.0 * scale);
+        check_run(&app, &batch, "拖入图片、PDF 或文件夹", 24.0 * scale);
+        check_run(&app, &batch, "支持 JPG、PNG、WebP、BMP、PDF", 14.0 * scale);
+        let (app, batch) = mount_scaled(
+            Root::of::<FolderTreeSurface>(),
+            FOLDER_TREE_ACTION_CHANNEL,
+            240.0,
+            scale,
+        );
+        check_run(&app, &batch, "文件", 17.0 * scale);
+        check_run(&app, &batch, "重置", 15.0 * scale);
+        for width in [900.0, 1280.0] {
+            let (mut app, batch) = mount_scaled(
+                Root::of::<SettingsSurface>(),
+                SETTINGS_ACTION_CHANNEL,
+                width,
+                scale,
+            );
+            check_run(&app, &batch, "外观", 24.0 * scale);
+            check_run(&app, &batch, "主题", 17.0 * scale);
+            check_run(&app, &batch, "跟随系统", 15.0 * scale);
+            let export = control(&batch, "导出").unwrap();
+            app.component_event(export, EventKind::Press, &EventPayload::None);
+            let details = app.commit().unwrap();
+            check_run(&app, &details, "恢复默认", 15.0 * scale);
+            let (field, style) = details
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Input { id, config } => Some((*id, config.style)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(style.font_size.0, 15.0 * scale);
+            assert!(app.measure(field).unwrap().frame.size.height.0 >= 15.0 * scale * 1.4 + 8.0);
+            app.component_event(
+                control(&batch, "关于").unwrap(),
+                EventKind::Press,
+                &EventPayload::None,
+            );
+            let about = app.commit().unwrap();
+            check_run(&app, &about, "系统信息", 17.0 * scale);
+        }
+    }
+}
+
+#[test]
+fn larger_rendered_names_keep_a_full_line_and_a_separate_remove_target() {
+    use crate::folder_tree::{
+        FOLDER_TREE_ACTION_CHANNEL, FOLDER_TREE_STATE_EVENT, FolderTreeSurface,
+        FolderTreeSurfaceState,
+    };
+    use mosaic_core::workspace::{DocumentKind, ImportDocumentInput, Workspace};
+
+    let name = "原件-身份证明-Mosaic-0123456789.pdf";
+    let mut workspace = Workspace::new();
+    workspace.import_batch(vec![ImportDocumentInput::from_path(
+        name,
+        DocumentKind::Pdf,
+    )]);
+    let snapshot =
+        serde_json::to_value(FolderTreeSurfaceState::from_workspace(&workspace)).unwrap();
+    for width in [180.0, 240.0, 420.0] {
+        let (mut app, _) = mount_scaled(
+            Root::of::<FolderTreeSurface>(),
+            FOLDER_TREE_ACTION_CHANNEL,
+            width,
+            2.0,
+        );
+        app.host_event(FOLDER_TREE_STATE_EVENT, &snapshot);
+        let batch = app.commit().unwrap();
+        check_run(&app, &batch, name, 30.0);
+        let row = app.measure(control(&batch, name).unwrap()).unwrap();
+        let remove = app
+            .measure(control(&batch, &format!("移除 {name}")).unwrap())
+            .unwrap();
+        assert!(row.frame.size.height.0 >= 45.0);
+        assert!(row.page.x.0 + row.frame.size.width.0 <= remove.page.x.0);
+        assert!(remove.page.x.0 + remove.frame.size.width.0 <= width);
+    }
+}
+
+#[test]
+fn enlarged_theme_choices_wrap_without_overlapping_the_next_setting() {
+    use crate::settings_surface::{SETTINGS_ACTION_CHANNEL, SettingsSurface};
+    for width in [480.0, 760.0, 761.0, 900.0, 1280.0] {
+        let (app, batch) = mount_scaled(
+            Root::of::<SettingsSurface>(),
+            SETTINGS_ACTION_CHANNEL,
+            width,
+            2.0,
+        );
+        let bounds = |label| app.measure(control(&batch, label).unwrap()).unwrap();
+        let next_row = bounds("纯色");
+        for label in ["跟随系统", "浅色", "深色", "OLED 纯黑"] {
+            let card = bounds(label);
+            assert!(
+                card.page.x.0 + card.frame.size.width.0 <= width,
+                "{width}: {label} {card:?}"
+            );
+            assert!(card.page.y.0 + card.frame.size.height.0 <= next_row.page.y.0);
+            check_run(&app, &batch, label, 30.0);
+        }
+    }
+}
+
+#[test]
+fn confirmation_readouts_and_actions_have_room_for_enlarged_text() {
+    use crate::{
+        ConfirmDialogSurface,
+        confirm_dialog::{
+            CONFIRM_DIALOG_ACTION_CHANNEL, CONFIRM_DIALOG_STATE_EVENT, ConfirmDialogState,
+        },
+    };
+    use mosaic_core::overlay::ConfirmDialogKind;
+
+    for scale in [1.0, 2.0] {
+        let (mut app, _) = mount_scaled(
+            Root::of::<ConfirmDialogSurface>(),
+            CONFIRM_DIALOG_ACTION_CHANNEL,
+            460.0,
+            scale,
+        );
+        let prompt = ConfirmDialogState {
+            dialog: Some(ConfirmDialogKind::CloseWindow {
+                unexported_count: 12,
+            }),
+        };
+        app.host_event(
+            CONFIRM_DIALOG_STATE_EVENT,
+            &serde_json::to_value(prompt).unwrap(),
+        );
+        let dialog = app.commit().unwrap();
+        check_run(&app, &dialog, "退出 Mosaic？", 17.0 * scale);
+        check_run(&app, &dialog, "12", 14.0 * scale);
+        check_run(&app, &dialog, "仍然退出", 15.0 * scale);
+        for label in ["取消", "仍然退出"] {
+            let button = app.measure(control(&dialog, label).unwrap()).unwrap();
+            assert!(button.page.x.0 >= 0.0 && button.page.x.0 + button.frame.size.width.0 <= 460.0);
+            assert!(button.frame.size.height.0 >= 15.0 * scale * 1.5);
+        }
+    }
 }
 
 pub fn assert_hint(

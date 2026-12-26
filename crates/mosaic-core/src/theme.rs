@@ -8,11 +8,19 @@ use serde::{Deserialize, Serialize};
 
 /// Typography scale constants matching `DESIGN.md` (`style:native-glass`).
 pub const DISPLAY_PX: f32 = 24.0;
-pub const TITLE_PX: f32 = 15.0;
-pub const BODY_PX: f32 = 13.0;
-pub const META_PX: f32 = 12.0;
-pub const CODE_PX: f32 = 12.0;
-pub const BODY_LINE_HEIGHT: f32 = 1.45;
+pub const TITLE_PX: f32 = 17.0;
+pub const BODY_PX: f32 = 15.0;
+pub const META_PX: f32 = 14.0;
+pub const CODE_PX: f32 = 14.0;
+pub const DISPLAY_LINE_HEIGHT: f32 = 1.25;
+pub const TITLE_LINE_HEIGHT: f32 = 1.4;
+pub const BODY_LINE_HEIGHT: f32 = 1.5;
+pub const META_LINE_HEIGHT: f32 = 1.4;
+
+/// The Host Shell's rem is the effective body size (preference × OS text scale).
+/// NSH uses the logical px values above with its own environment multiplier.
+pub const META_REM: f32 = META_PX / BODY_PX;
+pub const TITLE_REM: f32 = TITLE_PX / BODY_PX;
 
 /// Corner radius scale (`DESIGN.md`).
 pub const RADIUS_CHECK: f32 = 4.0;

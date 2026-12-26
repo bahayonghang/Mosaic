@@ -271,6 +271,30 @@ fn query_reduce_motion() -> bool {
 /// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`).
 #[cfg(windows)]
 fn query_system_transparency() -> bool {
+    // Key absent on fresh profiles means OS default (transparency enabled).
+    user_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "EnableTransparency",
+    ) != Some(0)
+}
+
+/// Windows accessibility text enlargement, independent of per-monitor DPI.
+/// Ignore unsupported registry values just like the NSH Windows backend.
+pub fn query_text_scale() -> f32 {
+    #[cfg(windows)]
+    {
+        user_dword(r"Software\Microsoft\Accessibility", "TextScaleFactor")
+            .filter(|percent| (100..=225).contains(percent))
+            .map_or(1.0, |percent| percent as f32 / 100.0)
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
+#[cfg(windows)]
+fn user_dword(subkey: &str, value_name: &str) -> Option<u32> {
     use std::ffi::c_void;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 
@@ -278,8 +302,8 @@ fn query_system_transparency() -> bool {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value_name = to_wide("EnableTransparency");
+    let subkey = to_wide(subkey);
+    let value_name = to_wide(value_name);
     let mut data: u32 = 1;
     let mut data_len = std::mem::size_of::<u32>() as u32;
 
@@ -295,12 +319,7 @@ fn query_system_transparency() -> bool {
             &raw mut data_len,
         )
     };
-    if status == 0 {
-        data != 0
-    } else {
-        // Key absent on fresh profiles means OS default (transparency enabled).
-        true
-    }
+    (status == 0).then_some(data)
 }
 
 #[cfg(test)]
