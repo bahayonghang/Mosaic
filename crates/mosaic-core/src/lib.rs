@@ -8,6 +8,7 @@ pub mod material;
 pub mod mosaic;
 pub mod mosaic_types;
 pub mod overlay;
+pub mod pdf;
 pub mod settings;
 pub mod theme;
 pub mod windows_os;

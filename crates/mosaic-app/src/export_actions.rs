@@ -107,6 +107,52 @@ pub fn build_save_as_image_dialog(source_path: &Path, export_suffix: &str) -> rf
     dialog
 }
 
+/// Computes the PDF Save As dialog directory, `<stem><suffix>.pdf` default filename, and strict
+/// PDF-only filter (`#8` AC6).
+pub fn save_as_pdf_dialog_spec(source_path: &Path, export_suffix: &str) -> SaveAsDialogSpec {
+    let suffix = validate_and_normalize_export_suffix(export_suffix)
+        .unwrap_or_else(|_| DEFAULT_EXPORT_SUFFIX.to_owned());
+
+    let default_file_name = build_default_export_path(source_path, &suffix, Some("pdf"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("export{suffix}.pdf"));
+
+    let initial_dir = source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    SaveAsDialogSpec {
+        initial_dir,
+        default_file_name,
+        filters: vec![("PDF 文档", &["pdf"])],
+    }
+}
+
+/// Builds a configured `rfd::AsyncFileDialog` for PDF Save As with a PDF-only filter (`#8` AC6).
+pub fn build_save_as_pdf_dialog(source_path: &Path, export_suffix: &str) -> rfd::AsyncFileDialog {
+    let spec = save_as_pdf_dialog_spec(source_path, export_suffix);
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("另存为 PDF")
+        .set_file_name(&spec.default_file_name);
+    if let Some(dir) = spec.initial_dir.as_deref() {
+        dialog = dialog.set_directory(dir);
+    }
+    for (label, exts) in spec.filters {
+        dialog = dialog.add_filter(label, exts);
+    }
+    dialog
+}
+
+/// Opens the native Save As dialog for a PDF document and returns the chosen path, if any.
+pub async fn pick_save_as_pdf_path(source_path: PathBuf, export_suffix: String) -> Option<PathBuf> {
+    let handle = build_save_as_pdf_dialog(&source_path, &export_suffix)
+        .save_file()
+        .await?;
+    Some(handle.path().to_path_buf())
+}
+
 /// Opens the native Save As dialog for an image document and returns the chosen path, if any.
 pub async fn pick_save_as_image_path(
     source_path: PathBuf,
@@ -155,6 +201,21 @@ pub fn reveal_in_explorer(path: &Path) -> std::io::Result<()> {
 /// Formats sequential Export All live progress copy (`"正在导出 {current}/{total}…"`).
 pub fn format_export_progress(current: usize, total: usize) -> String {
     format!("正在导出 {current}/{total}…")
+}
+
+/// Formats per-page PDF export progress for both single-document export and mixed batch
+/// `Export All` (`"正在导出 2/3（第 4/10 页）…"` / `"正在导出（第 4/10 页）…"`).
+pub fn format_export_pdf_page_progress(
+    doc_current: usize,
+    doc_total: usize,
+    page_current: usize,
+    page_total: usize,
+) -> String {
+    if doc_total > 1 {
+        format!("正在导出 {doc_current}/{doc_total}（第 {page_current}/{page_total} 页）…")
+    } else {
+        format!("正在导出（第 {page_current}/{page_total} 页）…")
+    }
 }
 
 /// Unified Host Shell toast model supporting import summaries, export completions with clickable
@@ -385,9 +446,27 @@ mod tests {
 
     use super::{
         EXPORT_TOAST_DISMISS_ID, EXPORT_TOAST_ID, EXPORT_TOAST_OPEN_FOLDER_ID, ShellToast,
-        evaluate_window_close_guard, format_explorer_select_arg, format_export_progress,
-        render_shell_toast, save_as_dialog_spec,
+        evaluate_window_close_guard, format_explorer_select_arg, format_export_pdf_page_progress,
+        format_export_progress, render_shell_toast, save_as_dialog_spec, save_as_pdf_dialog_spec,
     };
+
+    #[test]
+    fn save_as_pdf_dialog_spec_enforces_pdf_only_filter_and_default_name() {
+        let spec = save_as_pdf_dialog_spec(Path::new(r"D:\docs\合同.PDF"), "  _打码版  ");
+        assert_eq!(spec.initial_dir, Some(PathBuf::from(r"D:\docs")));
+        assert_eq!(spec.default_file_name, "合同_打码版.pdf");
+        assert_eq!(spec.filters.len(), 1);
+        assert_eq!(spec.filters[0].1, &["pdf"]);
+
+        assert_eq!(
+            format_export_pdf_page_progress(2, 3, 4, 10),
+            "正在导出 2/3（第 4/10 页）…"
+        );
+        assert_eq!(
+            format_export_pdf_page_progress(1, 1, 2, 5),
+            "正在导出（第 2/5 页）…"
+        );
+    }
 
     #[test]
     fn save_as_dialog_spec_prioritizes_source_format_and_builds_default_name() {

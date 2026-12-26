@@ -54,6 +54,11 @@ test:
 [group('quality')]
 ci: fmt-check clippy test
 
+# 下载、校验 SHA-256 并部署版本锁定的 PDFium 动态库（不依赖系统 PATH）
+[group('build')]
+fetch-pdfium *args:
+    python scripts/fetch_pdfium.py {{args}}
+
 # 构建 release 桌面可执行文件
 [group('build')]
 build:

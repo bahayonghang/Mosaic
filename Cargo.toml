@@ -33,6 +33,8 @@ directories = "6.0.0"
 open = "5.4.5"
 rfd = "0.18.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+pdfium-render = "0.9.8"
+lopdf = "0.48.0"
 rayon = "1.12.0"
 same-file = "1.0.6"
 smallvec = "1"

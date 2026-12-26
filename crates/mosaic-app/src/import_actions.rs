@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 use mosaic_core::{
     import_scanner::{
-        IMAGE_EXTENSIONS, ImportScanFilter, ImportScanResult, format_import_toast,
-        scan_import_paths,
+        ALL_SUPPORTED_EXTENSIONS, IMAGE_EXTENSIONS, ImportScanFilter, ImportScanResult,
+        PDF_EXTENSIONS, format_import_toast, scan_import_paths,
     },
     overlay::OverlayStack,
     theme::{BODY_PX, META_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeTokens},
@@ -22,8 +22,11 @@ use mosaic_core::{
 
 use crate::theme_bridge::to_gpui_hsla;
 
-/// Image extensions accepted by `#4`'s native file picker (`JPG`/`JPEG`/`PNG`/`WebP`/`BMP`).
+/// Supported raster image extensions (`JPG`/`JPEG`/`PNG`/`WebP`/`BMP`).
 pub const IMAGE_PICKER_EXTENSIONS: &[&str] = IMAGE_EXTENSIONS;
+
+/// All supported Mosaic document extensions (`JPG`/`JPEG`/`PNG`/`WebP`/`BMP`/`PDF`, `#8` AC6).
+pub const DOCUMENT_PICKER_EXTENSIONS: &[&str] = ALL_SUPPORTED_EXTENSIONS;
 
 /// Element ID for the window drag-and-drop overlay banner shown when documents are open.
 pub const DROP_OVERLAY_BANNER_ID: &str = "mosaic-drop-overlay-banner";
@@ -31,11 +34,16 @@ pub const DROP_OVERLAY_BANNER_ID: &str = "mosaic-drop-overlay-banner";
 /// Element ID for the opaque import summary toast notification.
 pub const IMPORT_TOAST_ID: &str = "mosaic-import-toast";
 
-/// Builds a configured `rfd::AsyncFileDialog` for picking one or more supported raster images.
+/// Builds a configured `rfd::AsyncFileDialog` for picking one or more supported images or PDFs.
 pub fn build_image_file_dialog(initial_dir: Option<&Path>) -> rfd::AsyncFileDialog {
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title("打开图片")
-        .add_filter("支持的图片 (JPG/PNG/WebP/BMP)", IMAGE_PICKER_EXTENSIONS);
+        .set_title("打开文件")
+        .add_filter(
+            "支持的文件 (JPG/PNG/WebP/BMP/PDF)",
+            DOCUMENT_PICKER_EXTENSIONS,
+        )
+        .add_filter("图片 (JPG/PNG/WebP/BMP)", IMAGE_PICKER_EXTENSIONS)
+        .add_filter("PDF 文档 (PDF)", PDF_EXTENSIONS);
     if let Some(dir) = initial_dir {
         dialog = dialog.set_directory(dir);
     }
@@ -122,7 +130,7 @@ pub fn render_drop_overlay_banner(
         div()
             .id(DROP_OVERLAY_BANNER_ID)
             .role(Role::Status)
-            .aria_label("松开以导入图片或文件夹")
+            .aria_label("松开以导入图片、PDF 或文件夹")
             .absolute()
             .inset_3()
             .flex()
@@ -140,14 +148,14 @@ pub fn render_drop_overlay_banner(
                     .text_size(px(TITLE_PX))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_hsla(tokens.ink))
-                    .child("松开以导入图片或文件夹"),
+                    .child("松开以导入图片、PDF 或文件夹"),
             )
             .child(
                 div()
                     .text_size(px(META_PX))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(to_gpui_hsla(tokens.muted))
-                    .child("支持 JPG、PNG、WebP、BMP"),
+                    .child("支持 JPG、PNG、WebP、BMP、PDF"),
             )
             .into_any_element(),
     )
@@ -360,17 +368,25 @@ mod tests {
     async fn async_import_scan_runs_on_background_executor(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("scan.png");
+        let pdf = dir.path().join("contract.pdf");
         fs::write(&img, b"x").unwrap();
+        fs::write(&pdf, b"x").unwrap();
+
+        assert!(super::DOCUMENT_PICKER_EXTENSIONS.contains(&"pdf"));
+        assert!(super::DOCUMENT_PICKER_EXTENSIONS.contains(&"jpg"));
 
         let task = cx.update(|cx| {
             spawn_import_scan(
                 vec![dir.path().to_path_buf()],
-                ImportScanFilter::ImagesOnly,
+                ImportScanFilter::ImagesAndPdf,
                 cx,
             )
         });
         let result = task.await;
-        assert_eq!(result.documents.len(), 1);
-        assert_eq!(result.documents[0].display_name, "scan.png");
+        assert_eq!(result.documents.len(), 2);
+        assert_eq!(result.documents[0].display_name, "contract.pdf");
+        assert_eq!(result.documents[0].kind, DocumentKind::Pdf);
+        assert_eq!(result.documents[1].display_name, "scan.png");
+        assert_eq!(result.documents[1].kind, DocumentKind::Image);
     }
 }

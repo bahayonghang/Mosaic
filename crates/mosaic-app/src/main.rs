@@ -5,6 +5,7 @@
 mod export_actions;
 mod import_actions;
 mod overlay_guard;
+mod page_nav;
 mod pixel_mark;
 mod root_plugin;
 mod settings_popover;

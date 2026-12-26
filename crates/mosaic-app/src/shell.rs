@@ -28,6 +28,12 @@ use mosaic_core::{
         MosaicSizes, MosaicTool, SourcePoint, default_mosaic_sizes, step_brush_radius,
     },
     overlay::ConfirmDialogKind,
+    pdf::{
+        PdfCacheKey, PdfDocumentMeta, PdfPageCache, export_pdf_non_overwriting, export_pdf_save_as,
+        open_pdf_metadata, render_pdf_page_rgba, scale_block_size_to_render_space,
+        scale_op_to_render_space, scale_point_to_render_space, scale_radius_to_render_space,
+        zoom_render_dimensions,
+    },
     settings::{AppSettings, load_settings, save_settings, validate_and_normalize_export_suffix},
     theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeMode},
     windows_os::{
@@ -57,14 +63,16 @@ use nsh_platform_gpui::{App as NshApp, AppOptions, AppView, Root as NshRoot};
 
 use crate::{
     export_actions::{
-        ShellToast, evaluate_window_close_guard, format_export_progress, pick_save_as_image_path,
-        render_shell_toast, reveal_in_explorer,
+        ShellToast, evaluate_window_close_guard, format_export_pdf_page_progress,
+        format_export_progress, pick_save_as_image_path, pick_save_as_pdf_path, render_shell_toast,
+        reveal_in_explorer,
     },
     import_actions::{
         ImportToast, accept_drop_paths, can_accept_external_paths, pick_image_files,
         pick_import_folder, render_drop_overlay_banner, spawn_import_scan,
     },
     overlay_guard::{OverlayInputGuard, OverlayKeyHandling},
+    page_nav::PageNav,
     root_plugin::ActiveMaterialGlobal,
     shortcuts::{
         ShortcutContext, ShortcutDecision, SpacePanState, WorkspaceShortcut, route_key_down,
@@ -188,33 +196,323 @@ impl ImageEditSession {
     }
 }
 
+/// Quantizes continuous viewport zoom into discrete PDF render tiers so wheel zooming avoids
+/// thrashing PDFium on every minor step while still re-rendering sharply at high zoom levels.
+pub(crate) fn quantize_pdf_render_zoom(zoom: f32) -> f32 {
+    const TIERS: &[f32] = &[
+        0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0,
+    ];
+    let z = if zoom.is_finite() {
+        zoom.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    for &tier in TIERS {
+        if z <= tier + 0.01 {
+            return tier;
+        }
+    }
+    8.0
+}
+
+struct PdfActivePageSurface {
+    key: PdfCacheKey,
+    surface: MosaicSurfaceBuffer,
+    render_image: Option<Arc<RenderImage>>,
+}
+
+struct PdfEditSession {
+    source_path: PathBuf,
+    meta: PdfDocumentMeta,
+    current_page: usize,
+    page_redactions: Vec<PageRedactionState>,
+    page_cache: PdfPageCache,
+    sizes: MosaicSizes,
+    default_sizes: MosaicSizes,
+    active_surface: Option<PdfActivePageSurface>,
+    pending_render_key: Option<PdfCacheKey>,
+    page_render_error: Option<String>,
+}
+
+impl PdfEditSession {
+    fn from_meta(source_path: PathBuf, meta: PdfDocumentMeta) -> Self {
+        let page_count = meta.page_count.max(1);
+        let default_sizes = meta.default_sizes;
+        Self {
+            source_path,
+            meta,
+            current_page: 0,
+            page_redactions: vec![PageRedactionState::new(); page_count],
+            page_cache: PdfPageCache::default(),
+            sizes: default_sizes,
+            default_sizes,
+            active_surface: None,
+            pending_render_key: None,
+            page_render_error: None,
+        }
+    }
+
+    fn page_count(&self) -> usize {
+        self.meta.page_count.max(1)
+    }
+
+    fn canonical_size(&self, page_index: usize) -> (u32, u32) {
+        self.meta.page_size(page_index).unwrap_or((1, 1))
+    }
+
+    fn current_canonical_dimensions(&self) -> (u32, u32) {
+        self.canonical_size(self.current_page)
+    }
+
+    fn current_redaction(&self) -> &PageRedactionState {
+        &self.page_redactions[self.current_page]
+    }
+
+    fn current_redaction_mut(&mut self) -> &mut PageRedactionState {
+        &mut self.page_redactions[self.current_page]
+    }
+
+    fn has_any_ops(&self) -> bool {
+        self.page_redactions.iter().any(PageRedactionState::has_ops)
+    }
+
+    fn page_ops_snapshot(&self) -> Vec<Vec<MosaicOp>> {
+        self.page_redactions
+            .iter()
+            .map(|r| r.ops().to_vec())
+            .collect()
+    }
+
+    fn is_at_default_sizes(&self) -> bool {
+        self.sizes == self.default_sizes
+    }
+
+    fn active_render_image(&self) -> Option<Arc<RenderImage>> {
+        self.active_surface
+            .as_ref()
+            .filter(|s| s.key.page_index == self.current_page)
+            .and_then(|s| s.render_image.clone())
+    }
+
+    fn clear_cache(&mut self) {
+        self.page_cache.clear();
+        self.active_surface = None;
+        self.pending_render_key = None;
+    }
+
+    fn install_rendered_page(&mut self, key: PdfCacheKey, base_source: Arc<SourceImage>) {
+        let (cw, ch) = self.canonical_size(key.page_index);
+        let (rw, rh) = (base_source.width, base_source.height);
+        let mut surface = MosaicSurfaceBuffer::new(base_source);
+        if let Some(redaction) = self.page_redactions.get(key.page_index)
+            && redaction.has_ops()
+        {
+            let scaled_ops: Vec<MosaicOp> = redaction
+                .ops()
+                .iter()
+                .map(|op| scale_op_to_render_space(op, cw, ch, rw, rh))
+                .collect();
+            surface.recompute_full(&scaled_ops, None);
+        }
+        let render_image = build_gpui_render_image_rotated(rw, rh, surface.composite_rgba(), 0);
+        self.active_surface = Some(PdfActivePageSurface {
+            key,
+            surface,
+            render_image,
+        });
+        self.page_render_error = None;
+    }
+
+    fn apply_canonical_op_to_active_surface(&mut self, op: &MosaicOp) {
+        let (cw, ch) = self.current_canonical_dimensions();
+        let page = self.current_page;
+        if let Some(active) = self.active_surface.as_mut()
+            && active.key.page_index == page
+        {
+            let (rw, rh) = (active.surface.width(), active.surface.height());
+            let scaled = scale_op_to_render_space(op, cw, ch, rw, rh);
+            if active.surface.apply_op(&scaled, None).is_some() {
+                active.render_image =
+                    build_gpui_render_image_rotated(rw, rh, active.surface.composite_rgba(), 0);
+            }
+        }
+    }
+
+    fn apply_canonical_brush_segment_to_active_surface(
+        &mut self,
+        from: SourcePoint,
+        to: SourcePoint,
+        radius: f32,
+        block_size: u32,
+    ) {
+        let (cw, ch) = self.current_canonical_dimensions();
+        let page = self.current_page;
+        if let Some(active) = self.active_surface.as_mut()
+            && active.key.page_index == page
+        {
+            let (rw, rh) = (active.surface.width(), active.surface.height());
+            let s_from = scale_point_to_render_space(from, cw, ch, rw, rh);
+            let s_to = scale_point_to_render_space(to, cw, ch, rw, rh);
+            let s_radius = scale_radius_to_render_space(radius, cw, ch, rw, rh);
+            let s_block = scale_block_size_to_render_space(block_size, cw, ch, rw, rh);
+            if active
+                .surface
+                .apply_brush_segment(s_from, s_to, s_radius, s_block, None)
+                .is_some()
+            {
+                active.render_image =
+                    build_gpui_render_image_rotated(rw, rh, active.surface.composite_rgba(), 0);
+            }
+        }
+    }
+
+    fn undo_current_page(&mut self) -> bool {
+        let (cw, ch) = self.current_canonical_dimensions();
+        let page = self.current_page;
+        let Some((undone_op, _)) = self.page_redactions[page].undo(cw, ch) else {
+            return false;
+        };
+        if let Some(active) = self.active_surface.as_mut()
+            && active.key.page_index == page
+        {
+            let (rw, rh) = (active.surface.width(), active.surface.height());
+            let scaled_undone = scale_op_to_render_space(&undone_op, cw, ch, rw, rh);
+            if let Some(dirty) = scaled_undone.dirty_rect(rw, rh) {
+                let scaled_remaining: Vec<MosaicOp> = self.page_redactions[page]
+                    .ops()
+                    .iter()
+                    .map(|op| scale_op_to_render_space(op, cw, ch, rw, rh))
+                    .collect();
+                active
+                    .surface
+                    .recompute_dirty_rect(dirty, &scaled_remaining, None);
+                active.render_image =
+                    build_gpui_render_image_rotated(rw, rh, active.surface.composite_rgba(), 0);
+            }
+        }
+        true
+    }
+
+    fn redo_current_page(&mut self) -> bool {
+        let (cw, ch) = self.current_canonical_dimensions();
+        let page = self.current_page;
+        let Some((redone_op, _)) = self.page_redactions[page].redo(cw, ch) else {
+            return false;
+        };
+        self.apply_canonical_op_to_active_surface(&redone_op);
+        true
+    }
+}
+
 enum DocLoadState {
     Loading,
-    Ready(ImageEditSession),
+    ReadyImage(ImageEditSession),
+    ReadyPdf(PdfEditSession),
     Error(String),
+}
+
+enum ExportDocPayload {
+    Image {
+        rotation_quarter_turns: u8,
+        loaded_rgba: Option<(Vec<u8>, u32, u32)>,
+    },
+    Pdf {
+        page_ops: Vec<Vec<MosaicOp>>,
+    },
 }
 
 struct ExportDocSnapshot {
     source_path: PathBuf,
     display_name: String,
-    kind: DocumentKind,
-    rotation_quarter_turns: u8,
     pre_export_version: u64,
-    loaded_rgba: Option<(Vec<u8>, u32, u32)>,
+    payload: ExportDocPayload,
 }
 
 impl ExportDocSnapshot {
-    fn into_rgba(self) -> Result<(PathBuf, u8, Vec<u8>, u32, u32), String> {
-        let source_path = self.source_path;
-        let rotation = self.rotation_quarter_turns;
-        let (rgba, width, height) = match self.loaded_rgba {
-            Some(buf) => buf,
-            None => {
-                let src = load_image_from_path(&source_path).map_err(|e| e.to_string())?;
-                (src.rgba.clone(), src.width, src.height)
+    fn is_pdf(&self) -> bool {
+        matches!(self.payload, ExportDocPayload::Pdf { .. })
+    }
+
+    fn execute_non_overwriting<F>(
+        self,
+        export_suffix: &str,
+        on_pdf_page_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(usize, usize),
+    {
+        match self.payload {
+            ExportDocPayload::Image {
+                rotation_quarter_turns,
+                loaded_rgba,
+            } => {
+                let (rgba, width, height) = match loaded_rgba {
+                    Some(buf) => buf,
+                    None => {
+                        let src =
+                            load_image_from_path(&self.source_path).map_err(|e| e.to_string())?;
+                        (src.rgba.clone(), src.width, src.height)
+                    }
+                };
+                export_image_non_overwriting(
+                    &self.source_path,
+                    &rgba,
+                    width,
+                    height,
+                    rotation_quarter_turns,
+                    export_suffix,
+                )
+                .map_err(|e| e.to_string())
             }
-        };
-        Ok((source_path, rotation, rgba, width, height))
+            ExportDocPayload::Pdf { page_ops } => export_pdf_non_overwriting(
+                &self.source_path,
+                &page_ops,
+                export_suffix,
+                on_pdf_page_progress,
+            )
+            .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn execute_save_as<F>(
+        self,
+        target_path: &std::path::Path,
+        on_pdf_page_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(usize, usize),
+    {
+        match self.payload {
+            ExportDocPayload::Image {
+                rotation_quarter_turns,
+                loaded_rgba,
+            } => {
+                let (rgba, width, height) = match loaded_rgba {
+                    Some(buf) => buf,
+                    None => {
+                        let src =
+                            load_image_from_path(&self.source_path).map_err(|e| e.to_string())?;
+                        (src.rgba.clone(), src.width, src.height)
+                    }
+                };
+                export_image_save_as(
+                    &self.source_path,
+                    target_path,
+                    &rgba,
+                    width,
+                    height,
+                    rotation_quarter_turns,
+                )
+                .map_err(|e| e.to_string())
+            }
+            ExportDocPayload::Pdf { page_ops } => export_pdf_save_as(
+                &self.source_path,
+                target_path,
+                &page_ops,
+                on_pdf_page_progress,
+            )
+            .map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -275,6 +573,7 @@ pub struct MosaicShell {
     toast: Option<ShellToast>,
     root_focus: FocusHandle,
     viewport_focus: FocusHandle,
+    page_nav: Entity<PageNav>,
     empty_state_view: Entity<AppView>,
     folder_tree_view: Entity<AppView>,
     settings_view: Entity<AppView>,
@@ -447,6 +746,18 @@ impl MosaicShell {
 
         let root_focus = cx.focus_handle();
         let viewport_focus = cx.focus_handle();
+        let weak_page_nav = cx.weak_entity();
+        let focus_for_page_nav = viewport_focus.clone();
+        let page_nav = cx.new(|cx| {
+            let mut nav = PageNav::new(window, cx);
+            nav.set_restore_focus(focus_for_page_nav);
+            nav.set_on_navigate(Rc::new(move |page_1based, window, cx| {
+                let _ = weak_page_nav.update(cx, |shell, cx| {
+                    shell.go_to_active_pdf_page(page_1based.saturating_sub(1), window, cx);
+                });
+            }));
+            nav
+        });
         let toolbar_cache =
             ToolbarSessionCache::with_focus_handles(cx.focus_handle(), cx.focus_handle());
         let settings_trigger_focus = cx.focus_handle();
@@ -515,6 +826,7 @@ impl MosaicShell {
             toast: None,
             root_focus,
             viewport_focus,
+            page_nav,
             empty_state_view,
             folder_tree_view,
             settings_view,
@@ -610,18 +922,46 @@ impl MosaicShell {
         self.workspace.active_document_id().map(str::to_owned)
     }
 
-    fn active_session(&self) -> Option<&ImageEditSession> {
-        let id = self.workspace.active_document_id()?;
+    fn active_sizes(&self) -> MosaicSizes {
+        let Some(id) = self.workspace.active_document_id() else {
+            return MosaicSizes::clamped(16, 32);
+        };
         match self.doc_sessions.get(id) {
-            Some(DocLoadState::Ready(session)) => Some(session),
-            _ => None,
+            Some(DocLoadState::ReadyImage(session)) => session.sizes,
+            Some(DocLoadState::ReadyPdf(session)) => session.sizes,
+            _ => MosaicSizes::clamped(16, 32),
         }
     }
 
-    fn active_sizes(&self) -> MosaicSizes {
-        self.active_session()
-            .map(|s| s.sizes)
-            .unwrap_or_else(|| MosaicSizes::clamped(16, 32))
+    fn remove_doc_session(&mut self, doc_id: &str) {
+        if let Some(DocLoadState::ReadyPdf(mut pdf)) = self.doc_sessions.remove(doc_id) {
+            pdf.clear_cache();
+            drop(pdf);
+        }
+    }
+
+    fn clear_all_doc_sessions(&mut self) {
+        for (_, state) in self.doc_sessions.drain() {
+            if let DocLoadState::ReadyPdf(mut pdf) = state {
+                pdf.clear_cache();
+                drop(pdf);
+            }
+        }
+    }
+
+    fn sync_page_nav(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_id) = self.workspace.active_document_id() else {
+            return;
+        };
+        if let Some(DocLoadState::ReadyPdf(pdf)) = self.doc_sessions.get(doc_id) {
+            let page_1based = pdf.current_page + 1;
+            let page_count = pdf.page_count();
+            let has_ops = pdf.current_redaction().has_ops();
+            let tokens = self.resolved.tokens;
+            self.page_nav.update(cx, |nav, cx| {
+                nav.sync_state(page_1based, page_count, has_ops, tokens, window, cx);
+            });
+        }
     }
 
     fn ensure_active_document_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -636,12 +976,19 @@ impl MosaicShell {
         let rotation = doc.rotation_quarter_turns;
 
         match self.doc_sessions.get(&doc_id) {
-            Some(DocLoadState::Ready(session)) => {
+            Some(DocLoadState::ReadyImage(session)) => {
                 self.viewport.set_document(
                     session.surface.width(),
                     session.surface.height(),
                     rotation,
                 );
+                return;
+            }
+            Some(DocLoadState::ReadyPdf(session)) => {
+                let (cw, ch) = session.current_canonical_dimensions();
+                self.viewport.set_document(cw, ch, 0);
+                self.sync_page_nav(window, cx);
+                self.maybe_render_active_pdf_page(window, cx);
                 return;
             }
             Some(DocLoadState::Loading) => return,
@@ -652,49 +999,177 @@ impl MosaicShell {
             None => {}
         }
 
-        if doc_kind != DocumentKind::Image {
-            self.doc_sessions.insert(
-                doc_id,
-                DocLoadState::Error("PDF 渲染引擎将在工单 #8 接入".to_owned()),
-            );
-            self.viewport.set_document(0, 0, 0);
-            return;
-        }
-
         self.doc_sessions
             .insert(doc_id.clone(), DocLoadState::Loading);
-        let load_task = cx
-            .background_executor()
-            .spawn(async move { load_image_from_path(&source_path) });
+
+        match doc_kind {
+            DocumentKind::Image => {
+                let load_task = cx
+                    .background_executor()
+                    .spawn(async move { load_image_from_path(&source_path) });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let result = load_task.await;
+                    let _ = weak.update_in(cx, |shell, _window, cx| {
+                        let Some(doc) = shell.workspace.document(&doc_id) else {
+                            shell.remove_doc_session(&doc_id);
+                            return;
+                        };
+                        let rot = doc.rotation_quarter_turns;
+                        match result {
+                            Ok(source) => {
+                                let w = source.width;
+                                let h = source.height;
+                                let session = ImageEditSession::from_source(source, rot);
+                                shell
+                                    .doc_sessions
+                                    .insert(doc_id.clone(), DocLoadState::ReadyImage(session));
+                                if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                                    shell.viewport.set_document(w, h, rot);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                shell
+                                    .doc_sessions
+                                    .insert(doc_id.clone(), DocLoadState::Error(msg.clone()));
+                                shell.toast = Some(ShellToast::export_error(msg));
+                                if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                                    shell.viewport.set_document(0, 0, 0);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            DocumentKind::Pdf => {
+                let path_for_meta = source_path.clone();
+                let meta_task = cx
+                    .background_executor()
+                    .spawn(async move { open_pdf_metadata(&path_for_meta) });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let result = meta_task.await;
+                    let _ = weak.update_in(cx, |shell, window, cx| {
+                        if shell.workspace.document(&doc_id).is_none() {
+                            shell.remove_doc_session(&doc_id);
+                            return;
+                        }
+                        match result {
+                            Ok(meta) => {
+                                let session = PdfEditSession::from_meta(source_path, meta);
+                                let (cw, ch) = session.current_canonical_dimensions();
+                                shell
+                                    .doc_sessions
+                                    .insert(doc_id.clone(), DocLoadState::ReadyPdf(session));
+                                if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                                    shell.viewport.set_document(cw, ch, 0);
+                                    shell.sync_page_nav(window, cx);
+                                    shell.maybe_render_active_pdf_page(window, cx);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                shell
+                                    .doc_sessions
+                                    .insert(doc_id.clone(), DocLoadState::Error(msg.clone()));
+                                shell.toast = Some(ShellToast::export_error(msg));
+                                if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                                    shell.viewport.set_document(0, 0, 0);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Renders the currently visible PDF page on demand at zoom-appropriate resolution (within
+    /// `8192px` cap), serving instant LRU cache hits and discarding superseded/removed renders.
+    fn maybe_render_active_pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return;
+        };
+        let render_zoom = quantize_pdf_render_zoom(self.viewport.zoom);
+        let Some((source_path, key)) = ({
+            let Some(DocLoadState::ReadyPdf(pdf)) = self.doc_sessions.get_mut(&doc_id) else {
+                return;
+            };
+            let page_index = pdf.current_page;
+            let (cw, ch) = pdf.current_canonical_dimensions();
+            let (rw, rh) = zoom_render_dimensions(cw, ch, render_zoom);
+            let key = PdfCacheKey::new(page_index, rw, rh);
+
+            if pdf
+                .active_surface
+                .as_ref()
+                .is_some_and(|surface| surface.key == key)
+            {
+                pdf.pending_render_key = None;
+                return;
+            }
+            if let Some(cached) = pdf.page_cache.get(key) {
+                pdf.install_rendered_page(key, cached);
+                pdf.pending_render_key = None;
+                cx.notify();
+                return;
+            }
+            if pdf.pending_render_key == Some(key) {
+                return;
+            }
+            if pdf
+                .active_surface
+                .as_ref()
+                .is_some_and(|surface| surface.key.page_index != page_index)
+            {
+                if let Some((fallback_key, fallback_img)) =
+                    pdf.page_cache.get_latest_for_page(page_index)
+                {
+                    pdf.install_rendered_page(fallback_key, fallback_img);
+                } else {
+                    pdf.active_surface = None;
+                }
+            }
+            pdf.pending_render_key = Some(key);
+            pdf.page_render_error = None;
+            Some((pdf.source_path.clone(), key))
+        }) else {
+            return;
+        };
+
+        let render_task = cx.background_executor().spawn(async move {
+            render_pdf_page_rgba(&source_path, key.page_index, key.render_w, key.render_h)
+        });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = load_task.await;
+            let result = render_task.await;
             let _ = weak.update_in(cx, |shell, _window, cx| {
-                // Only populate if the document still exists in the Workspace.
-                let Some(doc) = shell.workspace.document(&doc_id) else {
-                    shell.doc_sessions.remove(&doc_id);
+                if shell.workspace.document(&doc_id).is_none() {
+                    shell.remove_doc_session(&doc_id);
+                    return;
+                }
+                let Some(DocLoadState::ReadyPdf(pdf)) = shell.doc_sessions.get_mut(&doc_id) else {
                     return;
                 };
-                let rot = doc.rotation_quarter_turns;
                 match result {
                     Ok(source) => {
-                        let w = source.width;
-                        let h = source.height;
-                        let session = ImageEditSession::from_source(source, rot);
-                        shell
-                            .doc_sessions
-                            .insert(doc_id.clone(), DocLoadState::Ready(session));
-                        if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
-                            shell.viewport.set_document(w, h, rot);
+                        let actual_key =
+                            PdfCacheKey::new(key.page_index, source.width, source.height);
+                        pdf.page_cache.insert(actual_key, Arc::clone(&source));
+                        if pdf.current_page == key.page_index && pdf.pending_render_key == Some(key)
+                        {
+                            pdf.pending_render_key = None;
+                            pdf.install_rendered_page(actual_key, source);
                         }
                     }
                     Err(err) => {
-                        let msg = err.to_string();
-                        shell
-                            .doc_sessions
-                            .insert(doc_id.clone(), DocLoadState::Error(msg.clone()));
-                        shell.toast = Some(ShellToast::export_error(msg));
-                        if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
-                            shell.viewport.set_document(0, 0, 0);
+                        if pdf.pending_render_key == Some(key) {
+                            pdf.pending_render_key = None;
+                            let msg = err.to_string();
+                            pdf.page_render_error = Some(msg.clone());
+                            shell.toast = Some(ShellToast::export_error(msg));
                         }
                     }
                 }
@@ -702,6 +1177,38 @@ impl MosaicShell {
             });
         })
         .detach();
+    }
+
+    fn go_to_active_pdf_page(
+        &mut self,
+        target_page_0based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return;
+        };
+        let next_dims = {
+            let Some(DocLoadState::ReadyPdf(pdf)) = self.doc_sessions.get_mut(&doc_id) else {
+                return;
+            };
+            let clamped = target_page_0based.min(pdf.page_count().saturating_sub(1));
+            if clamped == pdf.current_page {
+                None
+            } else {
+                pdf.current_page = clamped;
+                pdf.page_render_error = None;
+                Some(pdf.current_canonical_dimensions())
+            }
+        };
+        if let Some((cw, ch)) = next_dims {
+            self.reset_transient_interaction();
+            self.render_gen.cancel_all();
+            self.viewport.set_document(cw, ch, 0);
+            self.sync_page_nav(window, cx);
+            self.maybe_render_active_pdf_page(window, cx);
+            cx.notify();
+        }
     }
 
     fn set_active_tool(&mut self, tool: MosaicTool, cx: &mut Context<Self>) {
@@ -714,47 +1221,78 @@ impl MosaicShell {
 
     fn set_block_size(&mut self, value: u32, cx: &mut Context<Self>) {
         let clamped = value.clamp(BLOCK_SIZE_MIN, BLOCK_SIZE_MAX);
-        if let Some(id) = self.active_doc_id_owned()
-            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
-        {
-            session.sizes.block_size = clamped;
-            self.render_gen.cancel_all();
-            cx.notify();
+        if let Some(id) = self.active_doc_id_owned() {
+            match self.doc_sessions.get_mut(&id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    session.sizes.block_size = clamped;
+                    self.render_gen.cancel_all();
+                    cx.notify();
+                }
+                Some(DocLoadState::ReadyPdf(session)) => {
+                    session.sizes.block_size = clamped;
+                    self.render_gen.cancel_all();
+                    cx.notify();
+                }
+                _ => {}
+            }
         }
     }
 
     fn set_brush_radius(&mut self, value: u32, cx: &mut Context<Self>) {
         let clamped = value.clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX);
-        if let Some(id) = self.active_doc_id_owned()
-            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
-        {
-            session.sizes.brush_radius = clamped;
-            cx.notify();
+        if let Some(id) = self.active_doc_id_owned() {
+            match self.doc_sessions.get_mut(&id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    session.sizes.brush_radius = clamped;
+                    cx.notify();
+                }
+                Some(DocLoadState::ReadyPdf(session)) => {
+                    session.sizes.brush_radius = clamped;
+                    cx.notify();
+                }
+                _ => {}
+            }
         }
     }
 
     fn reset_active_sizes(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_doc_id_owned()
-            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
-        {
-            session.sizes = session.default_sizes;
-            cx.notify();
+        if let Some(id) = self.active_doc_id_owned() {
+            match self.doc_sessions.get_mut(&id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    session.sizes = session.default_sizes;
+                    cx.notify();
+                }
+                Some(DocLoadState::ReadyPdf(session)) => {
+                    session.sizes = session.default_sizes;
+                    cx.notify();
+                }
+                _ => {}
+            }
         }
     }
 
     fn step_active_brush_radius(&mut self, increase: bool, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_doc_id_owned()
-            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
-        {
-            session.sizes.brush_radius = step_brush_radius(session.sizes.brush_radius, increase);
-            cx.notify();
+        if let Some(id) = self.active_doc_id_owned() {
+            match self.doc_sessions.get_mut(&id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    session.sizes.brush_radius =
+                        step_brush_radius(session.sizes.brush_radius, increase);
+                    cx.notify();
+                }
+                Some(DocLoadState::ReadyPdf(session)) => {
+                    session.sizes.brush_radius =
+                        step_brush_radius(session.sizes.brush_radius, increase);
+                    cx.notify();
+                }
+                _ => {}
+            }
         }
     }
 
     /// Incrementally undoes the top **Mosaic Operation** on the active page using only its
-    /// **Dirty Region**, updates document `version` / **Unexported State**, and syncs Folder Tree
-    /// & toolbar enabled states (`#6` AC1).
-    pub fn undo_active_page(&mut self, cx: &mut Context<Self>) -> bool {
+    /// **Dirty Region**, updates document `version` / **Unexported State**, and syncs Folder Tree,
+    /// `PageNav` badge, & toolbar enabled states (`#6` AC1, `#8` AC2/AC3).
+    pub fn undo_active_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(doc_id) = self.active_doc_id_owned() else {
             return false;
         };
@@ -763,21 +1301,31 @@ impl MosaicShell {
             .document(&doc_id)
             .map(|d| d.rotation_quarter_turns)
             .unwrap_or(0);
-        let has_ops = {
-            let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) else {
-                return false;
-            };
-            self.rect_drag_start_vp = None;
-            self.rect_preview = None;
-            self.active_brush_stroke = None;
-            self.render_gen.cancel_all();
-            if session.undo_incremental(rotation).is_none() {
-                return false;
+        self.rect_drag_start_vp = None;
+        self.rect_preview = None;
+        self.active_brush_stroke = None;
+        self.render_gen.cancel_all();
+
+        let (has_ops, is_pdf) = match self.doc_sessions.get_mut(&doc_id) {
+            Some(DocLoadState::ReadyImage(session)) => {
+                if session.undo_incremental(rotation).is_none() {
+                    return false;
+                }
+                (session.redaction.has_ops(), false)
             }
-            session.redaction.has_ops()
+            Some(DocLoadState::ReadyPdf(pdf)) => {
+                if !pdf.undo_current_page() {
+                    return false;
+                }
+                (pdf.has_any_ops(), true)
+            }
+            _ => return false,
         };
         if let Some(doc) = self.workspace.document_mut(&doc_id) {
             doc.set_has_ops(has_ops);
+        }
+        if is_pdf {
+            self.sync_page_nav(window, cx);
         }
         self.push_folder_tree_state(cx);
         cx.notify();
@@ -786,8 +1334,8 @@ impl MosaicShell {
 
     /// Incrementally redoes the next undone **Mosaic Operation** on the active page using only
     /// its **Dirty Region**, updates document `version` / **Unexported State**, and syncs Folder
-    /// Tree & toolbar enabled states (`#6` AC1).
-    pub fn redo_active_page(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Tree, `PageNav` badge, & toolbar enabled states (`#6` AC1, `#8` AC2/AC3).
+    pub fn redo_active_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(doc_id) = self.active_doc_id_owned() else {
             return false;
         };
@@ -796,21 +1344,31 @@ impl MosaicShell {
             .document(&doc_id)
             .map(|d| d.rotation_quarter_turns)
             .unwrap_or(0);
-        let has_ops = {
-            let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) else {
-                return false;
-            };
-            self.rect_drag_start_vp = None;
-            self.rect_preview = None;
-            self.active_brush_stroke = None;
-            self.render_gen.cancel_all();
-            if session.redo_incremental(rotation).is_none() {
-                return false;
+        self.rect_drag_start_vp = None;
+        self.rect_preview = None;
+        self.active_brush_stroke = None;
+        self.render_gen.cancel_all();
+
+        let (has_ops, is_pdf) = match self.doc_sessions.get_mut(&doc_id) {
+            Some(DocLoadState::ReadyImage(session)) => {
+                if session.redo_incremental(rotation).is_none() {
+                    return false;
+                }
+                (session.redaction.has_ops(), false)
             }
-            session.redaction.has_ops()
+            Some(DocLoadState::ReadyPdf(pdf)) => {
+                if !pdf.redo_current_page() {
+                    return false;
+                }
+                (pdf.has_any_ops(), true)
+            }
+            _ => return false,
         };
         if let Some(doc) = self.workspace.document_mut(&doc_id) {
             doc.set_has_ops(has_ops);
+        }
+        if is_pdf {
+            self.sync_page_nav(window, cx);
         }
         self.push_folder_tree_state(cx);
         cx.notify();
@@ -827,7 +1385,10 @@ impl MosaicShell {
         let Some(doc_id) = self.active_doc_id_owned() else {
             return false;
         };
-        if !matches!(self.doc_sessions.get(&doc_id), Some(DocLoadState::Ready(_))) {
+        if !matches!(
+            self.doc_sessions.get(&doc_id),
+            Some(DocLoadState::ReadyImage(_))
+        ) {
             return false;
         }
         let new_rotation = {
@@ -848,7 +1409,7 @@ impl MosaicShell {
         self.rect_preview = None;
         self.active_brush_stroke = None;
         self.render_gen.cancel_all();
-        if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
+        if let Some(DocLoadState::ReadyImage(session)) = self.doc_sessions.get_mut(&doc_id) {
             session.rebuild_render_image(new_rotation);
         }
         self.viewport.set_rotation_quarter_turns(new_rotation);
@@ -891,27 +1452,81 @@ impl MosaicShell {
 
     fn snapshot_doc_for_export(&self, doc_id: &str) -> Option<ExportDocSnapshot> {
         let doc = self.workspace.document(doc_id)?;
-        let loaded_rgba = match self.doc_sessions.get(doc_id) {
-            Some(DocLoadState::Ready(session)) => Some((
-                session.surface.composite_rgba().to_vec(),
-                session.surface.width(),
-                session.surface.height(),
-            )),
-            _ => None,
+        let payload = match doc.kind {
+            DocumentKind::Image => {
+                let loaded_rgba = match self.doc_sessions.get(doc_id) {
+                    Some(DocLoadState::ReadyImage(session)) => Some((
+                        session.surface.composite_rgba().to_vec(),
+                        session.surface.width(),
+                        session.surface.height(),
+                    )),
+                    _ => None,
+                };
+                ExportDocPayload::Image {
+                    rotation_quarter_turns: doc.rotation_quarter_turns,
+                    loaded_rgba,
+                }
+            }
+            DocumentKind::Pdf => {
+                let page_ops = match self.doc_sessions.get(doc_id) {
+                    Some(DocLoadState::ReadyPdf(pdf)) => pdf.page_ops_snapshot(),
+                    _ => Vec::new(),
+                };
+                ExportDocPayload::Pdf { page_ops }
+            }
         };
         Some(ExportDocSnapshot {
             source_path: doc.source_path.clone(),
             display_name: doc.display_name.clone(),
-            kind: doc.kind,
-            rotation_quarter_turns: doc.rotation_quarter_turns,
             pre_export_version: doc.version,
-            loaded_rgba,
+            payload,
         })
     }
 
+    fn spawn_pdf_progress_forwarder(
+        &self,
+        rx: mpsc::Receiver<(usize, usize)>,
+        doc_index: usize,
+        doc_total: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shared_rx = Arc::new(Mutex::new(rx));
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let rx_clone = shared_rx.clone();
+                let next = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = rx_clone.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+                let Some((page_cur, page_total)) = next else {
+                    break;
+                };
+                let label =
+                    format_export_pdf_page_progress(doc_index, doc_total, page_cur, page_total);
+                if weak
+                    .update_in(cx, |shell, _window, cx| {
+                        if shell.export_in_progress {
+                            shell.export_progress = Some(label);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Export Current (`Ctrl+S` + toolbar Export): snapshots pre-export `version`, writes a
-    /// collision-safe non-overwriting file on a background thread, records `mark_exported_version`,
-    /// and displays a completion toast with clickable `"打开文件夹"` action (`#7` AC1, AC2).
+    /// collision-safe non-overwriting image or **Redacted Page Replacement** PDF on a background
+    /// thread, records `mark_exported_version`, and displays a completion toast with clickable
+    /// `"打开文件夹"` action (`#7` AC1/2, `#8` AC4/6).
     fn trigger_export_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export_in_progress || self.overlay_guard.is_overlay_active() {
             return;
@@ -938,25 +1553,25 @@ impl MosaicShell {
         let Some(snapshot) = self.snapshot_doc_for_export(&doc_id) else {
             return;
         };
-        if snapshot.kind != DocumentKind::Image {
-            self.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
-            cx.notify();
-            return;
-        }
 
         let pre_export_version = snapshot.pre_export_version;
+        let is_pdf = snapshot.is_pdf();
         self.set_export_lock(true, Some("正在导出…".to_owned()), cx);
+
+        let prog_tx = if is_pdf {
+            let (tx, rx) = mpsc::channel::<(usize, usize)>();
+            self.spawn_pdf_progress_forwarder(rx, 1, 1, window, cx);
+            Some(tx)
+        } else {
+            None
+        };
+
         let task = cx.background_executor().spawn(async move {
-            let (source_path, rotation, rgba, width, height) = snapshot.into_rgba()?;
-            export_image_non_overwriting(
-                &source_path,
-                &rgba,
-                width,
-                height,
-                rotation,
-                &export_suffix,
-            )
-            .map_err(|e| e.to_string())
+            snapshot.execute_non_overwriting(&export_suffix, move |cur, total| {
+                if let Some(ref tx) = prog_tx {
+                    let _ = tx.send((cur, total));
+                }
+            })
         });
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -980,8 +1595,9 @@ impl MosaicShell {
     }
 
     /// Save As (toolbar Save As): opens native Save As dialog defaulting to `<stem><suffix>.<ext>`
-    /// with source format prioritized, enforces OS file-identity protection against hard-link /
-    /// source overwrites, encodes on a background thread, and marks `pre_export_version` (`#7` AC3).
+    /// (source-format-prioritized for images, strict PDF-only filter for PDFs), enforces OS
+    /// file-identity protection against hard-link / source overwrites, writes on a background
+    /// thread, and marks `pre_export_version` (`#7` AC3, `#8` AC6).
     fn trigger_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export_in_progress || self.overlay_guard.is_overlay_active() {
             return;
@@ -995,34 +1611,43 @@ impl MosaicShell {
         if !doc.has_effective_edits() {
             return;
         }
-        if doc.kind != DocumentKind::Image {
-            self.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
-            cx.notify();
-            return;
-        }
 
         let source_path = doc.source_path.clone();
+        let doc_kind = doc.kind;
         let export_suffix = self.settings.export_suffix.clone();
         self.set_export_lock(true, Some("正在选择保存位置…".to_owned()), cx);
 
         cx.spawn_in(window, async move |weak, cx| {
-            let Some(target_path) =
-                pick_save_as_image_path(source_path.clone(), export_suffix).await
-            else {
+            let picked = match doc_kind {
+                DocumentKind::Image => {
+                    pick_save_as_image_path(source_path.clone(), export_suffix).await
+                }
+                DocumentKind::Pdf => {
+                    pick_save_as_pdf_path(source_path.clone(), export_suffix).await
+                }
+            };
+            let Some(target_path) = picked else {
                 let _ = weak.update_in(cx, |shell, _window, cx| {
                     shell.set_export_lock(false, None, cx);
                 });
                 return;
             };
 
-            let snapshot = weak
-                .update_in(cx, |shell, _window, cx| {
+            let (snapshot, prog_tx) = weak
+                .update_in(cx, |shell, window, cx| {
                     shell.export_progress = Some("正在另存为…".to_owned());
                     cx.notify();
-                    shell.snapshot_doc_for_export(&doc_id)
+                    let snap = shell.snapshot_doc_for_export(&doc_id);
+                    let tx = if snap.as_ref().is_some_and(ExportDocSnapshot::is_pdf) {
+                        let (tx, rx) = mpsc::channel::<(usize, usize)>();
+                        shell.spawn_pdf_progress_forwarder(rx, 1, 1, window, cx);
+                        Some(tx)
+                    } else {
+                        None
+                    };
+                    (snap, tx)
                 })
-                .ok()
-                .flatten();
+                .unwrap_or((None, None));
 
             let Some(snapshot) = snapshot else {
                 let _ = weak.update_in(cx, |shell, _window, cx| {
@@ -1031,19 +1656,13 @@ impl MosaicShell {
                 return;
             };
 
-            if snapshot.kind != DocumentKind::Image {
-                let _ = weak.update_in(cx, |shell, _window, cx| {
-                    shell.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
-                    shell.set_export_lock(false, None, cx);
-                });
-                return;
-            }
-
             let pre_export_version = snapshot.pre_export_version;
             let encode_task = cx.background_executor().spawn(async move {
-                let (latest_source, rotation, rgba, width, height) = snapshot.into_rgba()?;
-                export_image_save_as(&latest_source, &target_path, &rgba, width, height, rotation)
-                    .map_err(|e| e.to_string())
+                snapshot.execute_save_as(&target_path, move |cur, total| {
+                    if let Some(ref tx) = prog_tx {
+                        let _ = tx.send((cur, total));
+                    }
+                })
             });
 
             let result = encode_task.await;
@@ -1065,10 +1684,11 @@ impl MosaicShell {
         .detach();
     }
 
-    /// Export All (toolbar Export All): sequentially exports every edited `MosaicDocument` under
-    /// the global export lock, updating `"正在导出 {i}/{total}…"` progress, recording per-document
-    /// `mark_exported_version`, aggregating partial errors, and providing an `"打开文件夹"` toast
-    /// action for the last succeeded export (`#7` AC4).
+    /// Export All (toolbar Export All): sequentially exports every edited image and PDF
+    /// `MosaicDocument` under the global export lock, updating `"正在导出 {i}/{total}…"` and
+    /// per-page `"正在导出 {i}/{total}（第 {p}/{n} 页）…"` progress, recording per-document
+    /// `mark_exported_version` snapshots, aggregating partial errors, and providing an
+    /// `"打开文件夹"` toast action for the last succeeded export (`#7` AC4, `#8` AC6).
     fn trigger_export_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export_in_progress || self.overlay_guard.is_overlay_active() {
             return;
@@ -1096,15 +1716,23 @@ impl MosaicShell {
             let mut last_succeeded: Option<PathBuf> = None;
 
             for (idx, doc_id) in doc_ids.into_iter().enumerate() {
-                let progress_text = format_export_progress(idx + 1, total);
-                let snapshot = weak
-                    .update_in(cx, |shell, _window, cx| {
+                let doc_num = idx + 1;
+                let progress_text = format_export_progress(doc_num, total);
+                let (snapshot, prog_tx) = weak
+                    .update_in(cx, |shell, window, cx| {
                         shell.export_progress = Some(progress_text);
                         cx.notify();
-                        shell.snapshot_doc_for_export(&doc_id)
+                        let snap = shell.snapshot_doc_for_export(&doc_id);
+                        let tx = if snap.as_ref().is_some_and(ExportDocSnapshot::is_pdf) {
+                            let (tx, rx) = mpsc::channel::<(usize, usize)>();
+                            shell.spawn_pdf_progress_forwarder(rx, doc_num, total, window, cx);
+                            Some(tx)
+                        } else {
+                            None
+                        };
+                        (snap, tx)
                     })
-                    .ok()
-                    .flatten();
+                    .unwrap_or((None, None));
 
                 let Some(snapshot) = snapshot else {
                     continue;
@@ -1112,25 +1740,15 @@ impl MosaicShell {
 
                 let display_name = snapshot.display_name.clone();
                 let pre_export_version = snapshot.pre_export_version;
-                if snapshot.kind != DocumentKind::Image {
-                    errors.push(format!("{display_name}：PDF 导出将在工单 #8 接入"));
-                    continue;
-                }
-
                 let suffix_clone = export_suffix.clone();
                 let doc_result = cx
                     .background_executor()
                     .spawn(async move {
-                        let (source_path, rotation, rgba, width, height) = snapshot.into_rgba()?;
-                        export_image_non_overwriting(
-                            &source_path,
-                            &rgba,
-                            width,
-                            height,
-                            rotation,
-                            &suffix_clone,
-                        )
-                        .map_err(|e| e.to_string())
+                        snapshot.execute_non_overwriting(&suffix_clone, move |cur, page_total| {
+                            if let Some(ref tx) = prog_tx {
+                                let _ = tx.send((cur, page_total));
+                            }
+                        })
                     })
                     .await;
 
@@ -1165,8 +1783,20 @@ impl MosaicShell {
         .detach();
     }
 
-    /// Entry point for `PageUp` / `PageDown` multi-page PDF navigation (lands in `#8`).
-    fn navigate_active_page(&mut self, _delta: i32, _cx: &mut Context<Self>) {}
+    /// Entry point for `PageUp` / `PageDown` multi-page PDF navigation (`#8` AC3).
+    fn navigate_active_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return;
+        };
+        let target = match self.doc_sessions.get(&doc_id) {
+            Some(DocLoadState::ReadyPdf(pdf)) => {
+                let max_idx = pdf.page_count().saturating_sub(1) as isize;
+                (pdf.current_page as isize + delta as isize).clamp(0, max_idx) as usize
+            }
+            _ => return,
+        };
+        self.go_to_active_pdf_page(target, window, cx);
+    }
 
     fn handle_viewport_pointer_down(
         &mut self,
@@ -1204,18 +1834,30 @@ impl MosaicShell {
                     .document(&doc_id)
                     .map(|d| d.rotation_quarter_turns)
                     .unwrap_or(0);
-                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
-                    let radius = session.sizes.brush_radius as f32;
-                    let block_size = session.sizes.block_size;
-                    if session
-                        .surface
-                        .apply_brush_segment(pt, pt, radius, block_size, None)
-                        .is_some()
-                    {
-                        session.rebuild_render_image(rotation);
+                match self.doc_sessions.get_mut(&doc_id) {
+                    Some(DocLoadState::ReadyImage(session)) => {
+                        let radius = session.sizes.brush_radius as f32;
+                        let block_size = session.sizes.block_size;
+                        if session
+                            .surface
+                            .apply_brush_segment(pt, pt, radius, block_size, None)
+                            .is_some()
+                        {
+                            session.rebuild_render_image(rotation);
+                        }
+                        self.active_brush_stroke = Some(vec![pt]);
+                        cx.notify();
                     }
-                    self.active_brush_stroke = Some(vec![pt]);
-                    cx.notify();
+                    Some(DocLoadState::ReadyPdf(pdf)) => {
+                        let radius = pdf.sizes.brush_radius as f32;
+                        let block_size = pdf.sizes.block_size;
+                        pdf.apply_canonical_brush_segment_to_active_surface(
+                            pt, pt, radius, block_size,
+                        );
+                        self.active_brush_stroke = Some(vec![pt]);
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }
             MosaicTool::Hand => {}
@@ -1252,16 +1894,26 @@ impl MosaicShell {
                     .document(&doc_id)
                     .map(|d| d.rotation_quarter_turns)
                     .unwrap_or(0);
-                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
-                    let radius = session.sizes.brush_radius as f32;
-                    let block_size = session.sizes.block_size;
-                    if session
-                        .surface
-                        .apply_brush_segment(prev, pt, radius, block_size, None)
-                        .is_some()
-                    {
-                        session.rebuild_render_image(rotation);
+                match self.doc_sessions.get_mut(&doc_id) {
+                    Some(DocLoadState::ReadyImage(session)) => {
+                        let radius = session.sizes.brush_radius as f32;
+                        let block_size = session.sizes.block_size;
+                        if session
+                            .surface
+                            .apply_brush_segment(prev, pt, radius, block_size, None)
+                            .is_some()
+                        {
+                            session.rebuild_render_image(rotation);
+                        }
                     }
+                    Some(DocLoadState::ReadyPdf(pdf)) => {
+                        let radius = pdf.sizes.brush_radius as f32;
+                        let block_size = pdf.sizes.block_size;
+                        pdf.apply_canonical_brush_segment_to_active_surface(
+                            prev, pt, radius, block_size,
+                        );
+                    }
+                    _ => {}
                 }
             }
             cx.notify();
@@ -1274,6 +1926,7 @@ impl MosaicShell {
         &mut self,
         _button: MouseButton,
         pos_vp: (f32, f32),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.pointer_vp = Some(pos_vp);
@@ -1305,15 +1958,27 @@ impl MosaicShell {
                     height: dirty.height as f32,
                     block_size,
                 };
-                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id)
-                    && session.surface.apply_op(&op, None).is_some()
-                {
-                    session.redaction.push_op(op);
-                    session.rebuild_render_image(rotation);
-                    if let Some(doc) = self.workspace.document_mut(&doc_id) {
-                        doc.record_edit();
+                match self.doc_sessions.get_mut(&doc_id) {
+                    Some(DocLoadState::ReadyImage(session)) => {
+                        if session.surface.apply_op(&op, None).is_some() {
+                            session.redaction.push_op(op);
+                            session.rebuild_render_image(rotation);
+                            if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                                doc.record_edit();
+                            }
+                            self.push_folder_tree_state(cx);
+                        }
                     }
-                    self.push_folder_tree_state(cx);
+                    Some(DocLoadState::ReadyPdf(pdf)) => {
+                        pdf.apply_canonical_op_to_active_surface(&op);
+                        pdf.current_redaction_mut().push_op(op);
+                        if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                            doc.record_edit();
+                        }
+                        self.sync_page_nav(window, cx);
+                        self.push_folder_tree_state(cx);
+                    }
+                    _ => {}
                 }
             }
             cx.notify();
@@ -1326,17 +1991,33 @@ impl MosaicShell {
         {
             // Brush segments were already composited incrementally during pointer move —
             // commit the recorded Stroke op WITHOUT replaying the full page (`#5` AC3).
-            if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
-                let op = MosaicOp::Stroke {
-                    points,
-                    radius: session.sizes.brush_radius as f32,
-                    block_size: session.sizes.block_size,
-                };
-                session.redaction.push_op(op);
-                if let Some(doc) = self.workspace.document_mut(&doc_id) {
-                    doc.record_edit();
+            match self.doc_sessions.get_mut(&doc_id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    let op = MosaicOp::Stroke {
+                        points,
+                        radius: session.sizes.brush_radius as f32,
+                        block_size: session.sizes.block_size,
+                    };
+                    session.redaction.push_op(op);
+                    if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                        doc.record_edit();
+                    }
+                    self.push_folder_tree_state(cx);
                 }
-                self.push_folder_tree_state(cx);
+                Some(DocLoadState::ReadyPdf(pdf)) => {
+                    let op = MosaicOp::Stroke {
+                        points,
+                        radius: pdf.sizes.brush_radius as f32,
+                        block_size: pdf.sizes.block_size,
+                    };
+                    pdf.current_redaction_mut().push_op(op);
+                    if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                        doc.record_edit();
+                    }
+                    self.sync_page_nav(window, cx);
+                    self.push_folder_tree_state(cx);
+                }
+                _ => {}
             }
             cx.notify();
         }
@@ -1446,7 +2127,7 @@ impl MosaicShell {
         if paths.is_empty() || self.overlay_guard.is_overlay_active() {
             return;
         }
-        let scan_task = spawn_import_scan(paths, ImportScanFilter::ImagesOnly, cx);
+        let scan_task = spawn_import_scan(paths, ImportScanFilter::ImagesAndPdf, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let scan_result = scan_task.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
@@ -1502,7 +2183,7 @@ impl MosaicShell {
                     }
                     match self.workspace.request_remove_document(&doc_id) {
                         RemovalOutcome::Removed { .. } => {
-                            self.doc_sessions.remove(&doc_id);
+                            self.remove_doc_session(&doc_id);
                             self.ensure_active_document_loaded(window, cx);
                             self.push_folder_tree_state(cx);
                             cx.notify();
@@ -1527,7 +2208,7 @@ impl MosaicShell {
                     match self.workspace.request_reset_workspace() {
                         ResetOutcome::AlreadyEmpty => {}
                         ResetOutcome::Cleared { .. } => {
-                            self.doc_sessions.clear();
+                            self.clear_all_doc_sessions();
                             self.viewport.set_document(0, 0, 0);
                             self.push_folder_tree_state(cx);
                             cx.notify();
@@ -1597,12 +2278,12 @@ impl MosaicShell {
                     match kind {
                         ConfirmDialogKind::RemoveDocument { doc_id, .. } => {
                             self.workspace.confirm_remove_document(&doc_id);
-                            self.doc_sessions.remove(&doc_id);
+                            self.remove_doc_session(&doc_id);
                             self.ensure_active_document_loaded(window, cx);
                         }
                         ConfirmDialogKind::ResetWorkspace { .. } => {
                             self.workspace.confirm_reset_workspace();
-                            self.doc_sessions.clear();
+                            self.clear_all_doc_sessions();
                             self.viewport.set_document(0, 0, 0);
                         }
                         ConfirmDialogKind::CloseWindow { .. } => {
@@ -1659,29 +2340,32 @@ impl MosaicShell {
             WorkspaceShortcut::OpenFiles => self.trigger_open_files(window, cx),
             WorkspaceShortcut::ExportCurrent => self.trigger_export_current(window, cx),
             WorkspaceShortcut::Undo => {
-                self.undo_active_page(cx);
+                self.undo_active_page(window, cx);
             }
             WorkspaceShortcut::Redo => {
-                self.redo_active_page(cx);
+                self.redo_active_page(window, cx);
             }
             WorkspaceShortcut::ZoomIn => {
                 self.viewport.zoom_in_step();
+                self.maybe_render_active_pdf_page(window, cx);
                 cx.notify();
             }
             WorkspaceShortcut::ZoomOut => {
                 self.viewport.zoom_out_step();
+                self.maybe_render_active_pdf_page(window, cx);
                 cx.notify();
             }
             WorkspaceShortcut::ZoomFit => {
                 let (w, h) = (self.viewport.viewport_width, self.viewport.viewport_height);
                 self.viewport.fit_to_viewport(w, h);
+                self.maybe_render_active_pdf_page(window, cx);
                 cx.notify();
             }
             WorkspaceShortcut::SelectTool(tool) => self.set_active_tool(tool, cx),
             WorkspaceShortcut::DecreaseBrushRadius => self.step_active_brush_radius(false, cx),
             WorkspaceShortcut::IncreaseBrushRadius => self.step_active_brush_radius(true, cx),
-            WorkspaceShortcut::PreviousPage => self.navigate_active_page(-1, cx),
-            WorkspaceShortcut::NextPage => self.navigate_active_page(1, cx),
+            WorkspaceShortcut::PreviousPage => self.navigate_active_page(-1, window, cx),
+            WorkspaceShortcut::NextPage => self.navigate_active_page(1, window, cx),
             WorkspaceShortcut::EngageSpacePan => {
                 if self.space_pan.engage() {
                     cx.notify();
@@ -1789,6 +2473,7 @@ impl MosaicShell {
             });
         }
 
+        self.sync_page_nav(window, cx);
         cx.notify();
         window.refresh();
     }
@@ -1838,40 +2523,89 @@ impl Render for MosaicShell {
         let show_about = overlays_snapshot.contains_about();
         let show_confirm = overlays_snapshot.confirm_dialog().is_some();
 
-        let (active_sizes, at_default_sizes, can_undo, can_redo, active_render_image, load_status) =
-            match self
-                .workspace
-                .active_document_id()
-                .and_then(|id| self.doc_sessions.get(id))
-            {
-                Some(DocLoadState::Ready(session)) => (
-                    session.sizes,
-                    session.is_at_default_sizes(),
-                    !session.redaction.ops.is_empty(),
-                    !session.redaction.redo_stack.is_empty(),
-                    session.render_image.clone(),
-                    None,
-                ),
-                Some(DocLoadState::Loading) => (
+        let (
+            active_sizes,
+            at_default_sizes,
+            can_undo,
+            can_redo,
+            active_render_image,
+            load_status,
+            is_active_pdf_ready,
+        ) = match self
+            .workspace
+            .active_document_id()
+            .and_then(|id| self.doc_sessions.get(id))
+        {
+            Some(DocLoadState::ReadyImage(session)) => (
+                session.sizes,
+                session.is_at_default_sizes(),
+                !session.redaction.ops.is_empty(),
+                !session.redaction.redo_stack.is_empty(),
+                session.render_image.clone(),
+                None,
+                false,
+            ),
+            Some(DocLoadState::ReadyPdf(pdf)) => {
+                let redaction = pdf.current_redaction();
+                let img = pdf.active_render_image();
+                let status = if img.is_some() {
+                    None
+                } else if let Some(ref err) = pdf.page_render_error {
+                    Some(err.clone())
+                } else {
+                    Some(format!(
+                        "正在渲染第 {}/{} 页…",
+                        pdf.current_page + 1,
+                        pdf.page_count()
+                    ))
+                };
+                (
+                    pdf.sizes,
+                    pdf.is_at_default_sizes(),
+                    redaction.can_undo(),
+                    redaction.can_redo(),
+                    img,
+                    status,
+                    true,
+                )
+            }
+            Some(DocLoadState::Loading) => {
+                let loading_msg = if active_doc.is_some_and(|d| d.kind == DocumentKind::Pdf) {
+                    "正在打开 PDF 文档…"
+                } else {
+                    "正在解码图片…"
+                };
+                (
                     MosaicSizes::clamped(16, 32),
                     true,
                     false,
                     false,
                     None,
-                    Some("正在解码图片…".to_owned()),
-                ),
-                Some(DocLoadState::Error(msg)) => (
-                    MosaicSizes::clamped(16, 32),
-                    true,
+                    Some(loading_msg.to_owned()),
                     false,
-                    false,
-                    None,
-                    Some(msg.clone()),
-                ),
-                None => (MosaicSizes::clamped(16, 32), true, false, false, None, None),
-            };
+                )
+            }
+            Some(DocLoadState::Error(msg)) => (
+                MosaicSizes::clamped(16, 32),
+                true,
+                false,
+                false,
+                None,
+                Some(msg.clone()),
+                false,
+            ),
+            None => (
+                MosaicSizes::clamped(16, 32),
+                true,
+                false,
+                false,
+                None,
+                None,
+                false,
+            ),
+        };
 
-        let display_dims = if active_render_image.is_some() {
+        let display_dims = if active_render_image.is_some() || is_active_pdf_ready {
             Some(self.viewport.display_dimensions())
         } else {
             None
@@ -1937,14 +2671,14 @@ impl Render for MosaicShell {
                     on_reset_sizes: Some(Rc::new(move |_, cx| {
                         let _ = sw_reset.update(cx, |s, cx| s.reset_active_sizes(cx));
                     })),
-                    on_undo: Some(Rc::new(move |_, cx| {
+                    on_undo: Some(Rc::new(move |window, cx| {
                         let _ = sw_undo.update(cx, |s, cx| {
-                            s.undo_active_page(cx);
+                            s.undo_active_page(window, cx);
                         });
                     })),
-                    on_redo: Some(Rc::new(move |_, cx| {
+                    on_redo: Some(Rc::new(move |window, cx| {
                         let _ = sw_redo.update(cx, |s, cx| {
-                            s.redo_active_page(cx);
+                            s.redo_active_page(window, cx);
                         });
                     })),
                     on_rotate_ccw: Some(Rc::new(move |_, cx| {
@@ -2026,16 +2760,18 @@ impl Render for MosaicShell {
                     ViewportCallbacks {
                         session_cache: self.viewport_cache.clone(),
                         focus_handle: Some(self.viewport_focus.clone()),
-                        on_resize: Some(Rc::new(move |w, h, _, cx| {
+                        on_resize: Some(Rc::new(move |w, h, window, cx| {
                             let _ = sw_resize.update(cx, |s, cx| {
                                 s.viewport.on_viewport_resize(w, h);
+                                s.maybe_render_active_pdf_page(window, cx);
                                 cx.notify();
                             });
                         })),
-                        on_wheel_zoom: Some(Rc::new(move |factor, vx, vy, _, cx| {
+                        on_wheel_zoom: Some(Rc::new(move |factor, vx, vy, window, cx| {
                             let _ = sw_wheel.update(cx, |s, cx| {
                                 let target = s.viewport.zoom * factor;
                                 s.viewport.zoom_at_cursor(target, vx, vy);
+                                s.maybe_render_active_pdf_page(window, cx);
                                 cx.notify();
                             });
                         })),
@@ -2055,9 +2791,9 @@ impl Render for MosaicShell {
                                 s.handle_viewport_pointer_move(pos, cx);
                             });
                         })),
-                        on_pointer_up: Some(Rc::new(move |btn, pos, _, cx| {
+                        on_pointer_up: Some(Rc::new(move |btn, pos, window, cx| {
                             let _ = sw_up.update(cx, |s, cx| {
-                                s.handle_viewport_pointer_up(btn, pos, cx);
+                                s.handle_viewport_pointer_up(btn, pos, window, cx);
                             });
                         })),
                     },
@@ -2116,31 +2852,34 @@ impl Render for MosaicShell {
                 display_dimensions: display_dims,
                 zoom: self.viewport.zoom,
                 is_fitted: self.viewport.is_fitted,
-                has_active_doc: active_render_image.is_some(),
+                has_active_doc: active_render_image.is_some() || is_active_pdf_ready,
                 os_summary: &os_summary,
                 motion_summary,
                 font_probe_summary: &self.font_probe_summary,
-                pdf_page_nav: None,
+                pdf_page_nav: is_active_pdf_ready.then(|| self.page_nav.clone().into_any_element()),
                 export_progress: self.export_progress.as_deref(),
             },
             &tokens,
             StatusBarCallbacks {
-                on_zoom_out: Some(Rc::new(move |_, cx| {
+                on_zoom_out: Some(Rc::new(move |window, cx| {
                     let _ = sw_zout.update(cx, |s, cx| {
                         s.viewport.zoom_out_step();
+                        s.maybe_render_active_pdf_page(window, cx);
                         cx.notify();
                     });
                 })),
-                on_zoom_in: Some(Rc::new(move |_, cx| {
+                on_zoom_in: Some(Rc::new(move |window, cx| {
                     let _ = sw_zin.update(cx, |s, cx| {
                         s.viewport.zoom_in_step();
+                        s.maybe_render_active_pdf_page(window, cx);
                         cx.notify();
                     });
                 })),
-                on_fit: Some(Rc::new(move |_, cx| {
+                on_fit: Some(Rc::new(move |window, cx| {
                     let _ = sw_zfit.update(cx, |s, cx| {
                         let (w, h) = (s.viewport.viewport_width, s.viewport.viewport_height);
                         s.viewport.fit_to_viewport(w, h);
+                        s.maybe_render_active_pdf_page(window, cx);
                         cx.notify();
                     });
                 })),
@@ -2809,7 +3548,7 @@ mod tests {
     }
 
     #[test]
-    fn export_doc_snapshot_handles_loaded_and_unloaded_rotated_images() {
+    fn export_doc_snapshot_handles_loaded_unloaded_images_and_mixed_pdf_batch_export() {
         let dir = tempfile::tempdir().unwrap();
         let src_path = dir.path().join("unloaded.png");
         let source = make_asymmetric_source(12, 8);
@@ -2824,45 +3563,142 @@ mod tests {
         .unwrap();
         std::fs::write(&src_path, &png_bytes).unwrap();
 
-        // Unloaded snapshot falls back cleanly to load_image_from_path and preserves rotation
+        // 1. Unloaded image snapshot loads from disk and applies CW rotation
         let unloaded = super::ExportDocSnapshot {
             source_path: src_path.clone(),
             display_name: "unloaded.png".to_owned(),
-            kind: DocumentKind::Image,
-            rotation_quarter_turns: 1,
             pre_export_version: 2,
-            loaded_rgba: None,
+            payload: super::ExportDocPayload::Image {
+                rotation_quarter_turns: 1,
+                loaded_rgba: None,
+            },
         };
-        let (path, rot, rgba, w, h) = unloaded.into_rgba().unwrap();
-        assert_eq!(path, src_path);
-        assert_eq!(rot, 1);
-        assert_eq!((w, h), (12, 8));
-        assert_eq!(rgba, source.rgba);
-
-        let exported = super::export_image_non_overwriting(
-            &path,
-            &rgba,
-            w,
-            h,
-            rot,
-            mosaic_core::settings::DEFAULT_EXPORT_SUFFIX,
-        )
-        .unwrap();
+        let exported = unloaded
+            .execute_non_overwriting(mosaic_core::settings::DEFAULT_EXPORT_SUFFIX, |_, _| {})
+            .unwrap();
         let decoded = image::open(&exported).unwrap().into_rgba8();
         assert_eq!(decoded.dimensions(), (8, 12));
 
-        // Loaded snapshot returns in-memory redacted RGBA buffer without re-reading disk
+        // 2. Loaded image snapshot writes in-memory redacted RGBA buffer without re-reading disk
         let custom_rgba = vec![99u8; 4 * 4 * 4];
+        let loaded_src = dir.path().join("loaded.png");
         let loaded = super::ExportDocSnapshot {
-            source_path: dir.path().join("does_not_need_disk_read.png"),
+            source_path: loaded_src,
             display_name: "loaded.png".to_owned(),
-            kind: DocumentKind::Image,
-            rotation_quarter_turns: 0,
             pre_export_version: 5,
-            loaded_rgba: Some((custom_rgba.clone(), 4, 4)),
+            payload: super::ExportDocPayload::Image {
+                rotation_quarter_turns: 0,
+                loaded_rgba: Some((custom_rgba.clone(), 4, 4)),
+            },
         };
-        let (_, _, loaded_bytes, lw, lh) = loaded.into_rgba().unwrap();
-        assert_eq!((lw, lh), (4, 4));
-        assert_eq!(loaded_bytes, custom_rgba);
+        let loaded_out = loaded
+            .execute_non_overwriting(mosaic_core::settings::DEFAULT_EXPORT_SUFFIX, |_, _| {})
+            .unwrap();
+        let loaded_decoded = image::open(&loaded_out).unwrap().into_rgba8();
+        assert_eq!(loaded_decoded.dimensions(), (4, 4));
+        assert_eq!(loaded_decoded.as_raw(), &custom_rgba);
+
+        // 3. Minimal 2-page PDF fixture -> verify PdfEditSession + mixed Image/PDF batch export
+        //    with per-page progress, partial failure aggregation, and per-doc exported_version!
+        let pdf_path = dir.path().join("brief.pdf");
+        let minimal_two_page_pdf = concat!(
+            "%PDF-1.4\n",
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n",
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 288 216] >> endobj\n",
+            "4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 288 216] >> endobj\n",
+            "xref\n0 5\n",
+            "0000000000 65535 f \n",
+            "0000000009 00000 n \n",
+            "0000000058 00000 n \n",
+            "0000000123 00000 n \n",
+            "0000000192 00000 n \n",
+            "trailer << /Size 5 /Root 1 0 R >>\n",
+            "startxref\n261\n%%EOF\n"
+        );
+        std::fs::write(&pdf_path, minimal_two_page_pdf).unwrap();
+
+        let meta = mosaic_core::pdf::open_pdf_metadata(&pdf_path).expect("open 2-page PDF");
+        assert_eq!(meta.page_count, 2);
+        let mut pdf_session = super::PdfEditSession::from_meta(pdf_path.clone(), meta);
+        assert_eq!(super::quantize_pdf_render_zoom(0.5), 0.5);
+        assert_eq!(super::quantize_pdf_render_zoom(2.5), 2.5);
+        assert_eq!(super::quantize_pdf_render_zoom(0.05), 0.25);
+
+        let page0_img = mosaic_core::pdf::render_pdf_page_rgba(&pdf_path, 0, 400, 300).unwrap();
+        let k0 = mosaic_core::pdf::PdfCacheKey::new(0, 400, 300);
+        pdf_session.page_cache.insert(k0, Arc::clone(&page0_img));
+        pdf_session.install_rendered_page(k0, page0_img);
+        assert!(pdf_session.active_render_image().is_some());
+
+        let op = MosaicOp::Rect {
+            x: 32.0,
+            y: 32.0,
+            width: 96.0,
+            height: 64.0,
+            block_size: 16,
+        };
+        pdf_session.apply_canonical_op_to_active_surface(&op);
+        pdf_session.current_redaction_mut().push_op(op);
+        assert!(pdf_session.has_any_ops());
+
+        // Switching to page 1 leaves page 0 ops intact; has_any_ops stays true across pages
+        pdf_session.current_page = 1;
+        assert!(!pdf_session.current_redaction().has_ops());
+        assert!(pdf_session.has_any_ops());
+
+        let mut ws = Workspace::new();
+        let bad_pdf = dir.path().join("corrupt.pdf");
+        std::fs::write(&bad_pdf, b"not-a-pdf").unwrap();
+        ws.import_batch(vec![
+            ImportDocumentInput::from_path(&src_path, DocumentKind::Image),
+            ImportDocumentInput::from_path(&pdf_path, DocumentKind::Pdf),
+            ImportDocumentInput::from_path(&bad_pdf, DocumentKind::Pdf),
+        ]);
+        let id_img = ws.documents()[0].id.clone();
+        let id_pdf = ws.documents()[1].id.clone();
+        let id_bad = ws.documents()[2].id.clone();
+        ws.document_mut(&id_img).unwrap().record_edit();
+        ws.document_mut(&id_pdf).unwrap().record_edit();
+        ws.document_mut(&id_bad).unwrap().record_edit();
+
+        let mut page_progress = Vec::new();
+        let pdf_snap = super::ExportDocSnapshot {
+            source_path: pdf_path.clone(),
+            display_name: "brief.pdf".to_owned(),
+            pre_export_version: ws.document(&id_pdf).unwrap().version,
+            payload: super::ExportDocPayload::Pdf {
+                page_ops: pdf_session.page_ops_snapshot(),
+            },
+        };
+        let pdf_ver = pdf_snap.pre_export_version;
+        let pdf_out = pdf_snap
+            .execute_non_overwriting(mosaic_core::settings::DEFAULT_EXPORT_SUFFIX, |cur, tot| {
+                page_progress.push((cur, tot));
+            })
+            .expect("PDF snapshot export succeeds");
+        assert_eq!(page_progress, vec![(1, 2), (2, 2)]);
+        assert!(pdf_out.is_file());
+        ws.mark_exported_version(&id_pdf, pdf_ver);
+        assert!(!ws.document(&id_pdf).unwrap().is_unexported());
+
+        // Corrupt PDF fails cleanly without corrupting workspace export tracking of other docs
+        let bad_snap = super::ExportDocSnapshot {
+            source_path: bad_pdf,
+            display_name: "corrupt.pdf".to_owned(),
+            pre_export_version: ws.document(&id_bad).unwrap().version,
+            payload: super::ExportDocPayload::Pdf { page_ops: vec![] },
+        };
+        assert!(
+            bad_snap
+                .execute_non_overwriting(mosaic_core::settings::DEFAULT_EXPORT_SUFFIX, |_, _| {})
+                .is_err()
+        );
+        assert!(ws.document(&id_bad).unwrap().is_unexported());
+
+        // Deterministic cache cleanup
+        pdf_session.clear_cache();
+        assert!(pdf_session.page_cache.is_empty());
+        assert!(pdf_session.active_render_image().is_none());
     }
 }

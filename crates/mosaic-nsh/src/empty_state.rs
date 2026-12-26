@@ -77,15 +77,15 @@ pub fn EmptyStateSurface() -> impl IntoElement {
                     .child(ui_text(
                         move || {
                             if dragging.get() {
-                                SharedString::from("松开以导入图片或文件夹")
+                                SharedString::from("松开以导入图片、PDF 或文件夹")
                             } else {
-                                SharedString::from("拖入图片或文件夹")
+                                SharedString::from("拖入图片、PDF 或文件夹")
                             }
                         },
                         UiTextRole::Title,
                     ))
                     .child(ui_text(
-                        "支持 JPG、PNG、WebP、BMP；导出到新文件，不覆盖原文件",
+                        "支持 JPG、PNG、WebP、BMP、PDF；导出到新文件，不覆盖原文件",
                         UiTextRole::Meta,
                     )),
             )
