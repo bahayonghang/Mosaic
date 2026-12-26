@@ -4512,6 +4512,7 @@ version = "0.3.0-alpha.1"
 dependencies = [
  "env_logger",
  "gpui-kit",
+ "image",
  "log",
  "mosaic-core",
  "mosaic-nsh",
@@ -4522,6 +4523,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -4531,6 +4533,8 @@ name = "mosaic-core"
 version = "0.3.0-alpha.1"
 dependencies = [
  "directories",
+ "image",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

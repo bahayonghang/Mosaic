@@ -9,8 +9,11 @@ mod root_plugin;
 mod settings_popover;
 mod shell;
 mod sidebar_host;
+mod status_bar;
 mod theme_bridge;
 mod title_bar;
+mod toolbar;
+mod viewport;
 
 use gpui_kit::{
     AppContext as _, Bounds, Font, Pixels, Size, TaskExt as _, TextSystem, TitlebarOptions,
