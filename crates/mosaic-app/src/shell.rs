@@ -4499,6 +4499,25 @@ mod tests {
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
             Root::register_plugin::<AtlasProbe>(cx, |_, _| AtlasProbe);
         });
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (shell, mut vcx) =
+                workbench_window(cx, dir.path().join("settings.json"), 400., 540.);
+            vcx.update(|window, cx| {
+                let name = seed_documents(&shell, cx);
+                shell.update(cx, |s, cx| {
+                    let id = s.workspace.documents()[1].id.clone();
+                    s.workspace.select_document(&id);
+                    s.sidebar.set_width(420.);
+                    s.settings.ui_font_size = 20;
+                    s.sync_typography(1., window, cx);
+                    s.sync_page_nav(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                check_title(&shell, window, cx, 420., 20., Some(&name));
+            });
+        }
         check_family_reflow(cx);
         check_typography_restart(cx, &glyphs);
         for (width, height) in [(900., 600.), (1280., 800.)] {

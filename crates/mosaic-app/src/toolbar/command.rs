@@ -162,7 +162,7 @@ impl RenderOnce for HintedButton {
                     .font_weight(FontWeight::NORMAL)
                     .child(self.hint);
                 let top = if self.below_commands {
-                    px(super::caption_hint_top(window.rem_size().into()))
+                    px(super::caption_hint_top(window))
                 } else {
                     window.rem_size().max(px(20.0)) * 2.0
                 };

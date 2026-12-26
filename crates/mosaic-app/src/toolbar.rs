@@ -26,8 +26,9 @@ use mosaic_core::{
         step_brush_radius,
     },
     theme::{
-        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, RADIUS_CARD, RADIUS_CONTROL, SPACE_MD,
-        SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
+        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, RADIUS_CARD, RADIUS_CONTROL,
+        SIDEBAR_MIN_WIDTH, SIDEBAR_SPLITTER_WIDTH, SPACE_MD, SPACE_SM, SPACE_XS, TITLEBAR_HEIGHT,
+        TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 
@@ -778,14 +779,24 @@ fn row_height(control: f32) -> f32 {
 }
 
 // Restoring focus to the launcher must not put its tooltip on top of Export.
-pub(crate) fn caption_hint_top(em: f32) -> f32 {
-    mosaic_core::theme::TITLEBAR_HEIGHT + row_height(control_height(em)) + SPACE_XS
+pub(crate) fn caption_hint_top(window: &Window) -> f32 {
+    let mut height = row_height(control_height(window.rem_size().into()));
+    if f32::from(window.viewport_size().width)
+        < MIN_TOOLBAR_WIDTH + SIDEBAR_MIN_WIDTH + SIDEBAR_SPLITTER_WIDTH
+    {
+        // At the 320px work-area floor the editor still fits three icons per row.
+        // Reserve three rows including gaps, padding and bottom border, even while
+        // the rail slides or collapses. A title hint must never intercept a command.
+        height = height.max(3.0 * ICON_BUTTON_WIDTH + 4.0 * SPACE_XS + 1.0);
+    }
+    TITLEBAR_HEIGHT + height + SPACE_XS
 }
 
 fn export_menu(
     props: &ToolbarProps<'_>,
     save_as: Option<ToolbarActionCallback>,
     export_all: Option<ToolbarActionCallback>,
+    height: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -798,7 +809,7 @@ fn export_menu(
         .ghost()
         .with_size(px(22.0))
         .w(px(ICON_BUTTON_WIDTH))
-        .h(px(control_height(em)))
+        .h(px(height))
         .icon(Icon::new(IconName::ChevronDown))
         .disabled(disabled)
         .tab_stop(!disabled);
@@ -1255,6 +1266,7 @@ pub fn render_toolbar(
             &props,
             callbacks.on_save_as,
             callbacks.on_export_all,
+            height,
             window,
             cx,
         ));

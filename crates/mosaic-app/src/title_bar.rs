@@ -111,7 +111,7 @@ fn active_name(
                 window.use_keyed_state("titlebar-name-scroll", cx, |_, _| ScrollHandle::new());
             let scroll = scroll.read(cx).clone();
             let keys = scroll.clone();
-            let hint_top = crate::toolbar::caption_hint_top(em);
+            let hint_top = crate::toolbar::caption_hint_top(window);
             row.on_key_down(move |event, window, cx| {
                 let step = px(em * BODY_LINE_HEIGHT);
                 let y = match event.keystroke.key.as_str() {
@@ -133,7 +133,7 @@ fn active_name(
                             .role(Role::Tooltip)
                             .aria_label(name.clone())
                             .max_w(window.viewport_size().width - px(96.0))
-                            .max_h(window.viewport_size().height - px(hint_top * 2.0))
+                            .max_h(window.viewport_size().height - px(hint_top + SPACE_SM))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .occlude()
