@@ -108,7 +108,7 @@ impl FontPicker {
         let panel = element_ref();
         let results = element_ref();
         let active = signal(None::<usize>);
-        let descendant = signal(None::<ElementRef>);
+        let mounted = signal(None::<(usize, ElementRef)>);
         cleanup(move || composing.set(false));
 
         let matches = self.matching(query);
@@ -189,7 +189,7 @@ impl FontPicker {
             false,
             move |text| {
                 active.set(None);
-                descendant.set(None);
+                mounted.set(None);
                 query.set(text.to_owned());
                 results.scroll_to_offset(px(0.0), false);
             },
@@ -204,7 +204,13 @@ impl FontPicker {
         .submit_behavior(SubmitBehavior::Submit)
         .role(AccessibilityRole::Combobox)
         .accessibility_controls(move || matches.with(|rows| (!rows.is_empty()).then_some(results)))
-        .accessibility_active_descendant(move || descendant.get())
+        .accessibility_active_descendant(move || {
+            let current = active.get()?;
+            mounted
+                .get()
+                .filter(|(i, _)| *i == current && focused.get())
+                .map(|(_, row)| row)
+        })
         .accessibility_state(|| AccessibilityState {
             expanded: Some(true),
             ..Default::default()
@@ -240,12 +246,17 @@ impl FontPicker {
                     });
                     let highlighted =
                         computed(move || focused.get() && active.get() == Some(at.index()));
+                    // As in NSH's Listbox, a recycled row owns this binding only while
+                    // highlighted. Registration must not subscribe the row to itself.
                     effect(move || {
-                        if highlighted.get() {
-                            descendant.set(Some(target));
-                        } else if descendant.get_untracked() == Some(target) {
-                            descendant.set(None);
-                        }
+                        let index = highlighted.get().then(|| at.index());
+                        untracked(|| {
+                            if let Some(index) = index {
+                                mounted.set(Some((index, target)));
+                            } else if mounted.get().is_some_and(|(_, row)| row == target) {
+                                mounted.set(None);
+                            }
+                        });
                     });
                     ui_list_option(title, selected, highlighted, move || choose(at.index()))
                         .element_ref(&target)

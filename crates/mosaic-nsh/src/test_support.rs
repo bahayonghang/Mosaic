@@ -243,7 +243,7 @@ fn font_picker_wraps_long_names_and_keeps_the_preview_and_reset_reachable() {
         let list = control(&picker, "字体列表").unwrap();
         let names = SettingsFonts {
             session_id: 0,
-            families: vec![name.clone()],
+            families: std::slice::from_ref(&name).into(),
         };
         app.host_event(SETTINGS_FONTS_EVENT, &serde_json::to_value(names).unwrap());
         let loaded = app.commit().unwrap();

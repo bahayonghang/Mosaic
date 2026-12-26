@@ -32,9 +32,9 @@ pub const SETTINGS_STATE_EVENT: &str = "settings_state";
 pub const SETTINGS_FONTS_EVENT: &str = "settings_fonts";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingsFonts {
+pub struct SettingsFonts<'a> {
     pub session_id: u64,
-    pub families: Vec<String>,
+    pub families: std::borrow::Cow<'a, [String]>,
 }
 
 /// Enqueued behind input events, never inferred from a possibly stale host snapshot.
@@ -624,7 +624,7 @@ pub fn SettingsSurface() -> impl IntoElement {
         if let Ok(fonts) = SettingsFonts::deserialize(payload)
             && session.draft.with_untracked(|s| s.committed.session_id) == fonts.session_id
         {
-            session.fonts.receive(fonts.families);
+            session.fonts.receive(fonts.families.into_owned());
         }
     });
 
@@ -1219,7 +1219,7 @@ mod tests {
     fn send_fonts(app: &mut Core<ApproxTextEngine>, session_id: u64, families: Vec<String>) {
         let response = SettingsFonts {
             session_id,
-            families,
+            families: families.into(),
         };
         app.host_event(
             SETTINGS_FONTS_EVENT,

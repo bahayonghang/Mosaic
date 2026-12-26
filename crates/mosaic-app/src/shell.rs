@@ -2488,7 +2488,7 @@ impl MosaicShell {
     fn send_font_families(&self, families: &[String], cx: &gpui_kit::App) {
         let reply = SettingsFonts {
             session_id: self.settings_session_id,
-            families: families.to_vec(),
+            families: families.into(),
         };
         let payload = serde_json::to_value(reply).expect("serializable font families");
         let _ = self
