@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::material::{BackdropPreference, WIN11_MICA_MIN_BUILD};
 use crate::theme::ThemeMode;
@@ -107,11 +108,12 @@ const fn default_ui_font_size() -> u8 {
     DEFAULT_UI_FONT_SIZE
 }
 
-// Consume the entire value, even a wrong-typed object, without rejecting sibling settings.
+// Skip wrong-typed structures as a single JSON token. Building a Value first would
+// reject all settings on a deep object or a number outside the f64 range.
 fn read_ui_font_size<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
-    Ok(serde_json::Value::deserialize(de)?
-        .as_u64()
-        .and_then(|n| u8::try_from(n).ok())
+    let value = Box::<RawValue>::deserialize(de)?;
+    Ok(serde_json::from_str::<u8>(value.get())
+        .ok()
         .filter(|px| (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(px))
         .unwrap_or(DEFAULT_UI_FONT_SIZE))
 }
@@ -130,7 +132,8 @@ pub fn normalize_font_family(raw: &str) -> Option<&str> {
 fn read_ui_font_family<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<Option<String>, D::Error> {
-    let serde_json::Value::String(raw) = serde_json::Value::deserialize(de)? else {
+    let value = Box::<RawValue>::deserialize(de)?;
+    let Ok(raw) = serde_json::from_str::<String>(value.get()) else {
         return Ok(None);
     };
     Ok(match normalize_font_family(&raw) {
@@ -402,6 +405,29 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("Mosaic")
         );
+    }
+
+    #[test]
+    fn malformed_typography_cannot_discard_siblings_at_json_depth_or_number_limits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for key in ["ui_font_family", "ui_font_size"] {
+            for bad in [
+                format!("{}0{}", "[".repeat(140), "]".repeat(140)),
+                "1e999".into(),
+            ] {
+                let input = format!(
+                    r#"{{"{key}":{bad},"theme":"dark","export_suffix":"_保留","future":42}}"#
+                );
+                fs::write(&path, input).unwrap();
+                let settings = load_settings_from(&path, None);
+                assert_eq!(settings.theme, ThemeMode::Dark);
+                assert_eq!(settings.export_suffix, "_保留");
+                assert_eq!(settings.extra["future"], 42);
+                assert_eq!(settings.ui_font_family, None);
+                assert_eq!(settings.ui_font_size, 15);
+            }
+        }
     }
 
     #[test]
