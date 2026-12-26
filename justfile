@@ -15,15 +15,15 @@ default: help
 help:
     @just --list --unsorted
 
-# 启动 GPUI 桌面界面（debug 模式）
+# 检查并按需部署 PDFium，启动 GPUI 桌面界面（debug 模式）
 [group('dev')]
 dev *args:
-    cargo run -p mosaic-app -- {{args}}
+    cargo run --frozen -p mosaic-app -- {{args}}
 
-# 以 release 模式启动 GPUI 桌面界面
+# 检查并按需部署 PDFium，以 release 模式启动 GPUI 桌面界面
 [group('dev')]
 dev-release *args:
-    cargo run --release -p mosaic-app -- {{args}}
+    cargo run --frozen --release -p mosaic-app -- {{args}}
 
 # 编译检查整个 Cargo workspace
 [group('dev')]
@@ -47,22 +47,23 @@ clippy:
 
 # 运行全部 Rust 单元测试、对比度测试与样式守卫测试
 [group('quality')]
-test:
-    cargo test --workspace
+test: fetch-pdfium
+    python -B scripts/test_fetch_pdfium.py
+    cargo test --frozen --workspace
 
 # 提交前全量质量门禁（fmt-check + clippy + test）
 [group('quality')]
 ci: fmt-check clippy test
 
-# 下载、校验 SHA-256 并部署版本锁定的 PDFium 动态库（不依赖系统 PATH）
+# 离线校验并部署仓库内置的 PDFium 动态库和许可声明
 [group('build')]
 fetch-pdfium *args:
     python scripts/fetch_pdfium.py {{args}}
 
-# 构建 release 桌面可执行文件
+# 离线构建 release 桌面程序（含同目录 PDFium 及许可声明）
 [group('build')]
 build:
-    cargo build --release -p mosaic-app
+    cargo build --frozen --release -p mosaic-app
 
 # 校验 PixelMark 源图、检查器和已构建的 debug / release 可执行文件
 [group('quality')]
