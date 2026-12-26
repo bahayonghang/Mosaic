@@ -163,6 +163,7 @@ pub fn render_sidebar_chrome_toggle(
         .when(label_size.is_none(), |b| b.w(px(32.0)))
         .on_click(move |_, window, cx| on_toggle(window, cx));
     crate::toolbar::command::HintedButton::new(SIDEBAR_TOGGLE_BUTTON_ID, button, label, tokens)
+        .below_commands()
         .into_any_element()
 }
 

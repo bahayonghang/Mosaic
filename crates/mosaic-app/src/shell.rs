@@ -3824,8 +3824,10 @@ mod tests {
                 }
                 assert_eq!(window.find("titlebar-full-name").label(), Some(name));
                 let revealed = window.find("titlebar-full-name").bounds();
+                let commands_bottom = window.find(TOOLBAR_CONTAINER_ID).bounds().bottom();
                 assert!(
-                    revealed.top() >= px(32.) && revealed.bottom() <= window.viewport_size().height,
+                    revealed.top() >= commands_bottom
+                        && revealed.bottom() <= window.viewport_size().height,
                     "name at {em}: {revealed:?}"
                 );
                 if em == 45. && window.viewport_size().width == px(900.) {
@@ -3836,6 +3838,11 @@ mod tests {
                 window.focus_next(cx);
                 window.render_frame(cx);
                 assert!(window.try_find("titlebar-full-name").is_none());
+                let tip = window.find(("titlebar-settings-trigger", 1usize)).bounds();
+                assert!(
+                    tip.top() >= commands_bottom,
+                    "launcher hint covers tools at {em}: {tip:?}"
+                );
             }
         }
 

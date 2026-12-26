@@ -656,6 +656,15 @@ fn control_height(em: f32) -> f32 {
     ((em * BODY_LINE_HEIGHT + 8.0) / 4.0).ceil().max(8.0) * 4.0
 }
 
+fn row_height(control: f32) -> f32 {
+    TOOLBAR_HEIGHT.max(control + 12.0)
+}
+
+// Restoring focus to the launcher must not put its tooltip on top of Export.
+pub(crate) fn caption_hint_top(em: f32) -> f32 {
+    mosaic_core::theme::TITLEBAR_HEIGHT + row_height(control_height(em)) + 4.0
+}
+
 fn export_menu(
     props: &ToolbarProps<'_>,
     save_as: Option<ToolbarActionCallback>,
@@ -1133,7 +1142,7 @@ pub fn render_toolbar(
             .role(Role::Toolbar)
             .aria_label("打码工具栏")
             .w_full()
-            .h(px(TOOLBAR_HEIGHT.max(height + 12.0)))
+            .h(px(row_height(height)))
             .flex()
             .flex_shrink_0()
             .flex_row()

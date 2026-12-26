@@ -65,6 +65,7 @@ pub(crate) struct HintedButton {
     hint: SharedString,
     tokens: ThemeTokens,
     focus: Option<FocusHandle>,
+    below_commands: bool,
 }
 
 impl HintedButton {
@@ -81,11 +82,17 @@ impl HintedButton {
             hint,
             tokens: *tokens,
             focus: None,
+            below_commands: false,
         }
     }
 
     pub fn hint(mut self, hint: &'static str) -> Self {
         self.hint = hint.into();
+        self
+    }
+
+    pub fn below_commands(mut self) -> Self {
+        self.below_commands = true;
         self
     }
 
@@ -146,10 +153,15 @@ impl RenderOnce for HintedButton {
                     .line_height(relative(BODY_LINE_HEIGHT))
                     .font_weight(FontWeight::NORMAL)
                     .child(self.hint);
+                let top = if self.below_commands {
+                    px(super::caption_hint_top(window.rem_size().into()))
+                } else {
+                    window.rem_size().max(px(20.0)) * 2.0
+                };
                 row.child(deferred(
                     anchored()
                         .snap_to_window()
-                        .offset(point(px(0.0), window.rem_size().max(px(20.0)) * 2.0))
+                        .offset(point(px(0.0), top))
                         .child(super::finish_toolbar_element(hint)),
                 ))
             })

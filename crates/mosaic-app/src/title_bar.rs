@@ -108,6 +108,7 @@ fn active_name(
                 window.use_keyed_state("titlebar-name-scroll", cx, |_, _| ScrollHandle::new());
             let scroll = scroll.read(cx).clone();
             let keys = scroll.clone();
+            let hint_top = crate::toolbar::caption_hint_top(em);
             row.on_key_down(move |event, window, cx| {
                 let step = px(em * BODY_LINE_HEIGHT);
                 let y = match event.keystroke.key.as_str() {
@@ -121,7 +122,7 @@ fn active_name(
             })
             .child(deferred(
                 anchored()
-                    .position(point(px(48.0), px(TITLEBAR_HEIGHT + 4.0)))
+                    .position(point(px(48.0), px(hint_top)))
                     .snap_to_window()
                     .child(
                         div()
@@ -129,7 +130,7 @@ fn active_name(
                             .role(Role::Tooltip)
                             .aria_label(name.clone())
                             .max_w(window.viewport_size().width - px(96.0))
-                            .max_h(window.viewport_size().height - px(TITLEBAR_HEIGHT + 16.0))
+                            .max_h(window.viewport_size().height - px(hint_top * 2.0))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .occlude()
@@ -252,6 +253,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                 });
             row.child(
                 HintedButton::new(TITLEBAR_SETTINGS_TRIGGER_ID, button, "设置", &tokens)
+                    .when(props.has_open_documents, HintedButton::below_commands)
                     .track_focus(&props.settings_trigger_focus),
             )
         })
