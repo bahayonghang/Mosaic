@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export_actions;
 mod import_actions;
 mod overlay_guard;
 mod pixel_mark;

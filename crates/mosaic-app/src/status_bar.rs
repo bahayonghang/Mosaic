@@ -23,6 +23,7 @@ use crate::theme_bridge::to_gpui_hsla;
 /// Stable element IDs for status bar readouts and zoom controls.
 pub const STATUS_BAR_CONTAINER_ID: &str = "mosaic-status-bar";
 pub const STATUS_DIMENSIONS_ID: &str = "status-bar-dimensions";
+pub const STATUS_EXPORT_PROGRESS_ID: &str = "status-bar-export-progress";
 pub const STATUS_ZOOM_OUT_ID: &str = "status-bar-zoom-out";
 pub const STATUS_ZOOM_PERCENT_ID: &str = "status-bar-zoom-percent";
 pub const STATUS_ZOOM_IN_ID: &str = "status-bar-zoom-in";
@@ -40,6 +41,7 @@ pub struct StatusBarProps<'a> {
     pub motion_summary: &'a str,
     pub font_probe_summary: &'a str,
     pub pdf_page_nav: Option<AnyElement>,
+    pub export_progress: Option<&'a str>,
 }
 
 /// Shared callback type for status bar zoom/fit command buttons.
@@ -129,6 +131,18 @@ pub fn render_status_bar(
         })
         .when_some(props.pdf_page_nav, |this, nav| {
             this.child(div().flex_shrink_0().flex().items_center().child(nav))
+        })
+        .when_some(props.export_progress, |this, progress| {
+            this.child(finish_status_element(
+                div()
+                    .id(STATUS_EXPORT_PROGRESS_ID)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(META_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_hsla(tokens.accent_text))
+                    .child(progress.to_owned()),
+            ))
         })
         .child(
             div()
@@ -260,9 +274,10 @@ mod tests {
     use mosaic_core::theme::{STATUSBAR_HEIGHT, ThemeTokens};
 
     use super::{
-        STATUS_BAR_CONTAINER_ID, STATUS_DIMENSIONS_ID, STATUS_ZOOM_FIT_ID, STATUS_ZOOM_IN_ID,
-        STATUS_ZOOM_OUT_ID, STATUS_ZOOM_PERCENT_ID, StatusBarCallbacks, StatusBarProps,
-        format_dimensions, format_zoom_percent, render_status_bar,
+        STATUS_BAR_CONTAINER_ID, STATUS_DIMENSIONS_ID, STATUS_EXPORT_PROGRESS_ID,
+        STATUS_ZOOM_FIT_ID, STATUS_ZOOM_IN_ID, STATUS_ZOOM_OUT_ID, STATUS_ZOOM_PERCENT_ID,
+        StatusBarCallbacks, StatusBarProps, format_dimensions, format_zoom_percent,
+        render_status_bar,
     };
 
     #[test]
@@ -285,6 +300,7 @@ mod tests {
         zoom: f32,
         is_fitted: bool,
         with_pdf_nav: bool,
+        export_progress: Option<String>,
         zoom_out_hits: Rc<Cell<usize>>,
         zoom_in_hits: Rc<Cell<usize>>,
         fit_hits: Rc<Cell<usize>>,
@@ -324,6 +340,7 @@ mod tests {
                         motion_summary: "标准动效",
                         font_probe_summary: "字体: Segoe UI",
                         pdf_page_nav: pdf_nav,
+                        export_progress: self.export_progress.as_deref(),
                     },
                     &tokens,
                     StatusBarCallbacks {
@@ -355,6 +372,7 @@ mod tests {
                 zoom: 1.25,
                 is_fitted: false,
                 with_pdf_nav: true,
+                export_progress: Some("正在导出 2/5…".to_owned()),
                 zoom_out_hits: zo,
                 zoom_in_hits: zi,
                 fit_hits: zf,
@@ -370,6 +388,7 @@ mod tests {
             assert_eq!(bar.bounds().size.height, px(STATUSBAR_HEIGHT));
             assert!(window.find(STATUS_DIMENSIONS_ID).visible());
             assert!(window.find("test-pdf-page-nav").visible());
+            assert!(window.find(STATUS_EXPORT_PROGRESS_ID).visible());
 
             for id in [
                 STATUS_ZOOM_OUT_ID,
@@ -396,11 +415,13 @@ mod tests {
             harness.update(cx, |this, cx| {
                 this.has_active_doc = false;
                 this.with_pdf_nav = false;
+                this.export_progress = None;
                 cx.notify();
             });
             window.render_frame(cx);
             assert!(window.try_find(STATUS_DIMENSIONS_ID).is_none());
             assert!(window.try_find("test-pdf-page-nav").is_none());
+            assert!(window.try_find(STATUS_EXPORT_PROGRESS_ID).is_none());
             window.click(STATUS_ZOOM_OUT_ID, cx);
             window.click(STATUS_ZOOM_IN_ID, cx);
             window.click(STATUS_ZOOM_FIT_ID, cx);

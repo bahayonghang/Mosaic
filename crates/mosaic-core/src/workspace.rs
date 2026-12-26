@@ -205,7 +205,15 @@ impl MosaicDocument {
 
     /// Marks the current `version` as exported.
     pub fn mark_exported(&mut self) {
-        self.exported_version = Some(self.version);
+        self.mark_exported_version(self.version);
+    }
+
+    /// Records `exported_version` against a pre-export `snapshot_version` (`#7` AC1).
+    ///
+    /// If edits advanced `self.version` mid-export, `self.version != snapshot_version` and
+    /// [`Self::is_unexported`] remains `true`.
+    pub fn mark_exported_version(&mut self, snapshot_version: u64) {
+        self.exported_version = Some(snapshot_version);
     }
 
     /// Rotates an image document in 90-degree quarter-turn steps (no-op for PDFs).
@@ -386,6 +394,31 @@ impl Workspace {
 
     pub fn has_unexported(&self) -> bool {
         self.documents.iter().any(MosaicDocument::is_unexported)
+    }
+
+    /// Returns `true` when at least one open document has active edits or non-zero rotation.
+    pub fn has_edited_documents(&self) -> bool {
+        self.documents
+            .iter()
+            .any(MosaicDocument::has_effective_edits)
+    }
+
+    /// Returns the IDs of all open documents with active edits or non-zero rotation in workspace order.
+    pub fn edited_document_ids(&self) -> Vec<String> {
+        self.documents
+            .iter()
+            .filter(|doc| doc.has_effective_edits())
+            .map(|doc| doc.id.clone())
+            .collect()
+    }
+
+    /// Records `exported_version = Some(snapshot_version)` on `doc_id` if present (`#7` AC1).
+    pub fn mark_exported_version(&mut self, doc_id: &str, snapshot_version: u64) -> bool {
+        let Some(doc) = self.document_mut(doc_id) else {
+            return false;
+        };
+        doc.mark_exported_version(snapshot_version);
+        true
     }
 
     /// Imports a validated **Import Batch** into the **Workspace**:
@@ -1353,5 +1386,44 @@ mod tests {
         assert_eq!(dropped.len(), 3);
         assert!(ws.is_empty());
         assert_eq!(ws.active_document_id(), None);
+    }
+
+    #[test]
+    fn mark_exported_version_keeps_mid_export_edits_unexported_and_tracks_edited_docs() {
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![loose_image(r"D:\a.jpg"), loose_image(r"D:\b.png")]);
+        let a_id = ws.documents()[0].id.clone();
+        let b_id = ws.documents()[1].id.clone();
+
+        assert!(!ws.has_edited_documents());
+        assert!(ws.edited_document_ids().is_empty());
+
+        ws.document_mut(&a_id).unwrap().record_edit();
+        let snapshot_v = ws.document(&a_id).unwrap().version;
+        assert!(ws.has_edited_documents());
+        assert_eq!(ws.edited_document_ids(), vec![a_id.clone()]);
+
+        // Simulate user making another edit mid-export before export finishes
+        ws.document_mut(&a_id).unwrap().record_edit();
+        assert!(ws.mark_exported_version(&a_id, snapshot_v));
+
+        let doc_a = ws.document(&a_id).unwrap();
+        assert_eq!(doc_a.exported_version, Some(snapshot_v));
+        assert_ne!(doc_a.version, snapshot_v);
+        assert!(
+            doc_a.is_unexported(),
+            "edits made mid-export must keep document in Unexported State"
+        );
+
+        // Exporting at the latest version clears Unexported State while still edited
+        let latest_v = doc_a.version;
+        assert!(ws.mark_exported_version(&a_id, latest_v));
+        assert!(!ws.document(&a_id).unwrap().is_unexported());
+        assert!(ws.document(&a_id).unwrap().has_effective_edits());
+        assert!(ws.has_edited_documents());
+
+        // Unknown document ID returns false cleanly
+        assert!(!ws.mark_exported_version("missing-id", 1));
+        assert!(!ws.document(&b_id).unwrap().has_effective_edits());
     }
 }

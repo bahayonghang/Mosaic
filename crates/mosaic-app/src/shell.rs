@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowAppearance,
-    WindowBackgroundAppearance, div, prelude::FluentBuilder as _, px,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage, Styled as _,
+    Subscription, Window, WindowAppearance, WindowBackgroundAppearance, div,
+    prelude::FluentBuilder as _, px,
 };
 use mosaic_core::{
+    export::{export_image_non_overwriting, export_image_save_as},
     image_loader::{SourceImage, load_image_from_path},
     import_scanner::ImportScanFilter,
     material::{
@@ -55,9 +56,13 @@ use mosaic_nsh::{
 use nsh_platform_gpui::{App as NshApp, AppOptions, AppView, Root as NshRoot};
 
 use crate::{
+    export_actions::{
+        ShellToast, evaluate_window_close_guard, format_export_progress, pick_save_as_image_path,
+        render_shell_toast, reveal_in_explorer,
+    },
     import_actions::{
         ImportToast, accept_drop_paths, can_accept_external_paths, pick_image_files,
-        pick_import_folder, render_drop_overlay_banner, render_import_toast, spawn_import_scan,
+        pick_import_folder, render_drop_overlay_banner, spawn_import_scan,
     },
     overlay_guard::{OverlayInputGuard, OverlayKeyHandling},
     root_plugin::ActiveMaterialGlobal,
@@ -189,6 +194,30 @@ enum DocLoadState {
     Error(String),
 }
 
+struct ExportDocSnapshot {
+    source_path: PathBuf,
+    display_name: String,
+    kind: DocumentKind,
+    rotation_quarter_turns: u8,
+    pre_export_version: u64,
+    loaded_rgba: Option<(Vec<u8>, u32, u32)>,
+}
+
+impl ExportDocSnapshot {
+    fn into_rgba(self) -> Result<(PathBuf, u8, Vec<u8>, u32, u32), String> {
+        let source_path = self.source_path;
+        let rotation = self.rotation_quarter_turns;
+        let (rgba, width, height) = match self.loaded_rgba {
+            Some(buf) => buf,
+            None => {
+                let src = load_image_from_path(&source_path).map_err(|e| e.to_string())?;
+                (src.rgba.clone(), src.width, src.height)
+            }
+        };
+        Ok((source_path, rotation, rgba, width, height))
+    }
+}
+
 fn spawn_nsh_surface(
     root: NshRoot,
     initial_appearance: nsh_platform_gpui::Appearance,
@@ -240,7 +269,10 @@ pub struct MosaicShell {
     resizing_sidebar: bool,
     resize_origin_x: f32,
     resize_origin_width: f32,
-    toast: Option<ImportToast>,
+    export_in_progress: bool,
+    export_progress: Option<String>,
+    allow_confirmed_close: bool,
+    toast: Option<ShellToast>,
     root_focus: FocusHandle,
     viewport_focus: FocusHandle,
     empty_state_view: Entity<AppView>,
@@ -444,6 +476,13 @@ impl MosaicShell {
             }
         });
 
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .update(cx, |shell, cx| shell.handle_window_should_close(window, cx))
+                .unwrap_or(true)
+        });
+
         let mut shell = Self {
             settings,
             material,
@@ -470,6 +509,9 @@ impl MosaicShell {
             resizing_sidebar: false,
             resize_origin_x: 0.0,
             resize_origin_width: 0.0,
+            export_in_progress: false,
+            export_progress: None,
+            allow_confirmed_close: false,
             toast: None,
             root_focus,
             viewport_focus,
@@ -650,7 +692,7 @@ impl MosaicShell {
                         shell
                             .doc_sessions
                             .insert(doc_id.clone(), DocLoadState::Error(msg.clone()));
-                        shell.toast = Some(ImportToast::error(msg));
+                        shell.toast = Some(ShellToast::export_error(msg));
                         if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
                             shell.viewport.set_document(0, 0, 0);
                         }
@@ -815,17 +857,312 @@ impl MosaicShell {
         true
     }
 
-    /// Entry point for `Ctrl+S` and toolbar Export (full non-overwriting export pipeline lands in `#7`).
-    fn trigger_export_current(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Evaluates the Window Close Guard (`#7` AC5): intercepts close when any document is in
+    /// **Unexported State** and displays `ConfirmDialogKind::CloseWindow { unexported_count }`.
+    pub fn handle_window_should_close(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let allow = evaluate_window_close_guard(
+            self.allow_confirmed_close,
+            &self.workspace,
+            self.overlay_guard.stack_mut(),
+        );
+        if !allow {
+            self.reset_transient_interaction();
+            self.push_confirm_dialog_state(cx);
+            cx.notify();
+        }
+        allow
+    }
+
+    fn set_export_lock(
+        &mut self,
+        in_progress: bool,
+        progress: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_in_progress = in_progress;
+        self.export_progress = progress;
+        self.push_folder_tree_state(cx);
+        cx.notify();
+    }
+
+    fn snapshot_doc_for_export(&self, doc_id: &str) -> Option<ExportDocSnapshot> {
+        let doc = self.workspace.document(doc_id)?;
+        let loaded_rgba = match self.doc_sessions.get(doc_id) {
+            Some(DocLoadState::Ready(session)) => Some((
+                session.surface.composite_rgba().to_vec(),
+                session.surface.width(),
+                session.surface.height(),
+            )),
+            _ => None,
+        };
+        Some(ExportDocSnapshot {
+            source_path: doc.source_path.clone(),
+            display_name: doc.display_name.clone(),
+            kind: doc.kind,
+            rotation_quarter_turns: doc.rotation_quarter_turns,
+            pre_export_version: doc.version,
+            loaded_rgba,
+        })
+    }
+
+    /// Export Current (`Ctrl+S` + toolbar Export): snapshots pre-export `version`, writes a
+    /// collision-safe non-overwriting file on a background thread, records `mark_exported_version`,
+    /// and displays a completion toast with clickable `"打开文件夹"` action (`#7` AC1, AC2).
+    fn trigger_export_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_in_progress || self.overlay_guard.is_overlay_active() {
+            return;
+        }
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return;
+        };
         if self
             .workspace
-            .active_document()
+            .document(&doc_id)
             .is_none_or(|doc| !doc.has_effective_edits())
         {
             return;
         }
-        self.toast = Some(ImportToast::error("导出流程将在工单 #7 接入"));
-        cx.notify();
+        let export_suffix = match validate_and_normalize_export_suffix(&self.settings.export_suffix)
+        {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.toast = Some(ShellToast::export_error(err.message_zh()));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(snapshot) = self.snapshot_doc_for_export(&doc_id) else {
+            return;
+        };
+        if snapshot.kind != DocumentKind::Image {
+            self.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
+            cx.notify();
+            return;
+        }
+
+        let pre_export_version = snapshot.pre_export_version;
+        self.set_export_lock(true, Some("正在导出…".to_owned()), cx);
+        let task = cx.background_executor().spawn(async move {
+            let (source_path, rotation, rgba, width, height) = snapshot.into_rgba()?;
+            export_image_non_overwriting(
+                &source_path,
+                &rgba,
+                width,
+                height,
+                rotation,
+                &export_suffix,
+            )
+            .map_err(|e| e.to_string())
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |shell, _window, cx| {
+                match result {
+                    Ok(dest_path) => {
+                        shell
+                            .workspace
+                            .mark_exported_version(&doc_id, pre_export_version);
+                        shell.toast = Some(ShellToast::export_success(dest_path));
+                    }
+                    Err(err) => {
+                        shell.toast = Some(ShellToast::export_error(err));
+                    }
+                }
+                shell.set_export_lock(false, None, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Save As (toolbar Save As): opens native Save As dialog defaulting to `<stem><suffix>.<ext>`
+    /// with source format prioritized, enforces OS file-identity protection against hard-link /
+    /// source overwrites, encodes on a background thread, and marks `pre_export_version` (`#7` AC3).
+    fn trigger_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_in_progress || self.overlay_guard.is_overlay_active() {
+            return;
+        }
+        let Some(doc_id) = self.active_doc_id_owned() else {
+            return;
+        };
+        let Some(doc) = self.workspace.document(&doc_id) else {
+            return;
+        };
+        if !doc.has_effective_edits() {
+            return;
+        }
+        if doc.kind != DocumentKind::Image {
+            self.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
+            cx.notify();
+            return;
+        }
+
+        let source_path = doc.source_path.clone();
+        let export_suffix = self.settings.export_suffix.clone();
+        self.set_export_lock(true, Some("正在选择保存位置…".to_owned()), cx);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Some(target_path) =
+                pick_save_as_image_path(source_path.clone(), export_suffix).await
+            else {
+                let _ = weak.update_in(cx, |shell, _window, cx| {
+                    shell.set_export_lock(false, None, cx);
+                });
+                return;
+            };
+
+            let snapshot = weak
+                .update_in(cx, |shell, _window, cx| {
+                    shell.export_progress = Some("正在另存为…".to_owned());
+                    cx.notify();
+                    shell.snapshot_doc_for_export(&doc_id)
+                })
+                .ok()
+                .flatten();
+
+            let Some(snapshot) = snapshot else {
+                let _ = weak.update_in(cx, |shell, _window, cx| {
+                    shell.set_export_lock(false, None, cx);
+                });
+                return;
+            };
+
+            if snapshot.kind != DocumentKind::Image {
+                let _ = weak.update_in(cx, |shell, _window, cx| {
+                    shell.toast = Some(ShellToast::export_error("PDF 导出将在工单 #8 接入"));
+                    shell.set_export_lock(false, None, cx);
+                });
+                return;
+            }
+
+            let pre_export_version = snapshot.pre_export_version;
+            let encode_task = cx.background_executor().spawn(async move {
+                let (latest_source, rotation, rgba, width, height) = snapshot.into_rgba()?;
+                export_image_save_as(&latest_source, &target_path, &rgba, width, height, rotation)
+                    .map_err(|e| e.to_string())
+            });
+
+            let result = encode_task.await;
+            let _ = weak.update_in(cx, |shell, _window, cx| {
+                match result {
+                    Ok(dest_path) => {
+                        shell
+                            .workspace
+                            .mark_exported_version(&doc_id, pre_export_version);
+                        shell.toast = Some(ShellToast::export_success(dest_path));
+                    }
+                    Err(err) => {
+                        shell.toast = Some(ShellToast::export_error(err));
+                    }
+                }
+                shell.set_export_lock(false, None, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Export All (toolbar Export All): sequentially exports every edited `MosaicDocument` under
+    /// the global export lock, updating `"正在导出 {i}/{total}…"` progress, recording per-document
+    /// `mark_exported_version`, aggregating partial errors, and providing an `"打开文件夹"` toast
+    /// action for the last succeeded export (`#7` AC4).
+    fn trigger_export_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_in_progress || self.overlay_guard.is_overlay_active() {
+            return;
+        }
+        let doc_ids = self.workspace.edited_document_ids();
+        if doc_ids.is_empty() {
+            return;
+        }
+        let export_suffix = match validate_and_normalize_export_suffix(&self.settings.export_suffix)
+        {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.toast = Some(ShellToast::export_error(err.message_zh()));
+                cx.notify();
+                return;
+            }
+        };
+
+        let total = doc_ids.len();
+        self.set_export_lock(true, Some(format_export_progress(1, total)), cx);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let mut succeeded = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            let mut last_succeeded: Option<PathBuf> = None;
+
+            for (idx, doc_id) in doc_ids.into_iter().enumerate() {
+                let progress_text = format_export_progress(idx + 1, total);
+                let snapshot = weak
+                    .update_in(cx, |shell, _window, cx| {
+                        shell.export_progress = Some(progress_text);
+                        cx.notify();
+                        shell.snapshot_doc_for_export(&doc_id)
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(snapshot) = snapshot else {
+                    continue;
+                };
+
+                let display_name = snapshot.display_name.clone();
+                let pre_export_version = snapshot.pre_export_version;
+                if snapshot.kind != DocumentKind::Image {
+                    errors.push(format!("{display_name}：PDF 导出将在工单 #8 接入"));
+                    continue;
+                }
+
+                let suffix_clone = export_suffix.clone();
+                let doc_result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (source_path, rotation, rgba, width, height) = snapshot.into_rgba()?;
+                        export_image_non_overwriting(
+                            &source_path,
+                            &rgba,
+                            width,
+                            height,
+                            rotation,
+                            &suffix_clone,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await;
+
+                match doc_result {
+                    Ok(dest_path) => {
+                        succeeded += 1;
+                        last_succeeded = Some(dest_path);
+                        let _ = weak.update_in(cx, |shell, _window, cx| {
+                            shell
+                                .workspace
+                                .mark_exported_version(&doc_id, pre_export_version);
+                            shell.push_folder_tree_state(cx);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        errors.push(format!("{display_name}：{err}"));
+                    }
+                }
+            }
+
+            let _ = weak.update_in(cx, |shell, _window, cx| {
+                shell.toast = Some(ShellToast::from_export_all(
+                    total,
+                    succeeded,
+                    &errors,
+                    last_succeeded,
+                ));
+                shell.set_export_lock(false, None, cx);
+            });
+        })
+        .detach();
     }
 
     /// Entry point for `PageUp` / `PageDown` multi-page PDF navigation (lands in `#8`).
@@ -1044,7 +1381,10 @@ impl MosaicShell {
     }
 
     fn push_folder_tree_state(&self, cx: &gpui_kit::App) {
-        let snapshot = FolderTreeSurfaceState::from_workspace(&self.workspace);
+        let snapshot = FolderTreeSurfaceState::from_workspace_with_export_busy(
+            &self.workspace,
+            self.export_in_progress,
+        );
         if let Ok(payload) = serde_json::to_value(snapshot) {
             let _ = self
                 .folder_tree_view
@@ -1111,7 +1451,10 @@ impl MosaicShell {
             let scan_result = scan_task.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
                 let batch_outcome = shell.workspace.import_batch(scan_result.documents.clone());
-                shell.toast = Some(ImportToast::from_import(&batch_outcome, &scan_result));
+                shell.toast = Some(ShellToast::from(ImportToast::from_import(
+                    &batch_outcome,
+                    &scan_result,
+                )));
                 shell.ensure_active_document_loaded(window, cx);
                 shell.push_folder_tree_state(cx);
                 cx.notify();
@@ -1154,6 +1497,9 @@ impl MosaicShell {
                     cx.notify();
                 }
                 FolderTreeAction::RequestRemoveDocument { doc_id } => {
+                    if self.export_in_progress {
+                        return;
+                    }
                     match self.workspace.request_remove_document(&doc_id) {
                         RemovalOutcome::Removed { .. } => {
                             self.doc_sessions.remove(&doc_id);
@@ -1175,6 +1521,9 @@ impl MosaicShell {
                     }
                 }
                 FolderTreeAction::RequestResetWorkspace => {
+                    if self.export_in_progress {
+                        return;
+                    }
                     match self.workspace.request_reset_workspace() {
                         ResetOutcome::AlreadyEmpty => {}
                         ResetOutcome::Cleared { .. } => {
@@ -1257,6 +1606,7 @@ impl MosaicShell {
                             self.viewport.set_document(0, 0, 0);
                         }
                         ConfirmDialogKind::CloseWindow { .. } => {
+                            self.allow_confirmed_close = true;
                             window.remove_window();
                         }
                     }
@@ -1552,6 +1902,8 @@ impl Render for MosaicShell {
             let sw_rot_ccw = shell_weak.clone();
             let sw_rot_cw = shell_weak.clone();
             let sw_export = shell_weak.clone();
+            let sw_save_as = shell_weak.clone();
+            let sw_export_all = shell_weak.clone();
             let toolbar = render_toolbar(
                 ToolbarProps {
                     available_width: editor_pane_width,
@@ -1564,8 +1916,11 @@ impl Render for MosaicShell {
                     can_redo,
                     can_rotate: active_doc.is_some_and(|d| d.can_rotate())
                         && active_render_image.is_some(),
-                    can_export: active_doc.is_some_and(|d| d.has_effective_edits()),
-                    can_export_all: self.workspace.has_unexported(),
+                    can_export: active_doc.is_some_and(|d| d.has_effective_edits())
+                        && !self.export_in_progress,
+                    can_export_all: self.workspace.has_edited_documents()
+                        && !self.export_in_progress,
+                    export_in_progress: self.export_in_progress,
                     tokens: &tokens,
                 },
                 ToolbarCallbacks {
@@ -1607,7 +1962,16 @@ impl Render for MosaicShell {
                             s.trigger_export_current(window, cx);
                         });
                     })),
-                    ..ToolbarCallbacks::default()
+                    on_save_as: Some(Rc::new(move |window, cx| {
+                        let _ = sw_save_as.update(cx, |s, cx| {
+                            s.trigger_save_as(window, cx);
+                        });
+                    })),
+                    on_export_all: Some(Rc::new(move |window, cx| {
+                        let _ = sw_export_all.update(cx, |s, cx| {
+                            s.trigger_export_all(window, cx);
+                        });
+                    })),
                 },
             );
 
@@ -1742,7 +2106,9 @@ impl Render for MosaicShell {
 
         let sw_zout = shell_weak.clone();
         let sw_zin = shell_weak.clone();
-        let sw_zfit = shell_weak;
+        let sw_zfit = shell_weak.clone();
+        let sw_toast_reveal = shell_weak.clone();
+        let sw_toast_dismiss = shell_weak;
         let status_bar = render_status_bar(
             StatusBarProps {
                 active_doc_name: active_doc_name.as_deref(),
@@ -1755,6 +2121,7 @@ impl Render for MosaicShell {
                 motion_summary,
                 font_probe_summary: &self.font_probe_summary,
                 pdf_page_nav: None,
+                export_progress: self.export_progress.as_deref(),
             },
             &tokens,
             StatusBarCallbacks {
@@ -1878,17 +2245,38 @@ impl Render for MosaicShell {
                         },
                     )
                     .when_some(self.toast.as_ref(), |this, toast| {
+                        let sw_rev = sw_toast_reveal.clone();
+                        let sw_dis = sw_toast_dismiss.clone();
                         this.child(
                             div()
                                 .id("mosaic-toast-anchor")
                                 .absolute()
                                 .right_4()
                                 .bottom_4()
-                                .on_click(cx.listener(|shell, _, _, cx| {
-                                    shell.toast = None;
-                                    cx.notify();
-                                }))
-                                .child(render_import_toast(toast, &tokens)),
+                                .child(render_shell_toast(
+                                    toast,
+                                    &tokens,
+                                    Some(Rc::new(move |path, _, cx| {
+                                        if let Err(err) = reveal_in_explorer(&path) {
+                                            log::warn!(
+                                                "Failed to reveal `{}` in explorer: {err}",
+                                                path.display()
+                                            );
+                                            let _ = sw_rev.update(cx, |shell, cx| {
+                                                shell.toast = Some(ShellToast::export_error(
+                                                    format!("无法打开文件夹：{err}"),
+                                                ));
+                                                cx.notify();
+                                            });
+                                        }
+                                    })),
+                                    Some(Rc::new(move |_, cx| {
+                                        let _ = sw_dis.update(cx, |shell, cx| {
+                                            shell.toast = None;
+                                            cx.notify();
+                                        });
+                                    })),
+                                )),
                         )
                     }),
             )
@@ -2243,6 +2631,7 @@ mod tests {
                         can_rotate,
                         can_export,
                         can_export_all,
+                        export_in_progress: false,
                         tokens: &tokens,
                     },
                     ToolbarCallbacks {
@@ -2294,6 +2683,7 @@ mod tests {
                         motion_summary: "标准动效",
                         font_probe_summary: "字体: Segoe UI",
                         pdf_page_nav: None,
+                        export_progress: None,
                     },
                     &tokens,
                     StatusBarCallbacks::default(),
@@ -2416,5 +2806,63 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[test]
+    fn export_doc_snapshot_handles_loaded_and_unloaded_rotated_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("unloaded.png");
+        let source = make_asymmetric_source(12, 8);
+        let mut png_bytes = Vec::new();
+        mosaic_core::export::encode_rgba_to_writer(
+            &mut png_bytes,
+            &source.rgba,
+            source.width,
+            source.height,
+            mosaic_core::export::ExportImageFormat::Png,
+        )
+        .unwrap();
+        std::fs::write(&src_path, &png_bytes).unwrap();
+
+        // Unloaded snapshot falls back cleanly to load_image_from_path and preserves rotation
+        let unloaded = super::ExportDocSnapshot {
+            source_path: src_path.clone(),
+            display_name: "unloaded.png".to_owned(),
+            kind: DocumentKind::Image,
+            rotation_quarter_turns: 1,
+            pre_export_version: 2,
+            loaded_rgba: None,
+        };
+        let (path, rot, rgba, w, h) = unloaded.into_rgba().unwrap();
+        assert_eq!(path, src_path);
+        assert_eq!(rot, 1);
+        assert_eq!((w, h), (12, 8));
+        assert_eq!(rgba, source.rgba);
+
+        let exported = super::export_image_non_overwriting(
+            &path,
+            &rgba,
+            w,
+            h,
+            rot,
+            mosaic_core::settings::DEFAULT_EXPORT_SUFFIX,
+        )
+        .unwrap();
+        let decoded = image::open(&exported).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (8, 12));
+
+        // Loaded snapshot returns in-memory redacted RGBA buffer without re-reading disk
+        let custom_rgba = vec![99u8; 4 * 4 * 4];
+        let loaded = super::ExportDocSnapshot {
+            source_path: dir.path().join("does_not_need_disk_read.png"),
+            display_name: "loaded.png".to_owned(),
+            kind: DocumentKind::Image,
+            rotation_quarter_turns: 0,
+            pre_export_version: 5,
+            loaded_rgba: Some((custom_rgba.clone(), 4, 4)),
+        };
+        let (_, _, loaded_bytes, lw, lh) = loaded.into_rgba().unwrap();
+        assert_eq!((lw, lh), (4, 4));
+        assert_eq!(loaded_bytes, custom_rgba);
     }
 }

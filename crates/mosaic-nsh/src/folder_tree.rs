@@ -31,6 +31,10 @@ pub const FOLDER_TREE_ACTION_CHANNEL: &str = "folder_tree_action";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderTreeSurfaceState {
     pub tree: FolderTreeView,
+    /// Mirrors Host Shell's global export lock so destructive workspace resets and removals are
+    /// visibly disabled while an export is in progress (`#7` AC4).
+    #[serde(default)]
+    pub export_busy: bool,
 }
 
 /// Flattened visible row rendered inside `FolderTreeSurface` via reactive `each(...)`.
@@ -76,8 +80,13 @@ impl FolderTreeRow {
 
 impl FolderTreeSurfaceState {
     pub fn from_workspace(workspace: &Workspace) -> Self {
+        Self::from_workspace_with_export_busy(workspace, false)
+    }
+
+    pub fn from_workspace_with_export_busy(workspace: &Workspace, export_busy: bool) -> Self {
         Self {
             tree: workspace.build_folder_tree(),
+            export_busy,
         }
     }
 
@@ -90,7 +99,7 @@ impl FolderTreeSurfaceState {
     }
 
     pub fn can_reset(&self) -> bool {
-        self.tree.total_documents > 0
+        self.tree.total_documents > 0 && !self.export_busy
     }
 
     /// Flattens visible tree nodes in display order, omitting children of collapsed folders.
@@ -212,7 +221,7 @@ fn render_unexported_dot(visible: bool) -> View {
     }
 }
 
-fn render_tree_row(row: FolderTreeRow) -> AnyElement {
+fn render_tree_row(row: FolderTreeRow, export_busy: bool) -> AnyElement {
     let shows_dot = row.shows_unexported_dot();
 
     match row.kind {
@@ -409,6 +418,8 @@ fn render_tree_row(row: FolderTreeRow) -> AnyElement {
                 .child(
                     button()
                         .accessibility_label(Some(remove_label))
+                        .disabled(export_busy)
+                        .disabled_style(move |s| s.opacity(0.45))
                         .on_press(move || {
                             post_tree_action(&FolderTreeAction::RequestRemoveDocument {
                                 doc_id: remove_id.clone(),
@@ -537,7 +548,9 @@ pub fn FolderTreeSurface() -> impl IntoElement {
                     .child(each(
                         rows,
                         |row| row.row_key.clone(),
-                        |row_sig, _index| dynamic(move || render_tree_row(row_sig.get())),
+                        move |row_sig, _index| {
+                            dynamic(move || render_tree_row(row_sig.get(), state.get().export_busy))
+                        },
                     )),
             ),
         )
@@ -627,5 +640,29 @@ mod tests {
         let encoded = serde_json::to_value(&action).unwrap();
         let decoded: FolderTreeAction = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, action);
+    }
+
+    #[test]
+    fn export_busy_disables_reset_workspace_and_defaults_false_in_json() {
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![ImportDocumentInput::from_path(
+            r"D:\a.jpg",
+            DocumentKind::Image,
+        )]);
+
+        let idle = FolderTreeSurfaceState::from_workspace_with_export_busy(&ws, false);
+        assert!(!idle.export_busy);
+        assert!(idle.can_reset());
+
+        let busy = FolderTreeSurfaceState::from_workspace_with_export_busy(&ws, true);
+        assert!(busy.export_busy);
+        assert!(
+            !busy.can_reset(),
+            "Reset Workspace MUST be visibly disabled while global export lock is held"
+        );
+
+        let encoded = serde_json::to_value(&busy).unwrap();
+        let decoded: FolderTreeSurfaceState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, busy);
     }
 }

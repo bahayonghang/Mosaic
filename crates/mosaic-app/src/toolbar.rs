@@ -116,6 +116,7 @@ pub struct ToolbarProps<'a> {
     pub can_rotate: bool,
     pub can_export: bool,
     pub can_export_all: bool,
+    pub export_in_progress: bool,
     pub tokens: &'a ThemeTokens,
 }
 
@@ -725,8 +726,8 @@ pub fn render_toolbar(props: ToolbarProps<'_>, callbacks: ToolbarCallbacks) -> A
     let undo_disabled = disabled || !props.can_undo;
     let redo_disabled = disabled || !props.can_redo;
     let rotate_disabled = disabled || !props.can_rotate;
-    let export_disabled = disabled || !props.can_export;
-    let export_all_disabled = !props.can_export_all;
+    let export_disabled = disabled || !props.can_export || props.export_in_progress;
+    let export_all_disabled = !props.can_export_all || props.export_in_progress;
 
     let reset_label = match tier {
         ToolbarTier::FullLabels => Some("重置大小"),
@@ -1145,6 +1146,7 @@ mod tests {
         tool: MosaicTool,
         block_size: u32,
         brush_radius: u32,
+        export_in_progress: bool,
         session_cache: ToolbarSessionCache,
         reset_hits: Rc<Cell<usize>>,
         undo_hits: Rc<Cell<usize>>,
@@ -1242,6 +1244,7 @@ mod tests {
                                 can_rotate: true,
                                 can_export: true,
                                 can_export_all: true,
+                                export_in_progress: self.export_in_progress,
                                 tokens: &tokens,
                             },
                             callbacks,
@@ -1285,6 +1288,7 @@ mod tests {
                 tool: MosaicTool::Brush,
                 block_size: 24,
                 brush_radius: 80,
+                export_in_progress: false,
                 session_cache: ToolbarSessionCache::new(),
                 reset_hits: r_hits,
                 undo_hits: u_hits,
@@ -1414,6 +1418,7 @@ mod tests {
                 tool: MosaicTool::Brush,
                 block_size: 20,
                 brush_radius: 60,
+                export_in_progress: false,
                 session_cache: ToolbarSessionCache::new(),
                 reset_hits: Rc::new(Cell::new(0)),
                 undo_hits: Rc::new(Cell::new(0)),
@@ -1465,5 +1470,61 @@ mod tests {
             assert!(window.try_find(TOOLBAR_BRUSH_TRACK_ID).is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn seam3_toolbar_export_lock_visibly_disables_export_save_as_and_export_all(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for (win_w, sidebar_w, is_overflow) in
+            [(1280.0, 0.0, false), (900.0, SIDEBAR_DEFAULT_WIDTH, true)]
+        {
+            let export_hits = Rc::new(Cell::new(0usize));
+            let save_as_hits = Rc::new(Cell::new(0usize));
+            let export_all_hits = Rc::new(Cell::new(0usize));
+            let e_hits = export_hits.clone();
+            let s_hits = save_as_hits.clone();
+            let ea_hits = export_all_hits.clone();
+
+            let handle = cx.open_window(size(px(win_w), px(600.0)), |window, cx| {
+                let view = cx.new(|_| ToolbarHarness {
+                    sidebar_width: sidebar_w,
+                    pane_width: win_w - sidebar_w,
+                    tool: MosaicTool::Brush,
+                    block_size: 20,
+                    brush_radius: 60,
+                    export_in_progress: true,
+                    session_cache: ToolbarSessionCache::new(),
+                    reset_hits: Rc::new(Cell::new(0)),
+                    undo_hits: Rc::new(Cell::new(0)),
+                    rotate_ccw_hits: Rc::new(Cell::new(0)),
+                    export_hits: e_hits,
+                    save_as_hits: s_hits,
+                    export_all_hits: ea_hits,
+                });
+                Root::new(view, window, cx)
+            });
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+                window.click(TOOLBAR_EXPORT_ID, cx);
+
+                if is_overflow {
+                    window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
+                    assert!(window.find(TOOLBAR_OVERFLOW_PANEL_ID).visible());
+                }
+                assert_eq!(window.find(TOOLBAR_SAVE_AS_ID).disabled(), Some(true));
+                assert_eq!(window.find(TOOLBAR_EXPORT_ALL_ID).disabled(), Some(true));
+                window.click(TOOLBAR_SAVE_AS_ID, cx);
+                window.click(TOOLBAR_EXPORT_ALL_ID, cx);
+
+                assert_eq!(export_hits.get(), 0);
+                assert_eq!(save_as_hits.get(), 0);
+                assert_eq!(export_all_hits.get(), 0);
+            })
+            .unwrap();
+        }
     }
 }

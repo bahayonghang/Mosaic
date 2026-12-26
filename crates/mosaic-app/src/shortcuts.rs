@@ -514,6 +514,7 @@ mod tests {
                     can_rotate: true,
                     can_export: true,
                     can_export_all: true,
+                    export_in_progress: false,
                     tokens: &tokens,
                 },
                 ToolbarCallbacks {

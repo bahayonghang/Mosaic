@@ -34,6 +34,7 @@ open = "5.4.5"
 rfd = "0.18.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 rayon = "1.12.0"
+same-file = "1.0.6"
 smallvec = "1"
 tempfile = "3.27.0"
 log = "0.4"
