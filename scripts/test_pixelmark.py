@@ -74,18 +74,24 @@ class PixelMarkResources(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "group 1"):
             verify_executable(self.path, self.icons)
 
-    def test_same_icon_does_not_prove_the_installer_contains_the_release_build(self):
-        from package_windows import sha256_file, verify_payload
+    def test_payload_must_match_both_release_executable_and_pinned_dll(self):
+        from package_windows import ExpectedPayload, sha256_file, verify_payload
 
         self.write_pe({1: self.icons})
         dll = self.path.with_name("pdfium.dll")
         dll.write_bytes(b"neutral DLL fixture")
-        exe_sha, dll_sha = sha256_file(self.path), sha256_file(dll)
-        self.assertEqual(verify_payload(self.path, self.icons, exe_sha, dll_sha), 1)
+        expected = ExpectedPayload(
+            frames=self.icons, exe_sha=sha256_file(self.path), dll_sha=sha256_file(dll)
+        )
+        self.assertEqual(verify_payload(self.path, expected), 1)
+        dll.write_bytes(b"another DLL")
+        with self.assertRaisesRegex(SystemExit, "pdfium"):
+            verify_payload(self.path, expected)
+        dll.write_bytes(b"neutral DLL fixture")
         with self.path.open("ab") as exe:
             exe.write(b"another build")
         with self.assertRaisesRegex(SystemExit, "release"):
-            verify_payload(self.path, self.icons, exe_sha, dll_sha)
+            verify_payload(self.path, expected)
 
     def test_duplicate_size_cannot_fill_a_missing_size(self):
         self.write_pe({1: [16, 20, 24, 32, 40, 48, 64, 64]})
@@ -103,23 +109,53 @@ class PixelMarkResources(unittest.TestCase):
             verify_executable(self.path, self.icons)
 
 
-@unittest.skipUnless(sys.platform == "win32", "Windows Installer required")
-class InstallerReferences(unittest.TestCase):
-    def test_nsis_rejects_shortcut_with_icon_override(self):
-        script = rf'''!define INSTALLERICON "{ICO}"
-!define MUI_ICON "${{INSTALLERICON}}"
-!define MAINBINARYNAME "mosaic-app"
+class NsisReferences(unittest.TestCase):
+    # Excerpt from cargo-packager 0.11.8's installer.nsi, without machine-specific paths.
+    script = f'''!define INSTALLERICON "{str(ICO).replace("$", "$$")}"
+''' + r'''!define MAINBINARYNAME "mosaic-app"
 !define IDENTIFIER "io.mosaic.desktop"
-WriteRegStr SHCTX "${{UNINSTKEY}}" "DisplayIcon" "$\"$INSTDIR\${{MAINBINARYNAME}}.exe$\""
-CreateShortcut "$DESKTOP\${{PRODUCTNAME}}.lnk" "$INSTDIR\${{MAINBINARYNAME}}.exe"
-ApplicationID::Set "$DESKTOP\${{PRODUCTNAME}}.lnk" "${{IDENTIFIER}}"
-CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${{PRODUCTNAME}}.lnk" "$INSTDIR\${{MAINBINARYNAME}}.exe"
-ApplicationID::Set "$SMPROGRAMS\$AppStartMenuFolder\${{PRODUCTNAME}}.lnk" "${{IDENTIFIER}}"'''
-        verify_nsis(script)
-        bad = script.replace('.exe"\nApplicationID', '.exe" "" "other.ico"\nApplicationID')
+!if "${INSTALLERICON}" != ""
+  !define MUI_ICON "${INSTALLERICON}"
+!endif
+
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
+  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
+
+Function CreateDesktopShortcut
+  CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ApplicationID::Set "$DESKTOP\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
+FunctionEnd
+
+Function CreateStartMenuShortcut
+  CreateDirectory "$SMPROGRAMS\$AppStartMenuFolder"
+  CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ApplicationID::Set "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
+FunctionEnd
+'''
+
+    def test_nsis_rejects_shortcut_with_icon_override(self):
+        verify_nsis(self.script)
+        bad = self.script.replace('.exe"\n  ApplicationID', '.exe" "" "other.ico"\n  ApplicationID')
         with self.assertRaisesRegex(SystemExit, "shortcut"):
             verify_nsis(bad)
 
+    def test_nsis_rejects_duplicate_or_overriding_writes(self):
+        verify_nsis(self.script)
+        for extra, error in (
+            (r'CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"', "shortcut"),
+            (r'CreateShortCut  "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "other.ico"', "shortcut"),
+            (r'CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "other.exe"', "shortcut"),
+            (r'ApplicationID::Set "$DESKTOP\${PRODUCTNAME}.lnk" "other.app"', "shortcut"),
+            (r'WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "other.ico"', "DisplayIcon"),
+            (r'WriteRegExpandStr SHCTX "${UNINSTKEY}" "displayicon" "other.exe,1"', "DisplayIcon"),
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(SystemExit, error):
+                verify_nsis(self.script + extra)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows Installer required")
+class InstallerReferences(unittest.TestCase):
     def test_msi_rejects_wrong_product_stream_or_shortcut_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             msi = Path(tmp) / "sample.msi"

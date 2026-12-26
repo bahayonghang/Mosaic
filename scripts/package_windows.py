@@ -21,6 +21,7 @@ import sys
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 import check_pixelmark
@@ -296,16 +297,21 @@ def parse_pe_imported_dlls(pe_path: Path) -> list[str]:
     return imported
 
 
-def verify_payload(
-    exe: Path, frames: dict[int, bytes], expected_exe_sha: str, expected_dll_sha: str
-) -> int:
+@dataclass(frozen=True, kw_only=True)
+class ExpectedPayload:
+    frames: dict[int, bytes]
+    exe_sha: str
+    dll_sha: str
+
+
+def verify_payload(exe: Path, expected: ExpectedPayload) -> int:
     dll = exe.with_name("pdfium.dll")
     if not exe.is_file() or not dll.is_file():
         raise SystemExit(f"Installer must place pdfium.dll directly beside {exe.name}.")
-    if sha256_file(dll) != expected_dll_sha:
+    if sha256_file(dll) != expected.dll_sha:
         raise SystemExit("Bundled pdfium.dll differs from the pinned library.")
-    group = check_pixelmark.verify_executable(exe, frames)
-    if sha256_file(exe) != expected_exe_sha:
+    group = check_pixelmark.verify_executable(exe, expected.frames)
+    if sha256_file(exe) != expected.exe_sha:
         raise SystemExit(f"Packaged {exe.name} differs from the verified release build.")
     return group
 
@@ -316,9 +322,7 @@ def verify_nsis_installer(
     installer_path: Path,
     arch: str,
     main_bin_name: str,
-    expected_dll_sha: str,
-    frames: dict[int, bytes],
-    expected_exe_sha: str,
+    expected: ExpectedPayload,
 ) -> dict[str, object]:
     if not installer_path.is_file() or installer_path.stat().st_size == 0:
         raise SystemExit(
@@ -340,7 +344,7 @@ def verify_nsis_installer(
         raise SystemExit("NSIS script unexpectedly creates nested resource subdirectories in `$INSTDIR`.")
 
     check_pixelmark.verify_nsis(nsi_text)
-    setup_group = check_pixelmark.verify_executable(installer_path, frames, installer=True)
+    setup_group = check_pixelmark.verify_executable(installer_path, expected.frames, installer=True)
     seven_zip = shutil.which("7z")
     if not seven_zip:
         raise SystemExit("NSIS verification requires 7z on PATH to inspect the packaged program.")
@@ -360,7 +364,7 @@ def verify_nsis_installer(
             [seven_zip, "x", "-y", f"-o{tmp}", str(installer_path), exe_name, "pdfium.dll"],
             cwd=root, label="Extract NSIS application and PDFium", capture=True,
         )
-        payload_group = verify_payload(Path(tmp) / exe_name, frames, expected_exe_sha, expected_dll_sha)
+        payload_group = verify_payload(Path(tmp) / exe_name, expected)
 
     return {
         "format": "nsis",
@@ -380,9 +384,7 @@ def verify_msi_installer(
     installer_path: Path,
     arch: str,
     main_bin_name: str,
-    expected_dll_sha: str,
-    frames: dict[int, bytes],
-    expected_exe_sha: str,
+    expected: ExpectedPayload,
 ) -> dict[str, object]:
     if not installer_path.is_file() or installer_path.stat().st_size == 0:
         raise SystemExit(
@@ -441,7 +443,7 @@ def verify_msi_installer(
         found_exes = list(extract_dir.rglob(exe_name))
         if len(found_exes) != 1:
             raise SystemExit(f"Expected exactly 1 `{exe_name}` in MSI layout, found {len(found_exes)}.")
-        payload_group = verify_payload(found_exes[0], frames, expected_exe_sha, expected_dll_sha)
+        payload_group = verify_payload(found_exes[0], expected)
         rel_layout = found_exes[0].parent.relative_to(extract_dir).as_posix()
 
     return {
@@ -590,22 +592,21 @@ def main(argv: list[str] | None = None) -> int:
     main_bin_name = Path(str(main_bin["path"])).stem
 
     manifest, verified_dll = step1_fetch_and_verify_pdfium(root, arch)
-    expected_dll_sha = str(manifest["dll_sha256"]).lower()
     exe_path, release_dll = step2_build_and_stage_release(
         root, manifest, verified_dll, skip_build=args.skip_build
     )
     frames = check_pixelmark.verify_source()
     release_group = check_pixelmark.verify_executable(exe_path, frames)
-    exe_sha = sha256_file(exe_path)
+    expected = ExpectedPayload(
+        frames=frames, exe_sha=sha256_file(exe_path), dll_sha=str(manifest["dll_sha256"]).lower()
+    )
     step3_run_cargo_packager(root, packager_formats)
 
     verified_artifacts: list[dict[str, object]] = []
     if "nsis" in packager_formats:
         nsis_path = out_dir / f"{main_bin_name}_{version}_{arch}-setup.exe"
         verified_artifacts.append(
-            verify_nsis_installer(
-                root, out_dir, nsis_path, arch, main_bin_name, expected_dll_sha, frames, exe_sha
-            )
+            verify_nsis_installer(root, out_dir, nsis_path, arch, main_bin_name, expected)
         )
     if "wix" in packager_formats:
         wix_langs = config.get("wix", {}).get("languages") or ["en-US"]
@@ -613,22 +614,20 @@ def main(argv: list[str] | None = None) -> int:
             lang = lang_entry["identifier"] if isinstance(lang_entry, dict) else str(lang_entry)
             msi_path = out_dir / f"{main_bin_name}_{version}_{arch}_{lang}.msi"
             verified_artifacts.append(
-                verify_msi_installer(
-                    root, out_dir, msi_path, arch, main_bin_name, expected_dll_sha, frames, exe_sha
-                )
+                verify_msi_installer(root, out_dir, msi_path, arch, main_bin_name, expected)
             )
 
-    smoke_summary = step4_isolated_staging_smoke(root, exe_path, release_dll, expected_dll_sha)
+    smoke_summary = step4_isolated_staging_smoke(root, exe_path, release_dll, expected.dll_sha)
 
     summary = {
         "product": config.get("product-name") or config.get("productName"),
         "version": version,
         "arch": arch,
         "pdfium_tag": manifest.get("tag"),
-        "pdfium_dll_sha256": expected_dll_sha,
-        "release_exe_sha256": exe_sha,
+        "pdfium_dll_sha256": expected.dll_sha,
+        "release_exe_sha256": expected.exe_sha,
         "release_icon_group": release_group,
-        "pixelmark_sizes": list(frames),
+        "pixelmark_sizes": list(expected.frames),
         "installers": verified_artifacts,
         "isolated_smoke": smoke_summary,
     }

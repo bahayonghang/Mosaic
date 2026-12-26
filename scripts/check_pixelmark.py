@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import re
 import struct
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -95,24 +97,36 @@ def verify_executable(path: Path, images: dict[int, bytes], *, installer: bool =
 
 def verify_nsis(script: str) -> None:
     """Check the generated shortcut and Add/Remove Programs instructions."""
-    lines = {line.strip() for line in script.splitlines()}
+    # cargo-packager emits two shortcut pairs and one DisplayIcon write. Compare
+    # all such instructions, not just the presence of one correct write per target.
+    shortcuts = Counter()
+    branding = Counter()
+    for line in script.splitlines():
+        line = line.strip()
+        if re.match(r"(?:CreateShortcut|ApplicationID::Set)\s", line, re.I):
+            shortcuts[line] += 1
+        elif (re.match(r"WriteReg\w+\s+.*\bDisplayIcon\b", line, re.I)
+              or re.match(r"!define\s+(?:/\w+\s+)?(?:INSTALLERICON|MUI_ICON|MAINBINARYNAME|IDENTIFIER)\b", line, re.I)):
+            branding[line] += 1
+
     icon_path = str(ICO.resolve()).replace("$", "$$")
-    if not {
+    if branding != Counter([
         f'!define INSTALLERICON "{icon_path}"',
         '!define MUI_ICON "${INSTALLERICON}"',
         '!define MAINBINARYNAME "mosaic-app"',
         '!define IDENTIFIER "io.mosaic.desktop"',
         r'WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""',
-    } <= lines:
-        raise SystemExit("NSIS installer or DisplayIcon does not reference the PixelMark inputs.")
+    ]):
+        raise SystemExit("NSIS installer and DisplayIcon must each select PixelMark exactly once.")
+
+    expected = []
     for directory in ("$DESKTOP", r"$SMPROGRAMS\$AppStartMenuFolder"):
         link = directory + r"\${PRODUCTNAME}.lnk"
         # With no icon override, Explorer uses the target executable at index 0.
-        if not {
-            f'CreateShortcut "{link}" ' + r'"$INSTDIR\${MAINBINARYNAME}.exe"',
-            f'ApplicationID::Set "{link}" "${{IDENTIFIER}}"',
-        } <= lines:
-            raise SystemExit(f"NSIS shortcut in {directory} must use Mosaic's icon and app ID.")
+        expected.append(f'CreateShortcut "{link}" ' + r'"$INSTDIR\${MAINBINARYNAME}.exe"')
+        expected.append(f'ApplicationID::Set "{link}" "${{IDENTIFIER}}"')
+    if shortcuts != Counter(expected):
+        raise SystemExit("Each NSIS shortcut must select Mosaic's icon and app ID exactly once.")
 
 
 def verify_msi(path: Path) -> None:
