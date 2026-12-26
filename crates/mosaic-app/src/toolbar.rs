@@ -69,6 +69,14 @@ pub enum ToolbarTier {
 const STEPPER_WIDTH: f32 = 24.0;
 const ICON_BUTTON_WIDTH: f32 = 32.0;
 const DIVIDER_WIDTH: f32 = 1.0 + 2.0 * SPACE_XS;
+// Three tools, overflow, undo/redo, export and its menu, two dividers and a spacer.
+pub(crate) const MIN_TOOLBAR_WIDTH: f32 =
+    2.0 * SPACE_SM + 8.0 * ICON_BUTTON_WIDTH + 2.0 * DIVIDER_WIDTH + 10.0 * SPACE_XS;
+
+const ROTATIONS: [(&str, IconName, &str); 2] = [
+    (TOOLBAR_ROTATE_CCW_ID, IconName::Undo, "向左旋转 90°"),
+    (TOOLBAR_ROTATE_CW_ID, IconName::RotateCw, "向右旋转 90°"),
+];
 
 struct ToolbarLayout {
     tier: ToolbarTier,
@@ -785,30 +793,28 @@ fn export_menu(
     let em = f32::from(window.rem_size());
     let save_disabled = !props.has_active_doc || !props.can_export || props.export_in_progress;
     let all_disabled = !props.can_export_all || props.export_in_progress;
+    let disabled = save_disabled && all_disabled;
     let trigger = Button::new(TOOLBAR_EXPORT_MENU_ID)
         .ghost()
         .with_size(px(22.0))
         .w(px(ICON_BUTTON_WIDTH))
         .h(px(control_height(em)))
         .icon(Icon::new(IconName::ChevronDown))
-        .accessibility_label("更多导出选项");
+        .disabled(disabled)
+        .tab_stop(!disabled);
     // Keep the dismissed trigger's identity while Save As holds the lock. Releasing
     // the lock must not focus it again if the user moved elsewhere in the meantime.
     let handles = window.use_keyed_state("export-focus", cx, |_, cx| {
         [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
     });
     let [toggle, save, all] = handles.read(cx);
+    let trigger = HintedButton::new(TOOLBAR_EXPORT_MENU_ID, trigger, "更多导出选项", &tokens)
+        .track_focus(toggle);
     // Popover handles mouse-down on its outer container even with a disabled button.
-    if save_disabled && all_disabled {
-        return trigger
-            .track_focus(toggle)
-            .disabled(true)
-            .tab_stop(false)
-            .into_any_element();
+    if disabled {
+        return trigger.into_any_element();
     }
     let (toggle, save, all) = (toggle.clone(), save.clone(), all.clone());
-    let trigger = HintedButton::new(TOOLBAR_EXPORT_MENU_ID, trigger, "更多导出选项", &tokens)
-        .track_focus(&toggle);
     popup(
         "toolbar-export-popover",
         (text_width(window, "全部导出", em, FontWeight::NORMAL).max(text_width(
@@ -890,7 +896,12 @@ pub fn render_toolbar(
     let tokens = *props.tokens;
     let em = f32::from(window.rem_size());
     let meta = em * META_REM;
-    let height = control_height(em);
+    let wrap = props.available_width < MIN_TOOLBAR_WIDTH;
+    let height = if wrap {
+        ICON_BUTTON_WIDTH
+    } else {
+        control_height(em)
+    };
     let readouts = ["88", "888"].map(|text| text_width(window, text, meta, FontWeight::SEMIBOLD));
     let ToolbarLayout {
         tier,
@@ -905,7 +916,7 @@ pub fn render_toolbar(
     let mut content = div()
         .id(TOOLBAR_CONTENT_ID)
         .w_full()
-        .h_full()
+        .when(wrap, |row| row.flex_wrap().py(px(SPACE_XS)))
         .px(px(SPACE_SM))
         .flex()
         .flex_row()
@@ -1131,38 +1142,21 @@ pub fn render_toolbar(
                 .flex_col()
                 .gap(px(SPACE_XS))
                 .when(show_sizes, |menu| menu.child(size_controls(focus)));
-            for (id, icon, text, visible, disabled, cb, handle) in [
+            let reset = show_sizes.then(|| {
                 (
-                    TOOLBAR_RESET_SIZES_ID,
-                    IconName::RefreshCw,
-                    "重置大小",
-                    show_sizes,
-                    reset_disabled,
+                    (TOOLBAR_RESET_SIZES_ID, IconName::RefreshCw, "重置大小"),
                     reset.clone(),
                     &focus.reset,
-                ),
-                (
-                    TOOLBAR_ROTATE_CCW_ID,
-                    IconName::Undo,
-                    "向左旋转 90°",
-                    can_rotate,
-                    disabled,
-                    ccw.clone(),
-                    &focus.rotation[0],
-                ),
-                (
-                    TOOLBAR_ROTATE_CW_ID,
-                    IconName::RotateCw,
-                    "向右旋转 90°",
-                    can_rotate,
-                    disabled,
-                    cw.clone(),
-                    &focus.rotation[1],
-                ),
-            ] {
-                if !visible {
-                    continue;
-                }
+                    reset_disabled,
+                )
+            });
+            let rotations = ROTATIONS
+                .into_iter()
+                .zip([&ccw, &cw])
+                .zip(&focus.rotation)
+                .filter(|_| can_rotate)
+                .map(|((command, cb), handle)| (command, cb.clone(), handle, disabled));
+            for ((id, icon, text), cb, handle, disabled) in reset.into_iter().chain(rotations) {
                 let popup = cx.entity();
                 panel = panel.child(
                     menu_row(id, icon, text, em, disabled)
@@ -1215,22 +1209,11 @@ pub fn render_toolbar(
     }
     if !overflow && props.can_rotate {
         content = content.child(vertical_divider(&tokens));
-        for (id, icon, tooltip, callback, handle) in [
-            (
-                TOOLBAR_ROTATE_CCW_ID,
-                IconName::Undo,
-                "向左旋转 90°",
-                callbacks.on_rotate_ccw,
-                &focus.rotation[0],
-            ),
-            (
-                TOOLBAR_ROTATE_CW_ID,
-                IconName::RotateCw,
-                "向右旋转 90°",
-                callbacks.on_rotate_cw,
-                &focus.rotation[1],
-            ),
-        ] {
+        for (((id, icon, tooltip), callback), handle) in ROTATIONS
+            .into_iter()
+            .zip([callbacks.on_rotate_ccw, callbacks.on_rotate_cw])
+            .zip(&focus.rotation)
+        {
             content = content.child(
                 action_button(
                     ActionButtonSpec {
@@ -1250,8 +1233,10 @@ pub fn render_toolbar(
             );
         }
     }
-    content = content
-        .child(div().flex_1().min_w_0())
+    let export = div()
+        .flex()
+        .flex_shrink_0()
+        .gap(px(SPACE_XS))
         .child(action_button(
             ActionButtonSpec {
                 id: TOOLBAR_EXPORT_ID,
@@ -1273,13 +1258,14 @@ pub fn render_toolbar(
             window,
             cx,
         ));
+    content = content.child(div().flex_1().min_w_0()).child(export);
     finish_toolbar_element(
         div()
             .id(TOOLBAR_CONTAINER_ID)
             .role(Role::Toolbar)
             .aria_label("打码工具栏")
             .w_full()
-            .h(px(row_height(height)))
+            .min_h(px(row_height(height)))
             .flex()
             .flex_shrink_0()
             .flex_row()
@@ -1435,6 +1421,7 @@ mod tests {
             } else {
                 sidebar.set_width(self.sidebar_width);
             }
+            let sidebar = sidebar.for_window(window.viewport_size().width.into());
             div()
                 .id("toolbar-harness-root")
                 .size_full()
@@ -1489,7 +1476,7 @@ mod tests {
         sidebar_w: f32,
         em: f32,
     ) {
-        let pane_w = win_w - sidebar_w - if sidebar_w > 0.0 { 4.0 } else { 0.0 };
+        let requested_pane = win_w - sidebar_w - if sidebar_w > 0.0 { 4.0 } else { 0.0 };
 
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1549,6 +1536,12 @@ mod tests {
             } else {
                 assert_eq!(bar_bounds.size.height, px(48.0));
             }
+            let pane_w = f32::from(pane_bounds.size.width);
+            if win_w >= 800. {
+                assert_eq!(pane_w, requested_pane);
+            } else {
+                assert!(pane_bounds.left() >= px(184.) && pane_bounds.right() <= px(win_w));
+            }
             assert_eq!(bar_bounds.size.width, px(pane_w));
             assert!(
                 content_bounds.right() <= pane_bounds.right() + px(0.5),
@@ -1565,6 +1558,7 @@ mod tests {
 
             let menu = super::TOOLBAR_EXPORT_MENU_ID;
             let mut right = pane_bounds.left();
+            let mut bottom = bar_bounds.top();
             for id in [
                 TOOLBAR_TOOL_RECT_ID,
                 TOOLBAR_TOOL_BRUSH_ID,
@@ -1576,12 +1570,17 @@ mod tests {
             ] {
                 let el = window.find(id);
                 let b = el.bounds();
+                let new_row = pane_w < super::MIN_TOOLBAR_WIDTH && b.top() >= bottom;
                 assert!(
-                    el.visible() && b.left() >= right && b.right() <= pane_bounds.right(),
+                    el.visible()
+                        && b.left() >= pane_bounds.left()
+                        && b.right() <= pane_bounds.right()
+                        && (b.left() >= right || new_row),
                     "{pane_w} {id}: {b:?}, previous right {right:?}"
                 );
                 assert!(b.top() >= bar_bounds.top() && b.bottom() <= bar_bounds.bottom());
                 right = b.right();
+                bottom = b.bottom();
             }
             assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
             assert!(window.try_find(TOOLBAR_EXPORT_ALL_ID).is_none());
@@ -1677,6 +1676,8 @@ mod tests {
             }
         }
         assert_toolbar_layout_for_scenario(cx, 800., 540., 420., 45.);
+        assert_toolbar_layout_for_scenario(cx, 640., 540., 420., 15.);
+        assert_toolbar_layout_for_scenario(cx, 400., 540., 420., 20.);
     }
 
     #[gpui_kit::test]
@@ -1834,6 +1835,11 @@ mod tests {
                 window.click(TOOLBAR_EXPORT_ID, cx);
                 let menu = "toolbar-export-menu-trigger";
                 assert_eq!(window.find(menu).disabled(), Some(true));
+                window.hover(menu, cx);
+                window.render_frame(cx);
+                let hint = window.find((menu, 1usize));
+                assert!(hint.visible());
+                assert_eq!(hint.label(), Some("更多导出选项"));
                 window.click(menu, cx);
                 assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
                 assert!(window.try_find(TOOLBAR_EXPORT_ALL_ID).is_none());

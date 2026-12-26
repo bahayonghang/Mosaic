@@ -2812,7 +2812,8 @@ impl Render for MosaicShell {
         }
 
         let window_width = f32::from(window.viewport_size().width);
-        let editor_pane_width = self.sidebar.editor_width(window_width);
+        let sidebar = self.sidebar.for_window(window_width);
+        let editor_pane_width = sidebar.editor_width(window_width);
         let overlays_snapshot = self.overlay_guard.stack().clone();
 
         let (
@@ -2914,7 +2915,7 @@ impl Render for MosaicShell {
                 .into_any_element()
         } else {
             let sidebar_panel = render_sidebar_container(
-                &self.sidebar,
+                &sidebar,
                 &tokens,
                 self.folder_tree_view.clone().into_any_element(),
             );
@@ -3119,6 +3120,7 @@ impl Render for MosaicShell {
                 )
             };
 
+            let displayed_width = sidebar.expanded_width();
             div()
                 .id("mosaic-workspace-split")
                 .flex_1()
@@ -3134,10 +3136,10 @@ impl Render for MosaicShell {
                             .flex()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                                     this.resizing_sidebar = true;
                                     this.resize_origin_x = f32::from(event.position.x);
-                                    this.resize_origin_width = this.sidebar.expanded_width();
+                                    this.resize_origin_width = displayed_width;
                                     cx.notify();
                                 }),
                             )

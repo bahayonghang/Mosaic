@@ -69,6 +69,15 @@ impl SidebarHostState {
         }
     }
 
+    /// Fit the rail to this frame without overwriting the user's preferred width.
+    pub(crate) fn for_window(&self, client: f32) -> Self {
+        let limit = client - SIDEBAR_SPLITTER_WIDTH - crate::toolbar::MIN_TOOLBAR_WIDTH;
+        Self {
+            expanded_width: self.expanded_width.min(limit.max(SIDEBAR_MIN_WIDTH)),
+            collapsed: self.collapsed,
+        }
+    }
+
     /// Available editor width after both parts of the resizable rail.
     pub fn editor_width(&self, client: f32) -> f32 {
         if self.collapsed {
@@ -232,6 +241,9 @@ mod tests {
         assert_eq!(state.expanded_width(), SIDEBAR_MIN_WIDTH);
         state.set_width(999.0);
         assert_eq!(state.expanded_width(), SIDEBAR_MAX_WIDTH);
+        let narrow = state.for_window(640.);
+        assert!(narrow.effective_width() < SIDEBAR_MAX_WIDTH);
+        assert_eq!(state.for_window(900.).effective_width(), SIDEBAR_MAX_WIDTH);
 
         state.set_width(300.0);
         state.resize_by(24.0);

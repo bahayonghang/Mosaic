@@ -125,9 +125,15 @@ impl RenderOnce for HintedButton {
         let (handle, hovered) = state.read(cx);
         let focus = self.focus.as_ref().unwrap_or(handle);
         let show = !self.button.is_open() && (*hovered || focus.is_focused(window));
-        let button = self
-            .button
-            .track_focus(focus)
+        let button = self.button.track_focus(focus);
+        let tokens = self.tokens;
+        // Kit suppresses Button::on_hover when disabled. Explain the icon without
+        // making a locked command clickable or adding it to the tab order.
+        div()
+            .id((self.id, 2usize))
+            .relative()
+            .flex()
+            .flex_shrink_0()
             .on_hover(move |hovered, _, cx| {
                 state.update(cx, |(_, active), cx| {
                     if *active != *hovered {
@@ -135,12 +141,7 @@ impl RenderOnce for HintedButton {
                         cx.notify();
                     }
                 });
-            });
-        let tokens = self.tokens;
-        div()
-            .relative()
-            .flex()
-            .flex_shrink_0()
+            })
             .child(button)
             .when(show, |row| {
                 let hint = div()
