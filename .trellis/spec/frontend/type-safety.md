@@ -23,6 +23,7 @@ Every boundary between `crates/mosaic-app` (`MosaicShell`) and `crates/mosaic-ns
 - Tag action enums explicitly with `#[serde(tag = "...", rename_all = "snake_case")]` and cover every variant with a JSON round-trip unit test in the owning surface module.
 - Never parse ad-hoc JSON maps by raw string keys inside `shell.rs` when a typed struct/enum exists.
 - `SettingsSurfaceAction::OpenRepository` carries no URL. Only the host opens the fixed Mosaic repository; deny generic URL access, file and script URLs, and unrelated channels.
+- `StepFontSize { delta }` carries one signed step. The host applies ±1 in message order within 14–20; never derive an absolute write from a potentially delayed snapshot. Publish the effective material and override reason again after monitor or OS changes, independently of the requested preference.
 - `RequestFontFamilies` retrieves a cached local list on demand, not on every settings snapshot. Filter it inside the picker. `SetFontFamily` may select system default or a verified local family only; reject stale sessions. `ResetTypography` restores the system stack and 15 logical px together.
 
 ## Domain Value Types & Exhaustive Matching
@@ -36,5 +37,5 @@ Every boundary between `crates/mosaic-app` (`MosaicShell`) and `crates/mosaic-ns
 
 ## Unsafe FFI Isolation
 
-- Keep `unsafe` strictly confined to Windows FFI calls (`RtlGetVersion`, `SystemParametersInfoW`, `DwmSetWindowAttribute`, `DwmGetWindowAttribute`, `DwmIsCompositionEnabled` in `crates/mosaic-core/src/windows_os.rs`, and Win32 `HWND` extraction in `crates/mosaic-app/src/shell.rs`).
+- Keep `unsafe` strictly confined to Windows FFI (Win32, DWM, DirectWrite and icon handles in `crates/mosaic-core/src/windows_os.rs`, and Win32 `HWND` extraction in `crates/mosaic-app/src/shell.rs`).
 - Every `unsafe` block must carry a `// SAFETY:` comment documenting buffer sizing, pointer validity, and handle lifetime invariants, and provide a safe `#[cfg(not(windows))]` stub where cross-platform compilation applies.

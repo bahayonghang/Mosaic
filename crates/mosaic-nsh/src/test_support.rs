@@ -328,6 +328,84 @@ fn enlarged_theme_choices_wrap_without_overlapping_the_next_setting() {
 }
 
 #[test]
+fn enlarged_suffix_prompt_scrolls_from_its_title_to_all_three_actions() {
+    use crate::settings_surface::{
+        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsSurface, SettingsSurfaceState,
+    };
+
+    // A 900×600 window leaves 568px below the title bar. Apply 225% OS enlargement once.
+    let (mut app, page) = mount_scaled(
+        Root::of::<SettingsSurface>(),
+        SETTINGS_ACTION_CHANNEL,
+        900.0,
+        20.0 / 15.0 * 2.25,
+    );
+    let state = SettingsSurfaceState {
+        ui_font_size: 20,
+        ..Default::default()
+    };
+    app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(state).unwrap());
+    app.commit();
+    app.component_event(
+        control(&page, "导出").unwrap(),
+        EventKind::Press,
+        &EventPayload::None,
+    );
+    let export = app.commit().unwrap();
+    app.component_event(
+        control(&export, "导出文件名后缀").unwrap(),
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "_审阅".into(),
+            count: 1,
+        },
+    );
+    app.commit();
+    app.component_event(
+        control(&page, "返回工作台").unwrap(),
+        EventKind::Press,
+        &EventPayload::None,
+    );
+    let prompt = app.commit().unwrap();
+    let title = check_run(&app, &prompt, "保存导出后缀？", 51.0);
+    assert!(title.page.y.0 >= 0.0);
+    let actions = ["继续编辑", "放弃更改", "保存后缀"].map(|label| {
+        check_run(&app, &prompt, label, 45.0);
+        control(&prompt, label).unwrap()
+    });
+    let assert_visible = |app: &Core<ApproxTextEngine>, height| {
+        for id in actions {
+            let rect = app.measure(id).unwrap();
+            assert!(rect.page.x.0 >= 0.0 && rect.page.x.0 + rect.frame.size.width.0 <= 900.0);
+            assert!(rect.page.y.0 >= 0.0 && rect.page.y.0 + rect.frame.size.height.0 <= height);
+        }
+    };
+    assert_visible(&app, 568.0);
+
+    // ApproxTextEngine uses 0.55em even for CJK. Force overflow with a shorter viewport.
+    let window = Size::new(Points(900.0), Points(320.0));
+    app.set_viewport(window);
+    apply_font_scale(&mut app, window, 3.0);
+    let resized = app.commit().unwrap();
+    let (scroller, content) = resized
+        .items
+        .iter()
+        .chain(&prompt.items)
+        .find_map(|item| match item {
+            MountItem::ScrollContent { id, size } => Some((*id, *size)),
+            _ => None,
+        })
+        .expect("the prompt must scroll when its wrapped actions exceed the viewport");
+    let save = app.measure(actions[2]).unwrap();
+    assert!(save.page.y.0 + save.frame.size.height.0 > window.height.0);
+    let bottom = content.height.0 - app.measure(scroller).unwrap().frame.size.height.0;
+    let offset = nsh_core::Point::new(Points(0.0), Points(bottom));
+    app.set_scroll_offset(scroller, offset, 0);
+    app.commit();
+    assert_visible(&app, 320.0);
+}
+
+#[test]
 fn confirmation_readouts_and_actions_have_room_for_enlarged_text() {
     use crate::{
         ConfirmDialogSurface,

@@ -77,7 +77,7 @@ pub struct SettingsSurfaceState {
     pub windows_build: Option<u32>,
     #[serde(default)]
     pub material_override_note: Option<String>,
-    pub effective_material: String,
+    pub effective_material: Option<BackdropPreference>,
     pub font_diagnostics: String,
     pub write_failed: bool,
     pub suffix_write_failed: bool,
@@ -109,7 +109,7 @@ impl SettingsSurfaceState {
             ui_font_family: settings.ui_font_family.clone(),
             windows_build,
             material_override_note,
-            effective_material: "尚未检测".to_owned(),
+            effective_material: None,
             font_diagnostics: "尚未检测".to_owned(),
             write_failed: false,
             suffix_write_failed: false,
@@ -132,14 +132,14 @@ pub enum SettingsExit {
     Window,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsExitRequest {
     pub session_id: u64,
     pub intent: SettingsExit,
 }
 
 /// Messages queued by a previous visit cannot affect a newly opened session.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsMessage {
     pub session_id: u64,
     pub action: SettingsSurfaceAction,
@@ -153,7 +153,7 @@ pub enum SettingsSurfaceAction {
     SetTheme { theme: ThemeMode },
     SetBackdrop { backdrop: BackdropPreference },
     SetReduceTransparency { enabled: bool },
-    SetFontSize { size: u8 },
+    StepFontSize { delta: i8 },
     RequestFontFamilies,
     SetFontFamily { family: Option<String> },
     ResetTypography,
@@ -173,6 +173,8 @@ enum SuffixSave {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraftState {
     committed: SettingsSurfaceState,
+    // Only this session's stepper and reset change size. A queued snapshot can lag either.
+    chosen_font_size: Option<u8>,
     draft_suffix: String,
     save: SuffixSave,
 }
@@ -182,6 +184,7 @@ impl SettingsDraftState {
         let draft_suffix = state.export_suffix.clone();
         Self {
             committed: state,
+            chosen_font_size: None,
             draft_suffix,
             save: SuffixSave::Idle,
         }
@@ -200,6 +203,10 @@ impl SettingsDraftState {
             self.save = SuffixSave::Idle;
         }
         self.committed = state;
+    }
+
+    fn font_size(&self) -> u8 {
+        self.chosen_font_size.unwrap_or(self.committed.ui_font_size)
     }
 
     fn changed(&self) -> bool {
@@ -306,14 +313,13 @@ const fn backdrop_label(pref: BackdropPreference) -> &'static str {
 
 fn typography_section(session: SettingsSession) -> View {
     let draft = session.draft;
-    let size = computed(move || draft.with(|state| state.committed.ui_font_size));
+    let size = computed(move || draft.with(SettingsDraftState::font_size));
     let readout = computed(move || SharedString::from(format!("{} px", size.get())));
     let step = move |delta: i8| {
-        // Use the latest local choice even when two presses precede the host reply.
-        let size = draft.with_untracked(|s| s.committed.ui_font_size.saturating_add_signed(delta));
+        let size = draft.with_untracked(|s| s.font_size().saturating_add_signed(delta));
         if (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(&size) {
-            draft.update(|s| s.committed.ui_font_size = size);
-            post_settings_action(draft, SettingsSurfaceAction::SetFontSize { size });
+            draft.update(|s| s.chosen_font_size = Some(size));
+            post_settings_action(draft, SettingsSurfaceAction::StepFontSize { delta });
         }
     };
     let stepper = view()
@@ -367,7 +373,7 @@ fn typography_section(session: SettingsSession) -> View {
                 move || {
                     session.fonts.close();
                     draft.update(|s| {
-                        s.committed.ui_font_size = DEFAULT_UI_FONT_SIZE;
+                        s.chosen_font_size = Some(DEFAULT_UI_FONT_SIZE);
                         s.committed.ui_font_family = None;
                     });
                     post_settings_action(draft, SettingsSurfaceAction::ResetTypography);
@@ -517,12 +523,11 @@ impl SettingsSession {
         }
     }
 
-    fn prompt(self) -> View {
+    fn prompt(self) -> impl IntoElement {
         let saving = move || self.draft.with(|s| s.save != SuffixSave::Idle);
-        view()
-            .flex_1()
+        let content = view()
             .w_full()
-            .h_full()
+            .min_h(move || window().height)
             .items_center()
             .justify_center()
             .child(
@@ -576,7 +581,8 @@ impl SettingsSession {
                                 },
                             )),
                     ),
-            )
+            );
+        ui_scroll_canvas().child(content)
     }
 }
 
@@ -848,7 +854,7 @@ fn settings_page(
                             let state = state.committed();
                             SharedString::from(format!(
                                 "当前生效：{}　首选：{}",
-                                state.effective_material,
+                                state.effective_material.map_or("尚未检测", backdrop_label),
                                 backdrop_label(state.backdrop),
                             ))
                         })
@@ -1123,6 +1129,7 @@ mod tests {
                 if *target == id && props.accessibility.role == nsh_core::AccessibilityRole::Radio)));
         }
         assert!(control(&page, "Mica").is_none());
+        assert!(text_contains(&page, "当前生效：尚未检测"));
         press(&mut app, control(&page, "OLED 纯黑").unwrap());
         assert_eq!(
             posts(&mut app),
@@ -1133,12 +1140,13 @@ mod tests {
 
         let mut state = win11_state();
         state.theme = ThemeMode::Black;
-        state.effective_material = "纯色".to_owned();
+        state.backdrop = BackdropPreference::Mica;
+        state.effective_material = Some(BackdropPreference::Solid);
         state.material_override_note = Some("OLED 纯黑已停用透明效果".to_owned());
         state.write_failed = true;
         app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
         let updated = app.commit().unwrap();
-        assert!(text_contains(&updated, "当前生效：纯色"));
+        assert!(text_contains(&updated, "当前生效：纯色　首选：Mica"));
         assert!(text_contains(&updated, "OLED 纯黑已停用透明效果"));
         assert!(updated.items.iter().any(|item| matches!(item,
             MountItem::ViewProps { props, .. } if props.accessibility.role == nsh_core::AccessibilityRole::Alert)));
@@ -1453,6 +1461,33 @@ mod tests {
     }
 
     #[test]
+    fn delayed_size_snapshot_does_not_repeat_a_step_or_roll_back_the_preview() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let details = app.commit().unwrap();
+        let increase = control(&details, "增大字号").unwrap();
+        press(&mut app, increase);
+        press(&mut app, increase);
+        assert!(text_contains(&app.commit().unwrap(), "17 px"));
+
+        let first_reply = SettingsSurfaceState {
+            ui_font_size: 16,
+            ..Default::default()
+        };
+        app.host_event(
+            SETTINGS_STATE_EVENT,
+            &serde_json::to_value(first_reply).unwrap(),
+        );
+        app.commit();
+        press(&mut app, increase);
+        assert!(text_contains(&app.commit().unwrap(), "18 px"));
+        assert_eq!(
+            posts(&mut app),
+            vec![SettingsSurfaceAction::StepFontSize { delta: 1 }; 3]
+        );
+    }
+
+    #[test]
     fn typography_steps_one_pixel_announces_the_value_and_disables_only_the_limit() {
         let (mut app, page) = mounted(900.0);
         press(&mut app, control(&page, "字体与大小").unwrap());
@@ -1496,13 +1531,17 @@ mod tests {
             assert_stop(&details, button, true);
         }
         for size in [14, 15, 16, 17, 18, 19, 20] {
-            let step = if size == 14 { decrease } else { increase };
+            let (step, delta) = if size == 14 {
+                (decrease, -1)
+            } else {
+                (increase, 1)
+            };
             press(&mut app, step);
             let update = app.commit().unwrap();
             assert_value(&update, size);
             assert_eq!(
                 posts(&mut app),
-                [SettingsSurfaceAction::SetFontSize { size }]
+                [SettingsSurfaceAction::StepFontSize { delta }]
             );
             if size == 15 {
                 assert_stop(&update, decrease, true);
@@ -1735,7 +1774,7 @@ mod tests {
             press(&mut app, control(&details, "增大字号").unwrap());
             assert_eq!(
                 posts(&mut app),
-                [SettingsSurfaceAction::SetFontSize { size: 16 }]
+                [SettingsSurfaceAction::StepFontSize { delta: 1 }]
             );
             let mut state = win11_state();
             state.ui_font_size = 16;
@@ -2152,6 +2191,13 @@ mod tests {
             SettingsSurfaceAction::SetBackdrop {
                 backdrop: BackdropPreference::Acrylic,
             },
+            SettingsSurfaceAction::StepFontSize { delta: -1 },
+            SettingsSurfaceAction::StepFontSize { delta: 1 },
+            SettingsSurfaceAction::RequestFontFamilies,
+            SettingsSurfaceAction::SetFontFamily {
+                family: Some("示例宋体".into()),
+            },
+            SettingsSurfaceAction::ResetTypography,
             SettingsSurfaceAction::Retry,
             SettingsSurfaceAction::OpenRepository,
             SettingsSurfaceAction::Exit {
@@ -2161,10 +2207,22 @@ mod tests {
                 intent: SettingsExit::Window,
             },
         ] {
-            let encoded = serde_json::to_value(&action).expect("serialize action");
-            let decoded: SettingsSurfaceAction =
-                serde_json::from_value(encoded).expect("deserialize action");
-            assert_eq!(decoded, action);
+            let message = SettingsMessage {
+                session_id: 42,
+                action,
+            };
+            let encoded = serde_json::to_value(&message).unwrap();
+            let decoded: SettingsMessage = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, message);
+        }
+        for intent in [SettingsExit::Workbench, SettingsExit::Window] {
+            let request = super::SettingsExitRequest {
+                session_id: 42,
+                intent,
+            };
+            let encoded = serde_json::to_value(&request).unwrap();
+            let decoded: super::SettingsExitRequest = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, request);
         }
     }
 }

@@ -20,7 +20,9 @@ use mosaic_core::{
     export::{export_image_non_overwriting, export_image_save_as},
     image_loader::{SourceImage, load_image_from_path},
     import_scanner::ImportScanFilter,
-    material::{EffectiveBackdrop, MaterialInput, ResolvedMaterial, resolve_material},
+    material::{
+        BackdropPreference, EffectiveBackdrop, MaterialInput, ResolvedMaterial, resolve_material,
+    },
     mosaic::{MosaicSurfaceBuffer, PageRedactionState, RenderGeneration},
     mosaic_types::{
         BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, DirtyRect, MosaicOp,
@@ -662,7 +664,7 @@ impl MosaicShell {
                 if window.scale_factor() != scale {
                     scale = window.scale_factor();
                     apply(window);
-                    shell.sync_visual_state(window, cx);
+                    shell.refresh_visual_state(window, cx);
                 }
             })
         };
@@ -922,7 +924,11 @@ impl MosaicShell {
     }
 
     fn persist_settings(&mut self, cx: &gpui_kit::App) {
-        self.write_failed = self.settings_store.persist(&self.settings).is_err();
+        self.write_failed = self
+            .settings_store
+            .persist(&self.settings)
+            .inspect_err(|err| log::warn!("无法保存设置：{:?}", err.kind()))
+            .is_err();
         self.push_settings_surface_state(cx);
     }
 
@@ -2157,13 +2163,12 @@ impl MosaicShell {
             self.material.os.windows_build,
             override_note,
         );
-        snapshot.effective_material = match self.resolved.backdrop {
-            EffectiveBackdrop::Mica => "Mica",
-            EffectiveBackdrop::MicaAlt => "Mica Alt",
-            EffectiveBackdrop::Acrylic => "Acrylic",
-            EffectiveBackdrop::Opaque => "纯色",
-        }
-        .to_owned();
+        snapshot.effective_material = Some(match self.resolved.backdrop {
+            EffectiveBackdrop::Mica => BackdropPreference::Mica,
+            EffectiveBackdrop::MicaAlt => BackdropPreference::MicaAlt,
+            EffectiveBackdrop::Acrylic => BackdropPreference::Acrylic,
+            EffectiveBackdrop::Opaque => BackdropPreference::Solid,
+        });
         snapshot.font_diagnostics = self.fonts.diagnostics().to_owned();
         snapshot.session_id = self.settings_session_id;
         snapshot.write_failed = self.write_failed;
@@ -2269,12 +2274,17 @@ impl MosaicShell {
         cx: &mut Context<Self>,
     ) {
         // Messages can be queued by the NSH engine before a different page takes focus.
-        match (&event, self.overlay_guard.stack().top()) {
-            (NshShellEvent::EmptyState(_) | NshShellEvent::FolderTree(_), None)
-            | (NshShellEvent::ConfirmDialog(_), Some(OverlayLayer::ConfirmDialog(_))) => {}
-            (NshShellEvent::Settings(message), Some(OverlayLayer::Settings))
-                if message.session_id == self.settings_session_id => {}
-            _ => return,
+        let top = self.overlay_guard.stack().top();
+        let allowed = match &event {
+            NshShellEvent::EmptyState(_) | NshShellEvent::FolderTree(_) => top.is_none(),
+            NshShellEvent::ConfirmDialog(_) => matches!(top, Some(OverlayLayer::ConfirmDialog(_))),
+            NshShellEvent::Settings(message) => {
+                top == Some(&OverlayLayer::Settings)
+                    && message.session_id == self.settings_session_id
+            }
+        };
+        if !allowed {
+            return;
         }
         match event {
             NshShellEvent::EmptyState(action) => match action {
@@ -2362,6 +2372,7 @@ impl MosaicShell {
                     self.suffix_write_failed = self
                         .settings_store
                         .save_suffix(&mut self.settings, &export_suffix)
+                        .inspect_err(|err| log::warn!("无法保存导出后缀：{:?}", err.kind()))
                         .is_err();
                     if !self.suffix_write_failed {
                         self.write_failed = false;
@@ -2381,10 +2392,15 @@ impl MosaicShell {
                     self.settings.reduce_transparency = enabled;
                     self.apply_live_settings(window, cx);
                 }
-                SettingsSurfaceAction::SetFontSize { size } => {
-                    if (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(&size) {
+                SettingsSurfaceAction::StepFontSize { delta } => {
+                    let size = self.settings.ui_font_size.saturating_add_signed(delta);
+                    if matches!(delta, -1 | 1)
+                        && (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(&size)
+                    {
                         self.settings.ui_font_size = size;
                         self.apply_live_settings(window, cx);
+                    } else {
+                        self.push_settings_surface_state(cx);
                     }
                 }
                 SettingsSurfaceAction::RequestFontFamilies => {
@@ -2611,8 +2627,7 @@ impl MosaicShell {
         defer_dwm_resync: bool,
     ) {
         self.material.os = query_os_capabilities(is_window_appearance_dark(window.appearance()));
-        self.sync_visual_state(window, cx);
-        self.push_settings_surface_state(cx);
+        self.refresh_visual_state(window, cx);
 
         if defer_dwm_resync {
             let expected_dark = self.resolved.appearance.is_dark();
@@ -2626,6 +2641,11 @@ impl MosaicShell {
                 }
             });
         }
+    }
+
+    fn refresh_visual_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_visual_state(window, cx);
+        self.push_settings_surface_state(cx);
     }
 
     fn sync_visual_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3574,16 +3594,14 @@ mod tests {
             window.press("tab", cx);
             shell.update(cx, |s, cx| {
                 s.material.os.high_contrast = true;
-                s.sync_visual_state(window, cx);
-                s.push_settings_surface_state(cx);
+                s.refresh_visual_state(window, cx);
             });
         });
         wait_for_surface(&mut vcx, &["系统已开启高对比度模式"], &[]);
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 s.material.os.high_contrast = false;
-                s.sync_visual_state(window, cx);
-                s.push_settings_surface_state(cx);
+                s.refresh_visual_state(window, cx);
             });
             window.press("left", cx);
         });
@@ -3607,8 +3625,7 @@ mod tests {
             window.press("tab", cx);
             shell.update(cx, |s, cx| {
                 s.material.os.system_transparency_enabled = false;
-                s.sync_visual_state(window, cx);
-                s.push_settings_surface_state(cx);
+                s.refresh_visual_state(window, cx);
             });
         });
         wait_for_surface(&mut vcx, &["Windows 系统已关闭透明效果"], &[]);
@@ -3618,8 +3635,7 @@ mod tests {
             window.press("tab", cx);
             shell.update(cx, |s, cx| {
                 s.material.os.system_transparency_enabled = true;
-                s.sync_visual_state(window, cx);
-                s.push_settings_surface_state(cx);
+                s.refresh_visual_state(window, cx);
             });
         });
         wait_for_surface(&mut vcx, &["当前生效：Mica Alt"], &["系统已关闭透明效果"]);
@@ -3647,8 +3663,7 @@ mod tests {
                 shell.update(cx, |s, cx| {
                     s.material.os.windows_build = build;
                     s.material.runtime_backdrop_error = failure.map(String::from);
-                    s.sync_visual_state(window, cx);
-                    s.push_settings_surface_state(cx);
+                    s.refresh_visual_state(window, cx);
                     assert_eq!(s.resolved.tokens, ThemeTokens::opaque_dark());
                 });
             });
@@ -3681,6 +3696,14 @@ mod tests {
                 });
             });
         };
+        for delta in [1, 1, 1, 0, 2] {
+            send(&mut vcx, Action::StepFontSize { delta });
+        }
+        assert_eq!(load_settings_from(&path, None).ui_font_size, 18);
+        for _ in 0..3 {
+            send(&mut vcx, Action::StepFontSize { delta: -1 });
+        }
+        assert_eq!(load_settings_from(&path, None).ui_font_size, 15);
         send(
             &mut vcx,
             Action::SaveExportSuffix {
