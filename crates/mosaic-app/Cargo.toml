@@ -19,7 +19,6 @@ nsh-core.workspace = true
 async-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-open.workspace = true
 rfd.workspace = true
 image.workspace = true
 smallvec.workspace = true
@@ -36,3 +35,6 @@ embed-resource = "3.0.12"
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 raw-window-handle = "0.6"
+
+[target.'cfg(not(windows))'.dependencies]
+open.workspace = true
