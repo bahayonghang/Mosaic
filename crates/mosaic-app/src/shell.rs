@@ -61,6 +61,7 @@ use mosaic_nsh::{
         SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsSurfaceAction, SettingsSurfaceState,
     },
 };
+use nsh_core::access::{Capabilities as NshCapabilities, OpenUrlGrant};
 use nsh_platform_gpui::{App as NshApp, AppOptions, AppView, Root as NshRoot};
 
 use crate::{
@@ -548,12 +549,31 @@ impl ExportDocSnapshot {
     }
 }
 
+fn mosaic_surface_capabilities(host_channel: &str, allow_https_open_url: bool) -> NshCapabilities {
+    let mut caps = NshCapabilities::default();
+    caps.host.push(host_channel.to_owned());
+    caps.clipboard = true;
+    if allow_https_open_url {
+        let mut open_url = OpenUrlGrant::default();
+        open_url.schemes.push("https".to_owned());
+        caps.open_url = Some(open_url);
+    }
+    caps
+}
+
 fn spawn_nsh_surface(
     root: NshRoot,
+    host_channel: &str,
+    allow_https_open_url: bool,
     initial_appearance: nsh_platform_gpui::Appearance,
+    configure_host: impl FnOnce(&AppView),
     window: &mut Window,
     cx: &mut Context<MosaicShell>,
 ) -> Entity<AppView> {
+    let root = root.capabilities(mosaic_surface_capabilities(
+        host_channel,
+        allow_https_open_url,
+    ));
     cx.new(|cx| {
         let options = AppOptions {
             title: "Mosaic".to_owned(),
@@ -567,6 +587,7 @@ fn spawn_nsh_surface(
         view.on_error(|err| {
             log::error!("Embedded NSH surface error: {err}");
         });
+        configure_host(&view);
         view.load(NshApp::Rust(root));
         view
     })
@@ -647,109 +668,122 @@ impl MosaicShell {
         let (nsh_tx, nsh_rx) = mpsc::channel::<NshShellEvent>();
         let nsh_tx = Arc::new(Mutex::new(nsh_tx));
 
-        let empty_state_view = spawn_nsh_surface(
-            NshRoot::of::<EmptyStateSurface>(),
-            initial_nsh_appearance,
-            window,
-            cx,
-        );
-        let folder_tree_view = spawn_nsh_surface(
-            NshRoot::of::<FolderTreeSurface>(),
-            initial_nsh_appearance,
-            window,
-            cx,
-        );
-        let settings_view = spawn_nsh_surface(
-            NshRoot::of::<SettingsSurface>(),
-            initial_nsh_appearance,
-            window,
-            cx,
-        );
-        let about_view = spawn_nsh_surface(
-            NshRoot::of::<AboutSurface>(),
-            initial_nsh_appearance,
-            window,
-            cx,
-        );
-        let confirm_dialog_view = spawn_nsh_surface(
-            NshRoot::of::<ConfirmDialogSurface>(),
-            initial_nsh_appearance,
-            window,
-            cx,
-        );
-
-        {
+        let empty_state_view = {
             let tx = nsh_tx.clone();
-            empty_state_view
-                .read(cx)
-                .host()
-                .handle(WORKSPACE_ACTION_CHANNEL, move |mut call| {
-                    if let Some(action) = decode_workspace_action(&call.take_data())
-                        && let Ok(guard) = tx.lock()
-                    {
-                        let _ = guard.send(NshShellEvent::EmptyState(action));
-                    }
-                });
-        }
-        {
-            let tx = nsh_tx.clone();
-            folder_tree_view
-                .read(cx)
-                .host()
-                .handle(FOLDER_TREE_ACTION_CHANNEL, move |mut call| {
-                    if let Ok(action) = serde_json::from_value::<FolderTreeAction>(call.take_data())
-                        && let Ok(guard) = tx.lock()
-                    {
-                        let _ = guard.send(NshShellEvent::FolderTree(action));
-                    }
-                });
-        }
-        {
-            let tx = nsh_tx.clone();
-            settings_view
-                .read(cx)
-                .host()
-                .handle(SETTINGS_ACTION_CHANNEL, move |mut call| {
-                    if let Ok(action) =
-                        serde_json::from_value::<SettingsSurfaceAction>(call.take_data())
-                        && let Ok(guard) = tx.lock()
-                    {
-                        let _ = guard.send(NshShellEvent::Settings(action));
-                    }
-                });
-        }
-        {
-            let tx = nsh_tx.clone();
-            let about_host = about_view.read(cx).host();
-            about_host.handle(ABOUT_ACTION_CHANNEL, move |mut call| {
-                if let Ok(action) = serde_json::from_value::<AboutSurfaceAction>(call.take_data())
-                    && let Ok(guard) = tx.lock()
-                {
-                    let _ = guard.send(NshShellEvent::About(action));
-                }
-            });
-            about_host.handle_open_url(|req| {
-                let url = req.url().to_owned();
-                if let Err(err) = open::that(&url) {
-                    log::warn!("Failed to open URL `{url}`: {err}");
-                }
-                req.handled();
-            });
-        }
-        {
-            let tx = nsh_tx.clone();
-            confirm_dialog_view.read(cx).host().handle(
-                CONFIRM_DIALOG_ACTION_CHANNEL,
-                move |mut call| {
-                    if let Ok(action) =
-                        serde_json::from_value::<ConfirmDialogAction>(call.take_data())
-                        && let Ok(guard) = tx.lock()
-                    {
-                        let _ = guard.send(NshShellEvent::ConfirmDialog(action));
-                    }
+            spawn_nsh_surface(
+                NshRoot::of::<EmptyStateSurface>(),
+                WORKSPACE_ACTION_CHANNEL,
+                false,
+                initial_nsh_appearance,
+                move |view| {
+                    view.host()
+                        .handle(WORKSPACE_ACTION_CHANNEL, move |mut call| {
+                            if let Some(action) = decode_workspace_action(&call.take_data())
+                                && let Ok(guard) = tx.lock()
+                            {
+                                let _ = guard.send(NshShellEvent::EmptyState(action));
+                            }
+                        });
                 },
-            );
-        }
+                window,
+                cx,
+            )
+        };
+        let folder_tree_view = {
+            let tx = nsh_tx.clone();
+            spawn_nsh_surface(
+                NshRoot::of::<FolderTreeSurface>(),
+                FOLDER_TREE_ACTION_CHANNEL,
+                false,
+                initial_nsh_appearance,
+                move |view| {
+                    view.host()
+                        .handle(FOLDER_TREE_ACTION_CHANNEL, move |mut call| {
+                            if let Ok(action) =
+                                serde_json::from_value::<FolderTreeAction>(call.take_data())
+                                && let Ok(guard) = tx.lock()
+                            {
+                                let _ = guard.send(NshShellEvent::FolderTree(action));
+                            }
+                        });
+                },
+                window,
+                cx,
+            )
+        };
+        let settings_view = {
+            let tx = nsh_tx.clone();
+            spawn_nsh_surface(
+                NshRoot::of::<SettingsSurface>(),
+                SETTINGS_ACTION_CHANNEL,
+                false,
+                initial_nsh_appearance,
+                move |view| {
+                    view.host()
+                        .handle(SETTINGS_ACTION_CHANNEL, move |mut call| {
+                            if let Ok(action) =
+                                serde_json::from_value::<SettingsSurfaceAction>(call.take_data())
+                                && let Ok(guard) = tx.lock()
+                            {
+                                let _ = guard.send(NshShellEvent::Settings(action));
+                            }
+                        });
+                },
+                window,
+                cx,
+            )
+        };
+        let about_view = {
+            let tx = nsh_tx.clone();
+            spawn_nsh_surface(
+                NshRoot::of::<AboutSurface>(),
+                ABOUT_ACTION_CHANNEL,
+                true,
+                initial_nsh_appearance,
+                move |view| {
+                    let about_host = view.host();
+                    about_host.handle(ABOUT_ACTION_CHANNEL, move |mut call| {
+                        if let Ok(action) =
+                            serde_json::from_value::<AboutSurfaceAction>(call.take_data())
+                            && let Ok(guard) = tx.lock()
+                        {
+                            let _ = guard.send(NshShellEvent::About(action));
+                        }
+                    });
+                    about_host.handle_open_url(|req| {
+                        let url = req.url().to_owned();
+                        if let Err(err) = open::that(&url) {
+                            log::warn!("Failed to open URL `{url}`: {err}");
+                        }
+                        req.handled();
+                    });
+                },
+                window,
+                cx,
+            )
+        };
+        let confirm_dialog_view = {
+            let tx = nsh_tx.clone();
+            spawn_nsh_surface(
+                NshRoot::of::<ConfirmDialogSurface>(),
+                CONFIRM_DIALOG_ACTION_CHANNEL,
+                false,
+                initial_nsh_appearance,
+                move |view| {
+                    view.host()
+                        .handle(CONFIRM_DIALOG_ACTION_CHANNEL, move |mut call| {
+                            if let Ok(action) =
+                                serde_json::from_value::<ConfirmDialogAction>(call.take_data())
+                                && let Ok(guard) = tx.lock()
+                            {
+                                let _ = guard.send(NshShellEvent::ConfirmDialog(action));
+                            }
+                        });
+                },
+                window,
+                cx,
+            )
+        };
 
         let shared_rx = Arc::new(Mutex::new(nsh_rx));
         cx.spawn_in(window, async move |weak, cx| {
@@ -3860,5 +3894,109 @@ mod tests {
                 .composite_rgba(),
             hi_res.rgba.as_slice()
         );
+    }
+
+    /// Regression Test (live Windows QA NSH `host_post` grant):
+    /// Without `NshRoot::capabilities(...)`, `nsh-engine` leaves `capabilities.host` empty and
+    /// silently rejects every `host_post(...)` from Embedded NSH surfaces. Verify that each of
+    /// Mosaic's five Embedded NSH surfaces receives a least-privilege capability declaration that
+    /// grants its own `host_post` channel (plus `clipboard`, and `https` `openUrl` only on About)
+    /// while refusing unrelated host channels and unsafe URL schemes.
+    #[test]
+    fn embedded_nsh_surface_capabilities_grant_exact_host_channels_and_about_https_only() {
+        use super::{
+            ABOUT_ACTION_CHANNEL, AboutSurface, CONFIRM_DIALOG_ACTION_CHANNEL,
+            ConfirmDialogSurface, EmptyStateSurface, FOLDER_TREE_ACTION_CHANNEL, FolderTreeSurface,
+            NshRoot, SETTINGS_ACTION_CHANNEL, SettingsSurface, WORKSPACE_ACTION_CHANNEL,
+        };
+        use nsh_core::access::Access;
+
+        // Baseline: an undeclared Rust root has no declared capabilities (`Access::all` denies `host`).
+        assert!(
+            NshRoot::of::<SettingsSurface>()
+                .capabilities_ref()
+                .is_none(),
+            "undeclared NshRoot defaults to None and denies all host_post channels"
+        );
+        assert!(
+            !Access::all().allows_host(SETTINGS_ACTION_CHANNEL),
+            "nsh-core Access::all() refuses host_post unless declared"
+        );
+
+        let surfaces: [(&str, bool, NshRoot); 5] = [
+            (
+                WORKSPACE_ACTION_CHANNEL,
+                false,
+                NshRoot::of::<EmptyStateSurface>().capabilities(
+                    super::mosaic_surface_capabilities(WORKSPACE_ACTION_CHANNEL, false),
+                ),
+            ),
+            (
+                FOLDER_TREE_ACTION_CHANNEL,
+                false,
+                NshRoot::of::<FolderTreeSurface>().capabilities(
+                    super::mosaic_surface_capabilities(FOLDER_TREE_ACTION_CHANNEL, false),
+                ),
+            ),
+            (
+                SETTINGS_ACTION_CHANNEL,
+                false,
+                NshRoot::of::<SettingsSurface>().capabilities(super::mosaic_surface_capabilities(
+                    SETTINGS_ACTION_CHANNEL,
+                    false,
+                )),
+            ),
+            (
+                ABOUT_ACTION_CHANNEL,
+                true,
+                NshRoot::of::<AboutSurface>().capabilities(super::mosaic_surface_capabilities(
+                    ABOUT_ACTION_CHANNEL,
+                    true,
+                )),
+            ),
+            (
+                CONFIRM_DIALOG_ACTION_CHANNEL,
+                false,
+                NshRoot::of::<ConfirmDialogSurface>().capabilities(
+                    super::mosaic_surface_capabilities(CONFIRM_DIALOG_ACTION_CHANNEL, false),
+                ),
+            ),
+        ];
+
+        for (channel, allow_https, root) in surfaces {
+            let declared = root
+                .capabilities_ref()
+                .expect("surface root must declare explicit capabilities")
+                .clone();
+            let access = Access {
+                declared,
+                granted: None,
+            };
+            assert!(
+                access.allows_host(channel),
+                "surface must be permitted to host_post on `{channel}`"
+            );
+            assert!(
+                !access.allows_host("unrelated_channel"),
+                "surface `{channel}` must deny unrelated host_post channels"
+            );
+            assert!(
+                access.declared.clipboard,
+                "surface `{channel}` must allow clipboard for text selection/input"
+            );
+            assert_eq!(
+                access.allows_open_url("https://github.com/bahayonghang/Mosaic"),
+                allow_https,
+                "only AboutSurface may grant https openUrl"
+            );
+            assert!(
+                !access.allows_open_url("javascript:alert(1)"),
+                "surface `{channel}` must never grant javascript: URLs"
+            );
+            assert!(
+                !access.allows_open_url("file:///C:/Windows/win.ini"),
+                "surface `{channel}` must never grant file: URLs"
+            );
+        }
     }
 }
