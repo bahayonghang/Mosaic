@@ -6,9 +6,11 @@
 
 use mosaic_core::theme::{
     BODY_PX, DISPLAY_PX, META_PX, PIXEL_MARK_TILES, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TITLE_PX,
+    RADIUS_PILL, SETTING_CARD_MIN_HEIGHT, SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT,
+    SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    TITLE_PX,
 };
-use nsh_base::{button, theme};
+use nsh_base::{LinkOpenWith, button, input, link, switch, theme};
 use nsh_core::prelude::*;
 
 /// Semantic button emphasis tier (`F4`: at most one `Primary` filled action per view).
@@ -55,6 +57,25 @@ pub fn ui_surface_canvas() -> View {
         .p_6()
 }
 
+/// Scrollable surface pane binding `theme().background` for detail columns such as Settings.
+pub fn ui_scroll_canvas() -> Scroll {
+    scroll().flex_1().bg(move || theme().background)
+}
+
+/// Left Settings navigation rail surface bound to `theme().sidebar` and `1px` right divider.
+pub fn ui_nav_rail(width: impl IntoReactive<Points>) -> View {
+    let width = width.into_reactive();
+    view()
+        .w(move || width.get())
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(SPACE_XS))
+        .p(px(SPACE_SM))
+        .bg(move || theme().sidebar)
+        .border_r_1()
+        .border_color(move || theme().sidebar_border)
+}
+
 /// Explicit `<Text>` wrapper enforcing `DESIGN.md` scale and two-weight DirectWrite discipline.
 pub fn ui_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Text {
     let (size, weight, muted) = match role {
@@ -73,6 +94,37 @@ pub fn ui_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Te
                 theme().foreground
             }
         })
+}
+
+/// Selectable/copyable `<Text>` wrapper (`.select_text()`) for About copy, versions, and previews.
+pub fn ui_selectable_text(content: impl IntoReactive<SharedString>, role: UiTextRole) -> Text {
+    ui_text(content, role).select_text()
+}
+
+/// High-contrast semantic error/danger text (`theme().destructive`, WCAG AA `>= 4.5:1`).
+pub fn ui_danger_text(content: impl IntoReactive<SharedString>) -> Text {
+    text(content)
+        .text_size(px(META_PX))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(move || theme().destructive)
+}
+
+/// `1px` horizontal hairline divider bound strictly to `theme().sidebar_border`.
+pub fn ui_divider() -> View {
+    view()
+        .w_full()
+        .h(px(1.0))
+        .bg(move || theme().sidebar_border)
+}
+
+/// Grouped section heading (`SEMIBOLD`, `13px`, muted label) for Settings cards.
+pub fn ui_section_header(title: impl IntoReactive<SharedString>) -> View {
+    view().w_full().pt(px(SPACE_XS)).pb(px(SPACE_XS)).child(
+        text(title)
+            .text_size(px(BODY_PX))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().muted_foreground),
+    )
 }
 
 /// App-owned narrow button wrapping `nsh_base::button()` with default interactive state.
@@ -168,6 +220,119 @@ where
         )
 }
 
+/// Reactive action button whose `disabled` state tracks live validation signals without re-creating
+/// the component tree (desktop arrow cursor, zero `PointerEvents::None` in `.style_when`).
+pub fn ui_action_button<F>(
+    label: impl Into<SharedString>,
+    variant: UiButtonVariant,
+    size: UiButtonSize,
+    disabled: impl IntoReactive<bool>,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
+    let label = label.into();
+    let disabled = disabled.into_reactive();
+    let (pad_x, pad_y) = match size {
+        UiButtonSize::Sm => (px(SPACE_MD), px(SPACE_XS)),
+        UiButtonSize::Md => (px(SPACE_LG), px(SPACE_SM)),
+    };
+
+    button()
+        .accessibility_label(Some(label.clone()))
+        .disabled(move || disabled.get())
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px(pad_x)
+        .py(pad_y)
+        .rounded(px(RADIUS_CONTROL))
+        .border_1()
+        .bg(move || match variant {
+            UiButtonVariant::Primary => theme().primary,
+            UiButtonVariant::Secondary => theme().secondary,
+            UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
+        })
+        .border_color(move || match variant {
+            UiButtonVariant::Primary => theme().primary,
+            UiButtonVariant::Secondary => theme().input,
+            UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
+        })
+        .hover(move |s| match variant {
+            UiButtonVariant::Primary => s.opacity(0.92),
+            UiButtonVariant::Secondary | UiButtonVariant::Ghost => s.bg(move || theme().accent),
+        })
+        .active(move |s| s.opacity(0.84))
+        .focus_visible(move |s| match variant {
+            UiButtonVariant::Primary => s.border_2().border_color(move || theme().foreground),
+            UiButtonVariant::Secondary | UiButtonVariant::Ghost => {
+                s.border_2().border_color(move || theme().ring)
+            }
+        })
+        .disabled_style(move |s| s.opacity(0.45))
+        .child(
+            text(label)
+                .text_size(px(BODY_PX))
+                .font_weight(match variant {
+                    UiButtonVariant::Primary => FontWeight::SEMIBOLD,
+                    UiButtonVariant::Secondary | UiButtonVariant::Ghost => FontWeight::NORMAL,
+                })
+                .text_color(move || match variant {
+                    UiButtonVariant::Primary => theme().primary_foreground,
+                    UiButtonVariant::Secondary => theme().secondary_foreground,
+                    UiButtonVariant::Ghost => theme().foreground,
+                }),
+        )
+}
+
+/// Reactive segmented choice button for Settings pickers (Theme mode, Windows Material Tier).
+pub fn ui_option_button<F>(
+    label: impl Into<SharedString>,
+    selected: impl IntoReactive<bool>,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
+    let label = label.into();
+    let selected = selected.into_reactive();
+    let selected_prop = selected.clone();
+    let selected_weight = selected;
+
+    button()
+        .accessibility_label(Some(label.clone()))
+        .selected(move || selected_prop.get())
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px(px(SPACE_MD))
+        .py(px(SPACE_XS))
+        .rounded(px(RADIUS_CONTROL))
+        .border_1()
+        .bg(move || theme().secondary)
+        .border_color(move || theme().input)
+        .selected_style(|s| {
+            s.bg(move || theme().sidebar_accent)
+                .border_color(move || theme().ring)
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(BODY_PX))
+                .font_weight(FontWeight::NORMAL)
+                .style_when(
+                    move || selected_weight.get(),
+                    |s| s.font_weight(FontWeight::SEMIBOLD),
+                )
+                .text_color(move || theme().foreground),
+        )
+}
+
 /// App-owned card container following `DESIGN.md` `8px` radius and `1px` hairline border.
 pub fn ui_card() -> View {
     view()
@@ -177,6 +342,275 @@ pub fn ui_card() -> View {
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .p_6()
+}
+
+/// Grouped setting card (`64px` min-height, `8px` radius, `1px` hairline border) that wraps its
+/// trailing control onto its own row whenever remaining label width falls below `120px`.
+pub fn ui_setting_card(
+    title: impl IntoReactive<SharedString>,
+    description: Option<SharedString>,
+    wrap_control: impl IntoReactive<bool>,
+    control: impl IntoElement,
+) -> View {
+    let wrap = wrap_control.into_reactive();
+
+    let mut label_col = view()
+        .flex_1()
+        .min_w(px(SETTING_LABEL_WRAP_MIN_WIDTH))
+        .flex_col()
+        .gap(px(SPACE_XS))
+        .child(ui_text(title, UiTextRole::Body));
+
+    if let Some(desc) = description {
+        label_col = label_col.child(ui_text(desc, UiTextRole::Meta));
+    }
+
+    view()
+        .w_full()
+        .min_h(px(SETTING_CARD_MIN_HEIGHT))
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .rounded(px(RADIUS_CARD))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_LG))
+        .style_when(
+            move || wrap.get(),
+            |s| s.flex_col().items_stretch().gap(px(SPACE_MD)),
+        )
+        .child(label_col)
+        .child(view().flex_shrink_0().child(control))
+}
+
+/// Settings navigation rail entry supporting `232px` expanded mode and `54px` (`52–56px`) icon
+/// collapse at `<= 760px` with `DESIGN.md`'s `3px` terracotta left accent selection indicator.
+pub fn ui_nav_rail_item<F>(
+    label: impl Into<SharedString>,
+    icon_text: impl Into<SharedString>,
+    selected: impl IntoReactive<bool>,
+    collapsed: impl IntoReactive<bool>,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
+    let label = label.into();
+    let icon_text = icon_text.into();
+    let selected = selected.into_reactive();
+    let selected_prop = selected.clone();
+    let selected_indicator = selected.clone();
+    let selected_icon = selected.clone();
+    let selected_label = selected;
+    let collapsed = collapsed.into_reactive();
+    let collapsed_layout = collapsed.clone();
+    let collapsed_label = collapsed;
+
+    button()
+        .accessibility_label(Some(label.clone()))
+        .accessibility_hint(Some(label.clone()))
+        .selected(move || selected_prop.get())
+        .on_press(on_press)
+        .w_full()
+        .h(px(36.0))
+        .px(px(SPACE_SM))
+        .rounded(px(RADIUS_CONTROL))
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .style_when(
+            move || collapsed_layout.get(),
+            |s| s.justify_center().px(px(SPACE_XS)).gap(px(SPACE_XS)),
+        )
+        .bg(AdaptiveColor::TRANSPARENT)
+        .selected_style(|s| s.bg(move || theme().sidebar_accent))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.84))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        // 3px left-edge joined terracotta accent indicator (`DESIGN.md` / `#3` AC2)
+        .child(
+            view()
+                .w(px(3.0))
+                .h(px(16.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(move || {
+                    if selected_indicator.get() {
+                        theme().sidebar_primary
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                }),
+        )
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(20.0))
+                .items_center()
+                .justify_center()
+                .child(
+                    text(icon_text)
+                        .text_size(px(BODY_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if selected_icon.get() {
+                                theme().sidebar_primary
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        )
+        .child(when(move || !collapsed_label.get(), {
+            let label = label.clone();
+            let selected_label = selected_label.clone();
+            move || {
+                let selected_weight = selected_label.clone();
+                text(label.clone())
+                    .text_size(px(BODY_PX))
+                    .font_weight(FontWeight::NORMAL)
+                    .style_when(
+                        move || selected_weight.get(),
+                        |s| s.font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .text_color(move || theme().sidebar_foreground)
+            }
+        }))
+}
+
+/// App-owned narrow text input over `nsh_base::input()` with gated `control_edge` border (`theme().input`)
+/// and high-contrast error (`theme().destructive`) + focus ring (`theme().ring`) styling.
+pub fn ui_text_input<FChange, FSubmit>(
+    value: impl IntoReactive<String>,
+    placeholder: impl IntoReactive<String>,
+    invalid: impl IntoReactive<bool>,
+    on_change: FChange,
+    on_submit: FSubmit,
+) -> Input
+where
+    FChange: Fn(&str) + 'static,
+    FSubmit: Fn(&str) + 'static,
+{
+    let invalid_border = invalid.into_reactive();
+    let invalid_focus = invalid_border.clone();
+
+    input()
+        .value(value)
+        .placeholder(placeholder)
+        .placeholder_color(move || color(theme().muted_foreground))
+        .caret_color(move || color(theme().foreground))
+        .selection_color(move || color(theme().sidebar_accent))
+        .on_change(on_change)
+        .on_submit(on_submit)
+        .h(px(34.0))
+        .px(px(SPACE_MD))
+        .rounded(px(RADIUS_CONTROL))
+        .border_1()
+        .border_color(move || {
+            if invalid_border.get() {
+                theme().destructive
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || theme().background)
+        .text_size(px(BODY_PX))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(move || theme().foreground)
+        .focus_visible(move |s| {
+            s.border_2().border_color(move || {
+                if invalid_focus.get() {
+                    theme().destructive
+                } else {
+                    theme().ring
+                }
+            })
+        })
+}
+
+/// App-owned narrow toggle switch over `nsh_base::switch()` bound strictly to `theme().*`
+/// (desktop arrow cursor, gated `control_edge` unchecked border, terracotta checked fill).
+pub fn ui_switch<F>(
+    label: impl Into<SharedString>,
+    checked: impl IntoReactive<bool>,
+    disabled: impl IntoReactive<bool>,
+    on_change: F,
+) -> impl IntoElement
+where
+    F: Fn(&bool) + 'static,
+{
+    let label = label.into();
+    let checked = checked.into_reactive();
+    let disabled = disabled.into_reactive();
+
+    switch()
+        .checked(move || checked.get())
+        .disabled(move || disabled.get())
+        .accessibility_label(Some(label))
+        .on_change(on_change)
+        .rounded(px(RADIUS_PILL))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .disabled_style(|s| s.opacity(0.45))
+        .track_style(|s| {
+            s.w(px(40.0))
+                .h(px(22.0))
+                .px(px(2.0))
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .rounded(px(RADIUS_PILL))
+                .border_1()
+                .border_color(move || theme().input)
+                .bg(move || theme().muted)
+                .checked(|c| {
+                    c.justify_end()
+                        .bg(move || theme().primary)
+                        .border_color(move || theme().primary)
+                })
+        })
+        .thumb_style(|s| {
+            s.w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(RADIUS_PILL))
+                .bg(move || theme().foreground)
+                .checked(|c| c.bg(move || theme().primary_foreground))
+        })
+}
+
+/// External hyperlink over `nsh_base::link()` (`LinkOpenWith::App` delegated to Host Shell).
+///
+/// This is the ONLY control in Mosaic permitted to apply `Cursor::Pointer` (`DA15` / `#3` AC6).
+pub fn ui_external_link<F>(
+    label: impl IntoReactive<SharedString>,
+    href: impl IntoReactive<Option<SharedString>>,
+    on_open: F,
+) -> impl IntoElement
+where
+    F: Fn(&SharedString) + 'static,
+{
+    let label = label.into_reactive();
+    let label_for_a11y = label.clone();
+    let href = href.into_reactive();
+
+    link()
+        .href(move || href.get())
+        .open_with(LinkOpenWith::App)
+        .accessibility_label(move || Some(label_for_a11y.get()))
+        .on_open(on_open)
+        .cursor(Cursor::Pointer)
+        .rounded(px(RADIUS_CHECK))
+        .px(px(SPACE_XS))
+        .py(px(2.0))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(BODY_PX))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(move || theme().primary)
+                .hover(|s| s.underline()),
+        )
 }
 
 /// Compact keycap / metadata badge with `4px` radius (`RADIUS_CHECK`) and hairline border.
@@ -218,4 +652,83 @@ pub fn ui_pixel_mark_lg() -> View {
         grid = grid.child(row);
     }
     grid
+}
+
+/// Returns `true` when the Settings viewport width is at or below the `760px` rail collapse threshold.
+pub const fn should_collapse_settings_rail(viewport_width: f32) -> bool {
+    viewport_width <= SETTINGS_RAIL_BREAKPOINT
+}
+
+/// Returns the active Settings navigation rail width (`232px` expanded, `54px` collapsed at `<= 760px`).
+pub const fn settings_rail_width(viewport_width: f32) -> f32 {
+    if should_collapse_settings_rail(viewport_width) {
+        SETTINGS_RAIL_COLLAPSED_WIDTH
+    } else {
+        SETTINGS_RAIL_WIDTH
+    }
+}
+
+/// Computes remaining label width inside a setting card given content width, trailing control width, and gap.
+pub fn setting_card_remaining_label_width(
+    card_content_width: f32,
+    control_width: f32,
+    gap: f32,
+) -> f32 {
+    (card_content_width - control_width - gap).max(0.0)
+}
+
+/// Returns `true` when remaining label width drops below `120px` so the trailing control wraps onto its own row.
+pub const fn should_wrap_setting_card(remaining_label_width: f32) -> bool {
+    remaining_label_width < SETTING_LABEL_WRAP_MIN_WIDTH
+}
+
+#[cfg(test)]
+mod tests {
+    use mosaic_core::theme::{
+        SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT, SETTINGS_RAIL_COLLAPSED_WIDTH,
+        SETTINGS_RAIL_WIDTH,
+    };
+
+    use super::{
+        setting_card_remaining_label_width, settings_rail_width, should_collapse_settings_rail,
+        should_wrap_setting_card,
+    };
+
+    #[test]
+    fn settings_rail_collapses_at_or_below_760px_into_52_to_56px_icon_strip() {
+        assert!(should_collapse_settings_rail(SETTINGS_RAIL_BREAKPOINT));
+        assert!(should_collapse_settings_rail(760.0));
+        assert!(should_collapse_settings_rail(640.0));
+        assert!(!should_collapse_settings_rail(760.5));
+        assert!(!should_collapse_settings_rail(900.0));
+
+        let collapsed = settings_rail_width(760.0);
+        assert_eq!(collapsed, SETTINGS_RAIL_COLLAPSED_WIDTH);
+        assert!(
+            (52.0..=56.0).contains(&collapsed),
+            "collapsed rail width {collapsed} must stay within 52..=56px"
+        );
+        assert_eq!(settings_rail_width(761.0), SETTINGS_RAIL_WIDTH);
+        assert_eq!(settings_rail_width(900.0), 232.0);
+    }
+
+    #[test]
+    fn setting_card_wraps_trailing_control_when_remaining_label_width_below_120px() {
+        assert!(!should_wrap_setting_card(SETTING_LABEL_WRAP_MIN_WIDTH));
+        assert!(!should_wrap_setting_card(120.0));
+        assert!(!should_wrap_setting_card(240.0));
+        assert!(should_wrap_setting_card(119.9));
+        assert!(should_wrap_setting_card(0.0));
+
+        let narrow_remaining = setting_card_remaining_label_width(400.0, 280.0, 16.0);
+        assert_eq!(narrow_remaining, 104.0);
+        assert!(should_wrap_setting_card(narrow_remaining));
+
+        let wide_remaining = setting_card_remaining_label_width(520.0, 280.0, 16.0);
+        assert_eq!(wide_remaining, 224.0);
+        assert!(!should_wrap_setting_card(wide_remaining));
+
+        // Clamps negative overflow to 0.0
+        assert_eq!(setting_card_remaining_label_width(200.0, 260.0, 16.0), 0.0);
+    }
 }
