@@ -36,4 +36,4 @@
 
 - NSH `#[component]` functions run **once** to construct the element tree. Bind every reactive value and theme colour through closures (`move || theme().*`, `move || state.get().*`), never capturing stale one-shot values.
 - Receive host snapshots via `on_host_event(EVENT_NAME, ...)` updating local `signal(...)` state, and emit user intent via `host_post(CHANNEL_NAME, payload)`.
-- Host Shell registers listeners with `app_view.read(cx).host().handle(CHANNEL, ...)` forwarding typed `NshShellEvent`s over an `mpsc` channel to a background-draining task that updates `MosaicShell` on the GPUI main thread (`weak.update_in(cx, ...)`).
+- Each Host Shell listener registered with `app_view.read(cx).host().handle(CHANNEL, ...)` forwards a typed `NshShellEvent` with a cloned `async_channel::Sender::try_send`. Await `recv()` in the GPUI window task and apply events with `weak.update_in(cx, ...)`. Never hold a mutex or block an executor thread waiting for NSH input.

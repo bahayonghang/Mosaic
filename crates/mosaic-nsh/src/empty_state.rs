@@ -66,6 +66,7 @@ pub fn EmptyStateSurface() -> impl IntoElement {
     ui_surface_canvas().child(
         ui_card()
             .w(px(460.0))
+            .max_w_full()
             .items_center()
             .gap_4()
             .child(ui_pixel_mark_lg())
@@ -84,14 +85,13 @@ pub fn EmptyStateSurface() -> impl IntoElement {
                         },
                         UiTextRole::Title,
                     ))
-                    .child(ui_text(
-                        "支持 JPG、PNG、WebP、BMP、PDF；导出到新文件，不覆盖原文件",
-                        UiTextRole::Meta,
-                    )),
+                    .child(ui_text("支持 JPG、PNG、WebP、BMP、PDF", UiTextRole::Meta))
+                    .child(ui_text("导出到新文件，不覆盖原文件", UiTextRole::Body)),
             )
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_center()
                     .gap_3()

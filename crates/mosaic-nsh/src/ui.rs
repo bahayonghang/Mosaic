@@ -10,7 +10,7 @@ use mosaic_core::theme::{
     SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     TITLE_PX,
 };
-use nsh_base::{LinkOpenWith, button, input, link, switch, theme};
+use nsh_base::{LinkOpenWith, button, input, link, switch, theme, tooltip};
 use nsh_core::prelude::*;
 
 /// Returns the NSH UI registries required by Mosaic's pure-Rust embedded surfaces.
@@ -656,13 +656,16 @@ pub fn ui_sidebar_container() -> View {
         .border_color(move || theme().sidebar_border)
 }
 
-/// `36px` sidebar header bar with `1px` bottom hairline bound to `theme().sidebar_border`.
+/// Keep the header outside the scroll region; wrap controls rather than shrinking labels.
 pub fn ui_sidebar_header() -> View {
     view()
         .w_full()
-        .h(px(36.0))
+        .min_h(px(48.0))
+        .py(px(SPACE_XS))
         .flex_shrink_0()
         .flex_row()
+        .flex_wrap()
+        .gap(px(SPACE_XS))
         .items_center()
         .justify_between()
         .px(px(SPACE_SM))
@@ -679,16 +682,46 @@ pub fn ui_tabular_meta_text(content: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
+// Child glyphs align with their parent label. Every guide runs through the
+// parent chevron centre, including while the focus border is visible.
+const TREE_GLYPH: f32 = 20.0;
+const TREE_STEP: f32 = TREE_GLYPH + SPACE_XS;
+const TREE_FOCUS: f32 = 2.0;
+const TREE_GUIDE_X: f32 = TREE_FOCUS + SPACE_XS + TREE_GLYPH / 2.0;
+
+fn max_tree_indent(width: f32) -> f32 {
+    // Leave the row's glyph, name, dot and trailing action usable at any depth.
+    ((width - 124.0) / TREE_STEP).floor().max(0.0) * TREE_STEP
+}
+
+fn tree_name_hint(label: SharedString) -> AnyElement {
+    tooltip()
+        .max_w(move || px(window().width.0 - 2.0 * SPACE_SM))
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || theme().sidebar_border)
+        .rounded(px(RADIUS_CONTROL))
+        .px(px(SPACE_SM))
+        .py(px(SPACE_XS))
+        .child(ui_text(label, UiTextRole::Body))
+        .into_element()
+}
+
 /// Vertical `1px` tree indent guides (`theme().sidebar_border`) per nesting level.
 pub fn ui_tree_indent_guides(depth: usize) -> View {
-    let mut guides = view().flex_row().h_full().flex_shrink_0();
+    let mut guides = view()
+        .flex_row()
+        .h_full()
+        .flex_shrink_0()
+        .max_w(move || px(max_tree_indent(window().width.0)))
+        .overflow_hidden();
     for _ in 0..depth {
         guides = guides.child(
             view()
-                .w(px(16.0))
+                .w(px(TREE_STEP))
                 .h_full()
                 .flex_shrink_0()
-                .pl(px(7.0))
+                .pl(px(TREE_GUIDE_X))
                 .child(
                     view()
                         .w(px(1.0))
@@ -700,10 +733,10 @@ pub fn ui_tree_indent_guides(depth: usize) -> View {
     guides
 }
 
-/// Fixed-width `10px` slot displaying Mosaic's `6px` orange **Unexported State** dot (`theme().primary`).
+/// Fixed-width `12px` slot displaying Mosaic's `6px` orange **Unexported State** dot (`theme().primary`).
 pub fn ui_unexported_dot(visible: bool) -> View {
     let slot = view()
-        .w(px(10.0))
+        .w(px(SPACE_MD))
         .h_full()
         .flex_shrink_0()
         .items_center()
@@ -722,7 +755,7 @@ pub fn ui_unexported_dot(visible: bool) -> View {
     }
 }
 
-/// Compact `22×22` tree-row icon button (e.g. document remove trigger) over `nsh_base::button()`.
+/// Compact `24×24` tree-row icon button (e.g. document remove trigger) over `nsh_base::button()`.
 pub fn ui_tree_icon_button<F>(
     glyph: impl Into<SharedString>,
     accessibility_label: impl Into<SharedString>,
@@ -737,8 +770,8 @@ where
         .disabled(disabled)
         .disabled_style(move |s| s.opacity(0.45))
         .on_press(on_press)
-        .w(px(22.0))
-        .h(px(22.0))
+        .w(px(24.0))
+        .h(px(24.0))
         .mr(px(SPACE_XS))
         .flex_shrink_0()
         .items_center()
@@ -755,7 +788,7 @@ where
         )
 }
 
-/// Compact `30px` collapsible folder row with aligned icon rail, `1px` vertical guides,
+/// Compact `32px` collapsible folder row with aligned icon rail, `1px` vertical guides,
 /// unexported ancestor dot, and right-aligned `tabular-nums` recursive file count.
 pub fn ui_tree_folder_row<F>(
     label: impl Into<SharedString>,
@@ -775,7 +808,8 @@ where
 
     view()
         .w_full()
-        .h(px(30.0))
+        .h(px(32.0))
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .rounded(px(RADIUS_CONTROL))
@@ -788,22 +822,26 @@ where
         .child(
             button()
                 .accessibility_label(Some(a11y_label))
+                .tooltip(tree_name_hint(label.clone()))
                 .expanded(Some(is_expanded))
                 .on_press(on_toggle)
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
                 .flex_row()
                 .items_center()
                 .gap(px(SPACE_XS))
                 .px(px(SPACE_XS))
+                .border_2()
+                .border_color(AdaptiveColor::TRANSPARENT)
                 .rounded(px(RADIUS_CONTROL))
                 .bg(AdaptiveColor::TRANSPARENT)
                 .hover(move |s| s.bg(move || theme().accent))
                 .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
                 .child(
-                    // Unified left icon alignment rail (18px fixed width)
+                    // Unified left icon alignment rail
                     view()
-                        .w(px(18.0))
+                        .w(px(TREE_GLYPH))
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
@@ -817,6 +855,7 @@ where
                 .child(
                     text(label)
                         .flex_1()
+                        .min_w(px(0.0))
                         .truncate()
                         .text_size(px(BODY_PX))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -826,7 +865,7 @@ where
                 .child(
                     // Right-aligned tabular-nums recursive count visually decoupled from dot
                     view()
-                        .w(px(28.0))
+                        .min_w(px(24.0))
                         .flex_shrink_0()
                         .flex_row()
                         .justify_end()
@@ -846,7 +885,7 @@ pub struct UiTreeDocumentRowProps {
     pub remove_disabled: bool,
 }
 
-/// Compact `30px` document row with `3px` terracotta left-edge selection pill, `1px` vertical
+/// Compact `32px` document row with `3px` terracotta left-edge selection pill, `1px` vertical
 /// guides, aligned kind icon rail, unexported dot, and trailing remove icon button.
 pub fn ui_tree_document_row<FSelect, FRemove>(
     props: UiTreeDocumentRowProps,
@@ -869,7 +908,8 @@ where
 
     view()
         .w_full()
-        .h(px(30.0))
+        .h(px(32.0))
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .rounded(px(RADIUS_CONTROL))
@@ -906,21 +946,25 @@ where
         .child(
             button()
                 .accessibility_label(Some(label.clone()))
+                .tooltip(tree_name_hint(label.clone()))
                 .selected(is_active)
                 .on_press(on_select)
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
                 .flex_row()
                 .items_center()
                 .gap(px(SPACE_XS))
                 .px(px(SPACE_XS))
+                .border_2()
+                .border_color(AdaptiveColor::TRANSPARENT)
                 .rounded(px(RADIUS_CONTROL))
                 .bg(AdaptiveColor::TRANSPARENT)
                 .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
                 .child(
                     // Unified left icon alignment rail matching folder rows
                     view()
-                        .w(px(18.0))
+                        .w(px(TREE_GLYPH))
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
@@ -940,6 +984,7 @@ where
                 .child(
                     text(label)
                         .flex_1()
+                        .min_w(px(0.0))
                         .truncate()
                         .text_size(px(BODY_PX))
                         .font_weight(if is_active {
@@ -999,6 +1044,23 @@ mod tests {
         setting_card_remaining_label_width, settings_rail_width, should_collapse_settings_rail,
         should_wrap_setting_card,
     };
+
+    #[test]
+    fn deep_tree_keeps_whole_guides_and_space_for_label_dot_and_remove() {
+        for width in [180.0, 240.0, 420.0] {
+            let indent = super::max_tree_indent(width);
+            assert!(
+                indent >= 48.0,
+                "root and nested folder must align with their children"
+            );
+            assert_eq!(indent % super::TREE_STEP, 0.0);
+            assert!(
+                width - indent >= 124.0,
+                "indenting cannot displace the row actions"
+            );
+            assert!(width - indent < 124.0 + super::TREE_STEP);
+        }
+    }
 
     #[test]
     fn settings_rail_collapses_at_or_below_760px_into_52_to_56px_icon_strip() {

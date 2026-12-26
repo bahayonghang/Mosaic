@@ -271,7 +271,12 @@ pub fn FolderTreeSurface() -> impl IntoElement {
                 )
                 .child(dynamic(move || {
                     let snapshot = state.get();
-                    let mut actions = view().flex_row().items_center().gap(px(SPACE_XS));
+                    let mut actions = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .max_w_full()
+                        .items_center()
+                        .gap(px(SPACE_XS));
 
                     // Contextual Expand All / Collapse All hidden on flat file lists (`!has_folders`)
                     if snapshot.tree.has_folders {
@@ -310,22 +315,15 @@ pub fn FolderTreeSurface() -> impl IntoElement {
                     ))
                 })),
         )
-        .child(
-            scroll().flex_1().w_full().child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .p(px(SPACE_XS))
-                    .gap(px(2.0))
-                    .child(each(
-                        rows,
-                        |row| row.row_key.clone(),
-                        move |row_sig, _index| {
-                            dynamic(move || render_tree_row(row_sig.get(), state.get().export_busy))
-                        },
-                    )),
-            ),
-        )
+        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(
+            view().w_full().flex_col().p(px(SPACE_XS)).child(each(
+                rows,
+                |row| row.row_key.clone(),
+                move |row_sig, _index| {
+                    dynamic(move || render_tree_row(row_sig.get(), state.get().export_busy))
+                },
+            )),
+        ))
 }
 
 #[cfg(test)]
@@ -401,6 +399,41 @@ mod tests {
         assert!(collapsed_rows[0].shows_unexported_dot());
     }
 
+    #[test]
+    fn nested_long_names_and_unexported_state_survive_selection_and_restore() {
+        let name = "一份需要打码的证件扫描件（正反面与签章）.png";
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![
+            ImportDocumentInput::from_path(format!(r"D:\certs\2024\{name}"), DocumentKind::Image)
+                .with_folder(r"D:\certs", vec!["2024".to_owned()]),
+            ImportDocumentInput::from_path(r"D:\certs\top.jpg", DocumentKind::Image)
+                .with_folder(r"D:\certs", vec![]),
+        ]);
+        let nested = ws.documents()[0].id.clone();
+        let top = ws.documents()[1].id.clone();
+        ws.document_mut(&nested).unwrap().record_edit();
+        assert!(ws.select_document(&top));
+        ws.collapse_all_folders();
+        ws.expand_all_folders();
+        let rows = FolderTreeSurfaceState::from_workspace(&ws).flatten_visible_rows();
+        assert_eq!(rows[2].label, name);
+        assert!(rows[2].shows_unexported_dot());
+        assert!(matches!(
+            rows[2].kind,
+            FolderTreeRowKind::Document {
+                is_active: false,
+                ..
+            }
+        ));
+        assert!(!rows[3].shows_unexported_dot());
+        assert!(matches!(
+            rows[3].kind,
+            FolderTreeRowKind::Document {
+                is_active: true,
+                ..
+            }
+        ));
+    }
     #[test]
     fn folder_tree_state_and_action_payloads_serialize_cleanly() {
         assert_eq!(FOLDER_TREE_STATE_EVENT, "folder_tree_state");

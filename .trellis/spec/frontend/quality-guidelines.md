@@ -33,7 +33,7 @@ All checks in `just ci` and `just tree-gpui` must pass before committing.
 
 - `overlay_guard.rs`: shortcut & file-drop suppression under Settings/About/ConfirmDialog, single-level layered `Escape`, and keyboard focus restoration to `titlebar-settings-trigger` in both empty and non-empty workspaces.
 - `sidebar_host.rs`: `0px` collapse/restore, `Ctrl+B` shortcut gating under `overlay_active`, and preserved expanded width (`180..=420px`).
-- `toolbar.rs`: zero-overflow layout verification across `900×600` (`660px` content pane with `240px` sidebar) and `1280×800` in both Rect and Brush modes, slider interaction, and export-lock disabling.
+- `shell.rs` and `toolbar.rs`: exercise the production shell at `900×600` and `1280×800` with collapsed, `240px` and `420px` sidebars. Include the `4px` splitter (`656px` and `476px` editor columns at `900px`), full-width status, real PageNav, 14/15/20px text, maximum brush settings, long names, progress and Empty State. Test separate export actions, lockout and keyboard focus across dismiss and reflow. Headless layout is not evidence of native DPI, NSH tooltip placement or caption hit testing.
 - `status_bar.rs` & `viewport.rs`: `tabular-nums` dimension/zoom formatting, cursor-anchored zoom clamping (`5%–800%`), and rotation display sync.
 - `shortcuts.rs`: focus-aware `Space` pan safety (never hijacks buttons/sliders/inputs/popovers), window blur & deactivation reset, and text-input shortcut suppression.
 - `import_actions.rs` & `export_actions.rs`: overlay drop gating, opaque toast `"打开文件夹"` reveal wiring, and `simulate_close()` Close Guard confirmation flow.

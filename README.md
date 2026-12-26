@@ -7,7 +7,7 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 ## 核心特性
 
 - **纯 Rust 原生桌面架构（Host Shell + Embedded NSH Surfaces）**：
-  - **Host Shell**（`gpui-kit` on `gpui-fast`）：负责 Windows 窗口生命周期、非缓存 `32px` 自定义标题栏（完整保留 Windows 11 Snap Layouts）、自适应 `40px` 编辑工具栏（空工作区自动收起、`900×600` 最小窗口零溢出降级）、`28px` 状态栏、原生文件对话框（`rfd`）、未导出关闭确认守卫与严格不透明的高性能打码视口。
+  - **Host Shell**（`gpui-kit` on `gpui-fast`）：负责 Windows 窗口、原生文件对话框（`rfd`）、未导出关闭确认和不透明的打码视口。`32px` 标题栏显示当前文件名与未导出标记，保留 Windows 11 贴靠布局。打开文件后，工具栏默认高 `48px`，空间不足时从「更多编辑操作」调整大小或旋转图片。点击「导出」或按 `Ctrl+S` 导出当前文档，点击旁边的箭头可选「另存为」或「全部导出」。底部状态栏横跨窗口，默认高 `32px`。
   - **Embedded NSH Surfaces**（纯 Rust `nsh-platform-gpui`，关闭 QuickJS）：通过自有窄 UI 封装层（`crates/mosaic-nsh/src/ui.rs` 封装 `nsh/base`）承载空状态、**文件夹树（Folder Tree）**侧栏、设置页、关于面板与模态确认对话框。
 - **高效打码与直接 RGBA 非覆盖导出**：
   - 支持 `JPG`、`JPEG`、`PNG`、`WebP`、`BMP` 与 `PDF` 单文件、多选及文件夹递归拖放导入；图片解码支持 EXIF 方向归一化与 `16384×16384`（约 2.68 亿像素）面积上限预检。
@@ -70,7 +70,7 @@ crates/mosaic-core/   无头领域核心：工作区与导入扫描、EXIF/像�
                       Design Atlas 单源主题令牌、R1 材质表与 Windows DWM/OS 探测
 crates/mosaic-nsh/    纯 Rust NSH 共享窄 UI 封装层（ui.rs）与 5 个嵌入式业务面板
                       （EmptyState / FolderTree / Settings / About / ConfirmDialog）
-crates/mosaic-app/    GPUI Kit 宿主壳：32px 非缓存标题栏、40px 自适应工具栏、28px 状态栏、
+crates/mosaic-app/    GPUI Kit 宿主壳：32px 非缓存标题栏、默认 48px 自适应工具栏、默认 32px 状态栏、
                       PageNav、不透明打码视口、主题投影桥、快捷键/遮罩/关闭守卫与静态样式守卫
 scripts/              fetch_pdfium.py（锁定 chromium/8179 SHA-256 校验）与 package_windows.py
 Packager.toml         cargo-packager Windows NSIS（简体中文）与 MSI 打包配置

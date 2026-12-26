@@ -1,7 +1,7 @@
-//! Primary GPUI Kit Host Shell mounting the uncached `32px` custom title bar, adaptive `40px`
+//! Primary GPUI Kit Host Shell mounting the uncached `32px` custom title bar, adaptive `48px`
 //! editing toolbar (collapsed in Empty State), opaque workspace stage hosting pure-Rust Embedded
 //! NSH Surfaces (`EmptyState`, `FolderTree`, `Settings`, `About`, `ConfirmDialog`) + native GPUI
-//! redaction viewport, native drag-and-drop, persisted JSON settings, and `28px` status bar.
+//! redaction viewport, native drag-and-drop, persisted JSON settings, and `32px` status bar.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -651,6 +651,26 @@ impl MosaicShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_preferences(
+            ui_font,
+            cjk_fallbacks,
+            mono_font,
+            font_probe_summary,
+            load_settings,
+            window,
+            cx,
+        )
+    }
+
+    fn with_preferences(
+        ui_font: String,
+        cjk_fallbacks: Vec<String>,
+        mono_font: String,
+        font_probe_summary: String,
+        preferences: fn(Option<u32>) -> AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         #[cfg(windows)]
         let sub_icons = {
             let apply = |window: &Window| {
@@ -671,7 +691,7 @@ impl MosaicShell {
         };
         let system_dark = is_window_appearance_dark(window.appearance());
         let os = query_os_capabilities(system_dark);
-        let settings = load_settings(os.windows_build);
+        let settings = preferences(os.windows_build);
 
         let material = MaterialInput {
             theme: settings.theme,
@@ -683,8 +703,7 @@ impl MosaicShell {
         let initial_resolved = resolve_material(&material);
         let initial_nsh_appearance = to_nsh_appearance(initial_resolved.appearance);
 
-        let (nsh_tx, nsh_rx) = mpsc::channel::<NshShellEvent>();
-        let nsh_tx = Arc::new(Mutex::new(nsh_tx));
+        let (nsh_tx, nsh_rx) = async_channel::unbounded::<NshShellEvent>();
 
         let empty_state_view = {
             let tx = nsh_tx.clone();
@@ -696,10 +715,8 @@ impl MosaicShell {
                 move |view| {
                     view.host()
                         .handle(WORKSPACE_ACTION_CHANNEL, move |mut call| {
-                            if let Some(action) = decode_workspace_action(&call.take_data())
-                                && let Ok(guard) = tx.lock()
-                            {
-                                let _ = guard.send(NshShellEvent::EmptyState(action));
+                            if let Some(action) = decode_workspace_action(&call.take_data()) {
+                                let _ = tx.try_send(NshShellEvent::EmptyState(action));
                             }
                         });
                 },
@@ -719,9 +736,8 @@ impl MosaicShell {
                         .handle(FOLDER_TREE_ACTION_CHANNEL, move |mut call| {
                             if let Ok(action) =
                                 serde_json::from_value::<FolderTreeAction>(call.take_data())
-                                && let Ok(guard) = tx.lock()
                             {
-                                let _ = guard.send(NshShellEvent::FolderTree(action));
+                                let _ = tx.try_send(NshShellEvent::FolderTree(action));
                             }
                         });
                 },
@@ -741,9 +757,8 @@ impl MosaicShell {
                         .handle(SETTINGS_ACTION_CHANNEL, move |mut call| {
                             if let Ok(action) =
                                 serde_json::from_value::<SettingsSurfaceAction>(call.take_data())
-                                && let Ok(guard) = tx.lock()
                             {
-                                let _ = guard.send(NshShellEvent::Settings(action));
+                                let _ = tx.try_send(NshShellEvent::Settings(action));
                             }
                         });
                 },
@@ -763,9 +778,8 @@ impl MosaicShell {
                     about_host.handle(ABOUT_ACTION_CHANNEL, move |mut call| {
                         if let Ok(action) =
                             serde_json::from_value::<AboutSurfaceAction>(call.take_data())
-                            && let Ok(guard) = tx.lock()
                         {
-                            let _ = guard.send(NshShellEvent::About(action));
+                            let _ = tx.try_send(NshShellEvent::About(action));
                         }
                     });
                     about_host.handle_open_url(|req| {
@@ -781,7 +795,7 @@ impl MosaicShell {
             )
         };
         let confirm_dialog_view = {
-            let tx = nsh_tx.clone();
+            let tx = nsh_tx;
             spawn_nsh_surface(
                 NshRoot::of::<ConfirmDialogSurface>(),
                 CONFIRM_DIALOG_ACTION_CHANNEL,
@@ -792,9 +806,8 @@ impl MosaicShell {
                         .handle(CONFIRM_DIALOG_ACTION_CHANNEL, move |mut call| {
                             if let Ok(action) =
                                 serde_json::from_value::<ConfirmDialogAction>(call.take_data())
-                                && let Ok(guard) = tx.lock()
                             {
-                                let _ = guard.send(NshShellEvent::ConfirmDialog(action));
+                                let _ = tx.try_send(NshShellEvent::ConfirmDialog(action));
                             }
                         });
                 },
@@ -803,20 +816,8 @@ impl MosaicShell {
             )
         };
 
-        let shared_rx = Arc::new(Mutex::new(nsh_rx));
         cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                let rx_clone = shared_rx.clone();
-                let next_event = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let guard = rx_clone.lock().ok()?;
-                        guard.recv().ok()
-                    })
-                    .await;
-                let Some(event) = next_event else {
-                    break;
-                };
+            while let Ok(event) = nsh_rx.recv().await {
                 if weak
                     .update_in(cx, |shell, window, cx| {
                         shell.handle_nsh_event(event, window, cx);
@@ -2623,11 +2624,10 @@ impl Render for MosaicShell {
         let shell_weak = cx.weak_entity();
         let has_open_documents = !self.workspace.is_empty();
         let active_doc = self.workspace.active_document();
-        let active_doc_name = active_doc.map(|doc| doc.display_name.clone());
         let active_doc_title =
             active_doc.map(|doc| (doc.display_name.as_str(), doc.is_unexported()));
         let window_width = f32::from(window.viewport_size().width);
-        let editor_pane_width = (window_width - self.sidebar.effective_width()).max(320.0);
+        let editor_pane_width = self.sidebar.editor_width(window_width);
 
         let title_bar = render_title_bar(
             TitleBarProps {
@@ -2641,17 +2641,8 @@ impl Render for MosaicShell {
                 active_doc_title,
             },
             window,
+            cx,
         );
-
-        let os_summary = match self.material.os.windows_build {
-            Some(build) => format!("Win Build {build}"),
-            None => "Desktop".to_owned(),
-        };
-        let motion_summary = if self.material.os.reduce_motion {
-            "减弱动效"
-        } else {
-            "标准动效"
-        };
 
         let overlays_snapshot = self.overlay_guard.stack().clone();
         let overlays_for_drop = overlays_snapshot.clone();
@@ -2750,7 +2741,7 @@ impl Render for MosaicShell {
         };
 
         let main_stage = if !has_open_documents {
-            // Empty State: 40px editing toolbar remains collapsed out of view (`#4` AC1)
+            // Empty State has no editing commands.
             div()
                 .id("mosaic-nsh-empty-host")
                 .flex_1()
@@ -2845,6 +2836,8 @@ impl Render for MosaicShell {
                         });
                     })),
                 },
+                window,
+                cx,
             );
 
             let editor_body = if let Some(msg) = load_status {
@@ -2865,7 +2858,11 @@ impl Render for MosaicShell {
                             .text_size(px(TITLE_PX))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_hsla(tokens.ink))
-                            .child(active_doc_name.clone().unwrap_or_else(|| "文档".to_owned())),
+                            .child(
+                                active_doc
+                                    .map_or("文档", |doc| doc.display_name.as_str())
+                                    .to_owned(),
+                            ),
                     )
                     .child(
                         div()
@@ -2984,15 +2981,10 @@ impl Render for MosaicShell {
         let sw_toast_dismiss = shell_weak;
         let status_bar = render_status_bar(
             StatusBarProps {
-                active_doc_name: active_doc_name.as_deref(),
-                doc_count: self.workspace.len(),
                 display_dimensions: display_dims,
                 zoom: self.viewport.zoom,
                 is_fitted: self.viewport.is_fitted,
                 has_active_doc: active_render_image.is_some() || is_active_pdf_ready,
-                os_summary: &os_summary,
-                motion_summary,
-                font_probe_summary: &self.font_probe_summary,
                 pdf_page_nav: is_active_pdf_ready.then(|| self.page_nav.clone().into_any_element()),
                 export_progress: self.export_progress.as_deref(),
             },
@@ -3021,6 +3013,7 @@ impl Render for MosaicShell {
                     });
                 })),
             },
+            window,
         );
 
         div()
@@ -3201,6 +3194,401 @@ mod tests {
     };
 
     use super::ImageEditSession;
+
+    // Embedded NSH commits from a separate engine thread. Synchronize on the
+    // actual accessible surface, not an arbitrary number of GPUI frames.
+    fn wait_for_surface(vcx: &mut gpui_kit::VisualTestContext, expected: &[&str], absent: &[&str]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            vcx.run_until_parked();
+            let tree = vcx.update(|window, cx| {
+                window.render_frame(cx);
+                window
+                    .debug_a11y_tree_json()
+                    .expect("active accessibility tree")
+            });
+            if expected.iter().all(|text| tree.contains(text))
+                && absent.iter().all(|text| !tree.contains(text))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {expected:?}, not {absent:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn seam3_production_workbench_keeps_full_status_and_actual_editor_width(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{
+            AppSettings, DocLoadState, MosaicShell, MosaicSizes, PdfCacheKey, PdfDocumentMeta,
+            PdfEditSession,
+        };
+        use crate::{
+            page_nav::{PAGE_NAV_CONTAINER_ID, PAGE_NAV_REDACTED_BADGE_ID},
+            root_plugin::MosaicRootPlugin,
+            status_bar::{
+                STATUS_BAR_CONTAINER_ID, STATUS_EXPORT_PROGRESS_ID, STATUS_ZOOM_FIT_ID,
+                STATUS_ZOOM_OUT_ID,
+            },
+            toolbar::{
+                TOOLBAR_BLOCK_TRACK_ID, TOOLBAR_BRUSH_TRACK_ID, TOOLBAR_CONTAINER_ID,
+                TOOLBAR_EXPORT_MENU_ID, TOOLBAR_OVERFLOW_TRIGGER_ID, TOOLBAR_TOOL_BRUSH_ID,
+            },
+        };
+        use gpui_kit::{App, Entity, VisualTestContext, component::Theme};
+
+        fn seed_documents(shell: &Entity<MosaicShell>, cx: &mut App) -> String {
+            let long_name = format!("{} 2026.pdf", "合成测试文件名与页码".repeat(10));
+            shell.update(cx, |s, cx| {
+                s.workspace.import_batch(vec![
+                    ImportDocumentInput::from_path("folder/sub/image.png", DocumentKind::Image)
+                        .with_folder("folder", vec!["sub".into()]),
+                    ImportDocumentInput::from_path(&long_name, DocumentKind::Pdf),
+                ]);
+                let source = make_asymmetric_source(80, 64);
+                let mut image = ImageEditSession::from_source(source.clone(), 0);
+                image.sizes = MosaicSizes::clamped(96, 400);
+                let image_id = s.workspace.documents()[0].id.clone();
+                let pdf_id = s.workspace.documents()[1].id.clone();
+                s.workspace
+                    .document_mut(&image_id)
+                    .unwrap()
+                    .rotate_quarter_turns(1);
+                s.workspace.document_mut(&pdf_id).unwrap().set_has_ops(true);
+                s.doc_sessions
+                    .insert(image_id, DocLoadState::ReadyImage(image));
+                let mut pdf = PdfEditSession::from_meta(
+                    (&long_name).into(),
+                    PdfDocumentMeta {
+                        page_count: 12,
+                        page_dimensions: vec![(8192, 6144); 12],
+                        default_sizes: MosaicSizes::clamped(16, 32),
+                    },
+                );
+                pdf.sizes = MosaicSizes::clamped(96, 400);
+                pdf.current_page = 1;
+                pdf.current_redaction_mut().push_op(MosaicOp::Stroke {
+                    points: vec![SourcePoint::new(40., 30.)],
+                    radius: 12.,
+                    block_size: 8,
+                });
+                pdf.install_rendered_page(PdfCacheKey::new(1, 80, 64), source, None);
+                s.doc_sessions.insert(pdf_id, DocLoadState::ReadyPdf(pdf));
+                s.active_tool = MosaicTool::Brush;
+                s.push_folder_tree_state(cx);
+                cx.notify();
+            });
+            long_name
+        }
+
+        fn check_title(
+            shell: &Entity<MosaicShell>,
+            window: &mut Window,
+            cx: &mut App,
+            sidebar: f32,
+            em: f32,
+            pdf_name: Option<&str>,
+        ) {
+            assert_eq!(window.rem_size(), px(em));
+            for id in ["caption-minimize", "caption-maximize", "caption-close"] {
+                assert_eq!(window.find(id).bounds().size, size(px(46.), px(32.)));
+            }
+            let drag = window.find("titlebar-drag-strip").bounds();
+            assert!(drag.size.width >= px(96.));
+            assert!(window.find("titlebar-unexported").visible());
+            assert_eq!(
+                window.find("titlebar-settings-trigger").label(),
+                Some("设置")
+            );
+            if let Some(name) = pdf_name
+                && sidebar == 420.
+            {
+                shell.read(cx).root_focus.clone().focus(window, cx);
+                for _ in 0..6 {
+                    window.focus_next(cx);
+                    window.render_frame(cx);
+                    if window.try_find("titlebar-full-name").is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(window.find("titlebar-full-name").label(), Some(name));
+                assert!(window.find("titlebar-full-name").bounds().top() >= px(32.));
+                window.focus_next(cx);
+                window.render_frame(cx);
+                assert!(window.try_find("titlebar-full-name").is_none());
+            }
+        }
+
+        fn check_chrome(
+            shell: &Entity<MosaicShell>,
+            window: &mut Window,
+            cx: &mut App,
+            width: f32,
+            sidebar: f32,
+            em: f32,
+            pdf: bool,
+        ) {
+            let pane = window.find(TOOLBAR_CONTAINER_ID).bounds();
+            let status = window.find(STATUS_BAR_CONTAINER_ID).bounds();
+            assert_eq!(
+                pane.left(),
+                px(if sidebar == 0. { 0. } else { sidebar + 4. })
+            );
+            assert_eq!(pane.right(), px(width));
+            assert_eq!(status.size.width, px(width));
+            if em <= 15. {
+                assert_eq!(pane.size.height, px(48.));
+            }
+            let export = window.find(TOOLBAR_EXPORT_ID).bounds();
+            let menu = window.find(TOOLBAR_EXPORT_MENU_ID).bounds();
+            assert!(export.right() <= menu.left() && menu.right() <= pane.right());
+            assert!(window.find(TOOLBAR_TOOL_BRUSH_ID).visible());
+            let zoom = window.find(STATUS_ZOOM_OUT_ID).bounds();
+            assert_eq!(
+                window.find(crate::status_bar::STATUS_ZOOM_IN_ID).disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find(crate::sidebar_host::SIDEBAR_TOGGLE_BUTTON_ID)
+                    .label(),
+                Some(if sidebar == 0. {
+                    "展开侧边栏"
+                } else {
+                    "收起侧边栏"
+                })
+            );
+            assert!(window.find(STATUS_ZOOM_FIT_ID).bounds().right() <= status.right());
+            if pdf {
+                let nav = window.find(PAGE_NAV_CONTAINER_ID).bounds();
+                let badge = window.find(PAGE_NAV_REDACTED_BADGE_ID).bounds();
+                let progress = window.find(STATUS_EXPORT_PROGRESS_ID).bounds();
+                let dims = window.find(STATUS_DIMENSIONS_ID).bounds();
+                assert!(dims.right() <= nav.left() || dims.bottom() <= nav.top());
+                assert!(badge.right() <= nav.right() && nav.right() <= zoom.left());
+                assert!(
+                    progress.right() <= zoom.left() && progress.bottom() <= status.bottom(),
+                    "{width}/{em} {progress:?}, zoom {zoom:?}, status {status:?}"
+                );
+                assert_eq!(window.find(TOOLBAR_EXPORT_MENU_ID).disabled(), Some(true));
+            } else {
+                assert!(window.try_find(PAGE_NAV_CONTAINER_ID).is_none());
+                if em <= 15. {
+                    assert_eq!(status.size.height, px(32.));
+                }
+                assert_ne!(window.find(TOOLBAR_EXPORT_MENU_ID).disabled(), Some(true));
+            }
+            let overflow = window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some();
+            if overflow {
+                window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
+            }
+            for slider in [TOOLBAR_BLOCK_TRACK_ID, TOOLBAR_BRUSH_TRACK_ID] {
+                assert!(window.find(slider).visible());
+                let b = window.find(slider).bounds();
+                assert!(b.left() >= pane.left() && b.right() <= pane.right());
+            }
+            assert_eq!(shell.read(cx).active_sizes(), MosaicSizes::clamped(96, 400));
+            for id in [
+                crate::toolbar::TOOLBAR_BLOCK_INC_ID,
+                crate::toolbar::TOOLBAR_BRUSH_INC_ID,
+            ] {
+                assert_eq!(window.find(id).disabled(), Some(true));
+            }
+            if !pdf && width == 900. && sidebar == 420. && em == 15. {
+                check_keyboard_reflow(shell, window, cx);
+            } else if overflow {
+                window.press("escape", cx);
+            }
+        }
+
+        fn check_keyboard_reflow(shell: &Entity<MosaicShell>, window: &mut Window, cx: &mut App) {
+            assert_eq!(window.find(TOOLBAR_BLOCK_TRACK_ID).focused(), Some(true));
+            window.press("left", cx);
+            for _ in 0..6 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                if window.find(TOOLBAR_BRUSH_TRACK_ID).focused() == Some(true) {
+                    break;
+                }
+            }
+            assert_eq!(window.find(TOOLBAR_BRUSH_TRACK_ID).focused(), Some(true));
+            window.press("down", cx);
+            assert_eq!(shell.read(cx).active_sizes(), MosaicSizes::clamped(95, 360));
+            window.press("escape", cx);
+            assert_eq!(
+                window.find(TOOLBAR_OVERFLOW_TRIGGER_ID).focused(),
+                Some(true)
+            );
+            window.press("ctrl-b", cx);
+            assert_eq!(
+                window.find(TOOLBAR_CONTAINER_ID).bounds().size.width,
+                px(900.)
+            );
+            assert!(window.find(TOOLBAR_BRUSH_TRACK_ID).visible());
+            assert_eq!(shell.read(cx).active_tool, MosaicTool::Brush);
+            assert_eq!(shell.read(cx).active_sizes(), MosaicSizes::clamped(95, 360));
+            assert_eq!(window.find(TOOLBAR_BLOCK_TRACK_ID).focused(), Some(true));
+            window.press("ctrl-b", cx);
+            assert!(!shell.read(cx).sidebar.is_collapsed());
+            assert_eq!(
+                window.find(TOOLBAR_CONTAINER_ID).bounds().size.width,
+                px(476.)
+            );
+            window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
+            window.click(crate::toolbar::TOOLBAR_RESET_SIZES_ID, cx);
+            assert_eq!(
+                shell.read(cx).active_sizes(),
+                mosaic_core::mosaic_types::default_mosaic_sizes(80, 64)
+            );
+            shell.update(cx, |s, cx| {
+                s.set_block_size(96, cx);
+                s.set_brush_radius(400, cx);
+            });
+        }
+
+        fn check_tree_roundtrip(vcx: &mut VisualTestContext, shell: &Entity<MosaicShell>) {
+            let children = ["文件夹 sub", "移除 image.png", "展开", "收起", "重置"];
+            wait_for_surface(vcx, &children, &[]);
+            // Hit the root disclosure row, below the fixed header and above
+            // the indented subfolder, and wait for the actual NSH round trip.
+            let root = gpui_kit::point(px(44.), px(32. + 48. + 4. + 16.));
+            vcx.simulate_click(root, Default::default());
+            wait_for_surface(vcx, &["文件夹 folder"], &["文件夹 sub", "移除 image.png"]);
+            assert!(vcx.update(|_, cx| {
+                super::FolderTreeSurfaceState::from_workspace(&shell.read(cx).workspace)
+                    .can_expand_all()
+            }));
+            vcx.simulate_click(root, Default::default());
+            wait_for_surface(vcx, &children, &[]);
+        }
+
+        fn check_batch_only_export(vcx: &mut VisualTestContext, shell: &Entity<MosaicShell>) {
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    let image = s.workspace.documents()[0].id.clone();
+                    s.workspace.select_document(&image);
+                    s.workspace
+                        .document_mut(&image)
+                        .unwrap()
+                        .rotate_quarter_turns(-1);
+                    s.viewport.zoom = mosaic_core::mosaic_types::ZOOM_MIN;
+                    s.set_export_lock(false, None, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(window.find(STATUS_ZOOM_OUT_ID).disabled(), Some(true));
+                assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+                window.click(TOOLBAR_EXPORT_MENU_ID, cx);
+                assert_eq!(
+                    window.find(crate::toolbar::TOOLBAR_SAVE_AS_ID).disabled(),
+                    Some(true)
+                );
+                assert_eq!(
+                    window.find(crate::toolbar::TOOLBAR_EXPORT_ALL_ID).focused(),
+                    Some(true)
+                );
+                window.press("escape", cx);
+                assert_eq!(window.find(TOOLBAR_EXPORT_MENU_ID).focused(), Some(true));
+                assert!(!shell.read(cx).export_in_progress);
+            });
+        }
+
+        // NSH wakes GPUI from its own engine thread.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::base::set_popups_beyond_window(false, cx);
+            Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
+        });
+        for (width, height) in [(900., 600.), (1280., 800.)] {
+            let mut entity = None;
+            let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+                let shell = cx.new(|cx| {
+                    MosaicShell::with_preferences(
+                        "Segoe UI".into(),
+                        vec!["Microsoft YaHei UI".into()],
+                        "Consolas".into(),
+                        "字体测试".into(),
+                        AppSettings::default_for_os,
+                        window,
+                        cx,
+                    )
+                });
+                entity = Some(shell.clone());
+                Root::new(shell, window, cx)
+            });
+            let shell = entity.unwrap();
+            let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+            vcx.simulate_accessibility_activation();
+            wait_for_surface(
+                &mut vcx,
+                &[
+                    "打开文件夹",
+                    "拖入图片、PDF 或文件夹",
+                    "导出到新文件，不覆盖原文件",
+                ],
+                &["打码工具栏", "适应窗口"],
+            );
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find(TOOLBAR_CONTAINER_ID).is_none());
+                assert!(window.try_find(STATUS_ZOOM_FIT_ID).is_none());
+                let long_name = seed_documents(&shell, cx);
+                for index in [0, 1] {
+                    shell.update(cx, |s, cx| {
+                        let id = s.workspace.documents()[index].id.clone();
+                        s.workspace.select_document(&id);
+                        s.viewport = ViewportState::new(8192, 6144);
+                        s.viewport.zoom = 8.;
+                        s.viewport.is_fitted = false;
+                        s.sync_page_nav(window, cx);
+                        s.set_export_lock(
+                            index == 1,
+                            (index == 1).then(|| {
+                                super::format_export_pdf_page_progress(18, 24, 1024, 2456)
+                            }),
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                    // 30px also exercises title icons at an enlarged effective size.
+                    for em in [14., 15., 20., 30.] {
+                        Theme::update(cx, |theme| theme.font_size = px(em));
+                        for sidebar in [0., 240., 420.] {
+                            shell.update(cx, |s, cx| {
+                                if sidebar == 0. {
+                                    s.sidebar.collapse();
+                                } else {
+                                    s.sidebar.restore();
+                                    s.sidebar.set_width(sidebar);
+                                }
+                                cx.notify();
+                            });
+                            window.render_frame(cx);
+                            let pdf = index == 1;
+                            check_title(
+                                &shell,
+                                window,
+                                cx,
+                                sidebar,
+                                em,
+                                pdf.then_some(long_name.as_str()),
+                            );
+                            check_chrome(&shell, window, cx, width, sidebar, em, pdf);
+                        }
+                    }
+                }
+            })
+            .unwrap();
+            check_tree_roundtrip(&mut vcx, &shell);
+            check_batch_only_export(&mut vcx, &shell);
+        }
+    }
 
     fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {
         let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
@@ -3458,7 +3846,7 @@ mod tests {
     }
 
     impl Render for EditingWorkbenchHarness {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = ThemeTokens::light();
             let active_doc = self.workspace.active_document();
             let can_rotate = active_doc.is_some_and(|d| d.can_rotate());
@@ -3532,6 +3920,8 @@ mod tests {
                         })),
                         ..ToolbarCallbacks::default()
                     },
+                    window,
+                    cx,
                 ))
                 .child(div().flex_1().min_h_0().w_full().child(render_viewport(
                     ViewportRenderProps {
@@ -3554,20 +3944,16 @@ mod tests {
                 )))
                 .child(render_status_bar(
                     StatusBarProps {
-                        active_doc_name: active_doc.map(|d| d.display_name.as_str()),
-                        doc_count: self.workspace.len(),
                         display_dimensions: Some(self.viewport.display_dimensions()),
                         zoom: self.viewport.zoom,
                         is_fitted: self.viewport.is_fitted,
                         has_active_doc: true,
-                        os_summary: "Win Build 26100",
-                        motion_summary: "标准动效",
-                        font_probe_summary: "字体: Segoe UI",
                         pdf_page_nav: None,
                         export_progress: None,
                     },
                     &tokens,
                     StatusBarCallbacks::default(),
+                    window,
                 ))
         }
     }
@@ -3666,16 +4052,15 @@ mod tests {
             assert_eq!(harness.read(cx).viewport.display_dimensions(), (64, 32));
             assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
 
-            // Switch to PDF document -> rotation buttons become strictly disabled and inert.
+            // Rotation is image-only and must not take up space on a PDF.
             let pdf_id = harness.read(cx).workspace.documents()[1].id.clone();
             harness.update(cx, |this, cx| {
                 this.workspace.select_document(&pdf_id);
                 cx.notify();
             });
             window.render_frame(cx);
-            assert_eq!(window.find(TOOLBAR_ROTATE_CW_ID).disabled(), Some(true));
-            assert_eq!(window.find(TOOLBAR_ROTATE_CCW_ID).disabled(), Some(true));
-            window.click(TOOLBAR_ROTATE_CW_ID, cx);
+            assert!(window.try_find(TOOLBAR_ROTATE_CW_ID).is_none());
+            assert!(window.try_find(TOOLBAR_ROTATE_CCW_ID).is_none());
             assert_eq!(
                 harness
                     .read(cx)

@@ -494,7 +494,7 @@ mod tests {
     }
 
     impl Render for ShortcutHarness {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = ThemeTokens::light();
             let undo_clicks = self.undo_button_clicks.clone();
             let sidebar_toggle_clicks = self.sidebar_toggle_clicks.clone();
@@ -530,6 +530,8 @@ mod tests {
                     })),
                     ..ToolbarCallbacks::default()
                 },
+                window,
+                cx,
             );
 
             div()
@@ -548,9 +550,14 @@ mod tests {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(render_sidebar_chrome_toggle(false, &tokens, move |_, _| {
-                            sidebar_toggle_clicks.set(sidebar_toggle_clicks.get() + 1);
-                        }))
+                        .child(render_sidebar_chrome_toggle(
+                            false,
+                            &tokens,
+                            Some(15.),
+                            move |_, _| {
+                                sidebar_toggle_clicks.set(sidebar_toggle_clicks.get() + 1);
+                            },
+                        ))
                         .child(div().w(px(200.0)).child(Input::new(&self.text_input))),
                 )
                 .child(toolbar)

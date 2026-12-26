@@ -4582,6 +4582,7 @@ dependencies = [
 name = "mosaic-app"
 version = "0.3.0-alpha.1"
 dependencies = [
+ "async-channel",
  "embed-resource",
  "env_logger",
  "gpui-kit",

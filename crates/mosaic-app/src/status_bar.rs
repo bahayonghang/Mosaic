@@ -1,5 +1,4 @@
-//! `28px` status bar with `tabular-nums` dimensions, truncated document info, optional PDF page
-//! navigation slot, and accessible zoom controls (`#5` AC5).
+//! Full-window status and zoom controls, independent of the Folder Tree.
 
 use std::rc::Rc;
 
@@ -14,7 +13,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use mosaic_core::theme::{META_PX, STATUSBAR_HEIGHT, ThemeTokens};
+use mosaic_core::{
+    mosaic_types::{ZOOM_MAX, ZOOM_MIN},
+    theme::{STATUSBAR_HEIGHT, ThemeTokens},
+};
 
 use crate::theme_bridge::to_gpui_hsla;
 
@@ -27,17 +29,11 @@ pub const STATUS_ZOOM_PERCENT_ID: &str = "status-bar-zoom-percent";
 pub const STATUS_ZOOM_IN_ID: &str = "status-bar-zoom-in";
 pub const STATUS_ZOOM_FIT_ID: &str = "status-bar-zoom-fit";
 
-/// Snapshot of workspace, document, viewport, and host telemetry rendered in the `28px` status bar.
 pub struct StatusBarProps<'a> {
-    pub active_doc_name: Option<&'a str>,
-    pub doc_count: usize,
     pub display_dimensions: Option<(u32, u32)>,
     pub zoom: f32,
     pub is_fitted: bool,
     pub has_active_doc: bool,
-    pub os_summary: &'a str,
-    pub motion_summary: &'a str,
-    pub font_probe_summary: &'a str,
     pub pdf_page_nav: Option<AnyElement>,
     pub export_progress: Option<&'a str>,
 }
@@ -78,29 +74,25 @@ fn finish_status_element(el: Stateful<Div>) -> AnyElement {
     el.into_any_element()
 }
 
-/// Renders Mosaic's `28px` status bar (`DESIGN.md` & `#5` AC5).
+/// Allow progress and page controls to wrap instead of clipping them beside zoom.
 pub fn render_status_bar(
     props: StatusBarProps<'_>,
     tokens: &ThemeTokens,
     callbacks: StatusBarCallbacks,
+    window: &Window,
 ) -> AnyElement {
+    if !props.has_active_doc && props.export_progress.is_none() {
+        return gpui_kit::Empty.into_any_element();
+    }
+    let em = f32::from(window.rem_size());
+    let meta = em - 1.0;
+    let control_height = (em * 1.5 + 4.0).max(28.0);
     let tokens = *tokens;
     let dims_text = format_dimensions(props.display_dimensions);
     let zoom_text = format_zoom_percent(props.zoom, props.has_active_doc);
     let zoom_disabled = !props.has_active_doc;
     let fit_active = props.has_active_doc && props.is_fitted;
     let fit_selected_bg = to_gpui_hsla(tokens.selection.over(tokens.bar_bg.over(tokens.window_bg)));
-
-    let status_summary = match props.active_doc_name {
-        Some(name) => format!(
-            "{name} · 共 {} 个文档 · {}",
-            props.doc_count, props.os_summary
-        ),
-        None => format!(
-            "就绪 · 无打开文档 · {} · {} · {}",
-            props.os_summary, props.motion_summary, props.font_probe_summary
-        ),
-    };
 
     let on_zoom_out = callbacks.on_zoom_out;
     let on_zoom_in = callbacks.on_zoom_in;
@@ -109,10 +101,9 @@ pub fn render_status_bar(
     let left_section = div()
         .flex_1()
         .min_w_0()
-        .h_full()
-        .overflow_hidden()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
         .when_some(dims_text, |this, dims| {
@@ -121,7 +112,7 @@ pub fn render_status_bar(
                     .id(STATUS_DIMENSIONS_ID)
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(META_PX))
+                    .text_size(px(meta))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_hsla(tokens.ink))
                     .child(dims),
@@ -134,40 +125,32 @@ pub fn render_status_bar(
             this.child(finish_status_element(
                 div()
                     .id(STATUS_EXPORT_PROGRESS_ID)
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(META_PX))
+                    .role(Role::Status)
+                    .aria_label(progress.to_owned())
+                    .max_w_full()
+                    .text_size(px(meta))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_hsla(tokens.accent_text))
                     .child(progress.to_owned()),
             ))
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(META_PX))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(to_gpui_hsla(tokens.muted))
-                .child(status_summary),
-        );
+        });
 
     let zoom_controls = div()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(4.0))
         .child(
             Button::new(STATUS_ZOOM_OUT_ID)
                 .ghost()
-                .xsmall()
-                .compact()
+                .with_size(px(20.0))
+                .w(px(28.0))
+                .h(px(control_height))
                 .icon(Icon::new(IconName::Minus).xsmall())
                 .accessibility_label("缩小")
                 .tooltip("缩小")
-                .disabled(zoom_disabled)
+                .disabled(zoom_disabled || props.zoom <= ZOOM_MIN)
                 .text_color(to_gpui_hsla(tokens.ink))
                 .on_click(move |_, window, cx| {
                     if let Some(ref cb) = on_zoom_out {
@@ -178,11 +161,11 @@ pub fn render_status_bar(
         .child(finish_status_element(
             div()
                 .id(STATUS_ZOOM_PERCENT_ID)
-                .w(px(42.0))
+                .min_w(px(meta * 3.0))
                 .flex_shrink_0()
                 .text_center()
                 .whitespace_nowrap()
-                .text_size(px(META_PX))
+                .text_size(px(meta))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(if zoom_disabled {
                     to_gpui_hsla(tokens.muted)
@@ -194,12 +177,13 @@ pub fn render_status_bar(
         .child(
             Button::new(STATUS_ZOOM_IN_ID)
                 .ghost()
-                .xsmall()
-                .compact()
+                .with_size(px(20.0))
+                .w(px(28.0))
+                .h(px(control_height))
                 .icon(Icon::new(IconName::Plus).xsmall())
                 .accessibility_label("放大")
                 .tooltip("放大")
-                .disabled(zoom_disabled)
+                .disabled(zoom_disabled || props.zoom >= ZOOM_MAX)
                 .text_color(to_gpui_hsla(tokens.ink))
                 .on_click(move |_, window, cx| {
                     if let Some(ref cb) = on_zoom_in {
@@ -210,10 +194,13 @@ pub fn render_status_bar(
         .child(
             Button::new(STATUS_ZOOM_FIT_ID)
                 .ghost()
-                .xsmall()
-                .compact()
+                .with_size(px(20.0))
+                .w(px(28.0))
+                .h(px(control_height))
                 .icon(Icon::new(IconName::Maximize).xsmall())
-                .label("适应")
+                .w_auto()
+                .px(px(8.0))
+                .child(crate::toolbar::command::label("适应", em))
                 .accessibility_label("适应窗口")
                 .tooltip("适应窗口")
                 .selected(fit_active)
@@ -239,8 +226,8 @@ pub fn render_status_bar(
             .role(Role::Status)
             .aria_label("状态栏")
             .w_full()
-            .h(px(STATUSBAR_HEIGHT))
-            .px_3()
+            .min_h(px(STATUSBAR_HEIGHT.max(control_height + 4.0)))
+            .px(px(12.0))
             .flex()
             .flex_shrink_0()
             .flex_row()
@@ -250,10 +237,10 @@ pub fn render_status_bar(
             .bg(to_gpui_hsla(tokens.bar_bg))
             .border_t_1()
             .border_color(to_gpui_hsla(tokens.divider))
-            .text_size(px(META_PX))
+            .text_size(px(meta))
             .text_color(to_gpui_hsla(tokens.muted))
             .child(left_section)
-            .child(zoom_controls),
+            .when(props.has_active_doc, |bar| bar.child(zoom_controls)),
     )
 }
 
@@ -305,7 +292,7 @@ mod tests {
     }
 
     impl Render for StatusBarHarness {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = ThemeTokens::light();
             let z_out = self.zoom_out_hits.clone();
             let z_in = self.zoom_in_hits.clone();
@@ -326,17 +313,10 @@ mod tests {
                 .justify_end()
                 .child(render_status_bar(
                     StatusBarProps {
-                        active_doc_name: self.has_active_doc.then_some(
-                            "very_long_confidential_contract_scan_2026_final_v2_reviewed.png",
-                        ),
-                        doc_count: if self.has_active_doc { 4 } else { 0 },
                         display_dimensions: self.has_active_doc.then_some((2400, 1600)),
                         zoom: self.zoom,
                         is_fitted: self.is_fitted,
                         has_active_doc: self.has_active_doc,
-                        os_summary: "Win Build 26100",
-                        motion_summary: "标准动效",
-                        font_probe_summary: "字体: Segoe UI",
                         pdf_page_nav: pdf_nav,
                         export_progress: self.export_progress.as_deref(),
                     },
@@ -346,14 +326,13 @@ mod tests {
                         on_zoom_in: Some(Rc::new(move |_, _| z_in.set(z_in.get() + 1))),
                         on_fit: Some(Rc::new(move |_, _| z_fit.set(z_fit.get() + 1))),
                     },
+                    window,
                 ))
         }
     }
 
     #[gpui_kit::test]
-    fn seam3_status_bar_renders_28px_height_dimensions_zoom_controls_and_pdf_slot(
-        cx: &mut TestAppContext,
-    ) {
+    fn seam3_status_bar_renders_dimensions_zoom_progress_and_pdf_slot(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let zoom_out_hits = Rc::new(Cell::new(0usize));
         let zoom_in_hits = Rc::new(Cell::new(0usize));
@@ -420,12 +399,9 @@ mod tests {
             assert!(window.try_find(STATUS_DIMENSIONS_ID).is_none());
             assert!(window.try_find("test-pdf-page-nav").is_none());
             assert!(window.try_find(STATUS_EXPORT_PROGRESS_ID).is_none());
-            window.click(STATUS_ZOOM_OUT_ID, cx);
-            window.click(STATUS_ZOOM_IN_ID, cx);
-            window.click(STATUS_ZOOM_FIT_ID, cx);
-            assert_eq!(zoom_out_hits.get(), 1);
-            assert_eq!(zoom_in_hits.get(), 1);
-            assert_eq!(fit_hits.get(), 1);
+            assert!(window.try_find(STATUS_ZOOM_OUT_ID).is_none());
+            assert!(window.try_find(STATUS_ZOOM_IN_ID).is_none());
+            assert!(window.try_find(STATUS_ZOOM_FIT_ID).is_none());
         })
         .unwrap();
     }

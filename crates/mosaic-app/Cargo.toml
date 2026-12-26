@@ -16,6 +16,7 @@ mosaic-nsh.workspace = true
 gpui-kit.workspace = true
 nsh-platform-gpui.workspace = true
 nsh-core.workspace = true
+async-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 open.workspace = true

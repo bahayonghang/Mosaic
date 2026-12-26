@@ -30,8 +30,9 @@ pub const SPACE_XL: f32 = 24.0;
 /// Desktop chrome geometry constants (`DESIGN.md` / `desktop-shell-settings.md`).
 pub const TITLEBAR_HEIGHT: f32 = 32.0;
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
-pub const TOOLBAR_HEIGHT: f32 = 40.0;
-pub const STATUSBAR_HEIGHT: f32 = 28.0;
+pub const TOOLBAR_HEIGHT: f32 = 48.0;
+pub const STATUSBAR_HEIGHT: f32 = 32.0;
+pub const SIDEBAR_SPLITTER_WIDTH: f32 = 4.0;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub const MIN_WINDOW_WIDTH: f32 = 900.0;
