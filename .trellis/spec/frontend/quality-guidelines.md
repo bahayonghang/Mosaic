@@ -42,9 +42,9 @@ All checks in `just ci` and `just tree-gpui` must pass before committing.
 
 ## Continuous brush latency
 
-Agreed on 2026-12-26 in [Spec #18](https://github.com/bahayonghang/Mosaic/issues/18). Implementation and native verification are pending.
+Agreed on 2026-12-26 in [Spec #18](https://github.com/bahayonghang/Mosaic/issues/18). The instrumentation-only baseline is not a native performance result.
 
-- [#19](https://github.com/bahayonghang/Mosaic/issues/19) will provide `just bench-brush` and a reproducible instrumented baseline. [#25](https://github.com/bahayonghang/Mosaic/issues/25) requires a human to run that baseline and the candidate on the same Windows machine. Keep captures private and post only sanitized summaries and reproduction details in those issues.
+- [#19](https://github.com/bahayonghang/Mosaic/issues/19) identifies the reproducible instrumented baseline. Follow the [brush benchmark protocol](../../../docs/bench-brush.md) for `just bench-brush headless`, `capture` and `compare`. [#25](https://github.com/bahayonghang/Mosaic/issues/25) requires a human to capture both versions on the same Windows machine. Keep captures private and post only sanitized summaries and reproduction details in those issues.
 - For the [export interleaving check](https://github.com/bahayonghang/Mosaic/issues/20), freeze every target's version and committed edits at request time, before opening a picker or writing the first file. Later edits must remain unexported.
 - On the same 60 Hz Windows host, measure continuous drawing separately at 125 Hz and 500 Hz. Time each coverage-changing input from before UI queuing to the first displayed frame containing its entire stroke prefix. Batching must preserve original timestamps, curves and the final segment. Missing coverage fails.
 - Release P95 must be at most 33.3 ms per run for the 1654 × 2339 canonical PDF at 27% and 100% zoom and a fitted 6000 × 4000 image at all four quarter turns. Use block size 23 and radius 47. Debug P95 must be at most 50 ms for the 27% PDF case. Report the other Debug cases separately.
