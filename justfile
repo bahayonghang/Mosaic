@@ -49,6 +49,8 @@ clippy:
 [group('quality')]
 test: fetch-pdfium
     python -B scripts/test_fetch_pdfium.py
+    python -B scripts/test_bench_brush.py
+    python -B scripts/test_brush_display.py
     cargo test --frozen --workspace
 
 # 提交前全量质量门禁（fmt-check + clippy + test）
@@ -91,6 +93,11 @@ package-msi *args:
 [group('bench')]
 bench-24mp: fetch-pdfium
     cargo test --release -p mosaic-core --test perf_24mp -- --nocapture
+
+# 回放连续画笔：headless、capture 或 compare <基线摘要> <候选摘要>
+[group('bench')]
+bench-brush mode baseline="" candidate="":
+    python -B scripts/bench_brush.py "{{mode}}" {{ if baseline != "" { '"' + baseline + '"' } else { "" } }} {{ if candidate != "" { '"' + candidate + '"' } else { "" } }}
 
 # 校验 gpui-fast 仅存在单一版本实例
 [group('build')]
