@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
+    RenderOnce, Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window,
     component::{
         Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -17,14 +18,19 @@ use mosaic_core::{
     mosaic_types::{ZOOM_MAX, ZOOM_MIN},
     theme::{
         BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, SPACE_MD, SPACE_SM, SPACE_XS,
-        STATUSBAR_HEIGHT, ThemeTokens,
+        STATUSBAR_HEIGHT, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 
-use crate::{theme_bridge::to_gpui_hsla, toolbar::command::HintedButton};
+use crate::{
+    page_nav::REDACTED_BADGE_LABEL,
+    theme_bridge::to_gpui_hsla,
+    toolbar::command::{HintedButton, text_metrics, text_width},
+};
 
 /// Stable element IDs for status bar readouts and zoom controls.
 pub const STATUS_BAR_CONTAINER_ID: &str = "mosaic-status-bar";
+const STATUS_READOUTS_ID: &str = "status-bar-readouts";
 pub const STATUS_DIMENSIONS_ID: &str = "status-bar-dimensions";
 pub const STATUS_EXPORT_PROGRESS_ID: &str = "status-bar-export-progress";
 pub const STATUS_ZOOM_OUT_ID: &str = "status-bar-zoom-out";
@@ -77,6 +83,38 @@ fn finish_status_element(el: Stateful<Div>) -> AnyElement {
     el.into_any_element()
 }
 
+#[derive(IntoElement)]
+struct StatusReadouts {
+    row: Div,
+    nav_index: usize,
+}
+
+impl RenderOnce for StatusReadouts {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state =
+            window.use_keyed_state((STATUS_READOUTS_ID, self.nav_index), cx, |window, cx| {
+                let focus = cx.focus_handle();
+                let scroll = ScrollHandle::new();
+                let reveal = scroll.clone();
+                let subscription = window.on_focus_in(&focus, cx, move |window, _| {
+                    if reveal.max_offset().y > px(0.) {
+                        reveal.scroll_to_item(self.nav_index);
+                        window.refresh();
+                    }
+                });
+                (focus, scroll, subscription)
+            });
+        let (focus, scroll, _) = state.read(cx);
+        finish_status_element(
+            self.row
+                .id(STATUS_READOUTS_ID)
+                .track_focus(focus)
+                .track_scroll(scroll)
+                .overflow_y_scroll(),
+        )
+    }
+}
+
 /// Allow progress and page controls to wrap instead of clipping them beside zoom.
 pub fn render_status_bar(
     props: StatusBarProps<'_>,
@@ -91,7 +129,7 @@ pub fn render_status_bar(
     let meta = em * META_REM;
     let control_height = (em * BODY_LINE_HEIGHT + SPACE_XS).ceil().max(28.0);
     let tokens = *tokens;
-    let dims_text = format_dimensions(props.display_dimensions);
+    let dims_text = format_dimensions(props.display_dimensions).map(SharedString::from);
     let zoom_text = format_zoom_percent(props.zoom, props.has_active_doc);
     let zoom_disabled = !props.has_active_doc;
     let fit_active = props.has_active_doc && props.is_fitted;
@@ -101,9 +139,30 @@ pub fn render_status_bar(
     let on_zoom_in = callbacks.on_zoom_in;
     let on_fit = callbacks.on_fit;
 
+    // Wrap zoom to the right of a new line before a single readout can overlap it.
+    let mut min_width = dims_text.as_ref().map_or(0., |dims| {
+        text_metrics(window, dims.clone(), meta, FontWeight::SEMIBOLD).0
+    });
+    if props.pdf_page_nav.is_some() {
+        min_width = min_width.max(
+            text_width(window, REDACTED_BADGE_LABEL, meta, FontWeight::SEMIBOLD)
+                + 2. * (SPACE_SM + 1.),
+        );
+    }
+    let nav_index = usize::from(dims_text.is_some());
+    // Leave room for the title, commands, one control-height of canvas and a
+    // separate zoom row. Two rows keep the page controls together on focus.
+    let reserved = TITLEBAR_HEIGHT
+        + TOOLBAR_HEIGHT.max(control_height + SPACE_MD)
+        + 2. * control_height
+        + SPACE_SM
+        + 1.;
+    let max_height = (window.viewport_size().height - px(reserved)).max(px(2. * control_height));
     let left_section = div()
         .flex_1()
-        .min_w_0()
+        .min_w(px(min_width))
+        .max_w_full()
+        .max_h(max_height)
         .flex()
         .flex_row()
         .flex_wrap()
@@ -235,8 +294,9 @@ pub fn render_status_bar(
             .flex()
             .flex_shrink_0()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap(px(SPACE_SM))
             .bg(to_gpui_hsla(tokens.bar_bg))
             .border_t_1()
@@ -244,7 +304,10 @@ pub fn render_status_bar(
             .text_size(px(meta))
             .line_height(relative(META_LINE_HEIGHT))
             .text_color(to_gpui_hsla(tokens.muted))
-            .child(left_section)
+            .child(StatusReadouts {
+                row: left_section,
+                nav_index,
+            })
             .when(props.has_active_doc, |bar| bar.child(zoom_controls)),
     )
 }
@@ -264,16 +327,18 @@ mod tests {
     };
     use gpui_kit::{
         AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-        Render, Styled as _, TestAppContext, Window, base::Root, component::Theme, div, px, size,
-        test::TestWindowExt as _,
+        Render, ScrollDelta, Styled as _, TestAppContext, VisualTestContext, Window, base::Root,
+        component::Theme, div, point, px, size, test::TestWindowExt as _,
     };
-    use mosaic_core::theme::{SPACE_MD, STATUSBAR_HEIGHT, ThemeTokens};
+    use mosaic_core::theme::{
+        SPACE_MD, STATUSBAR_HEIGHT, TITLEBAR_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens,
+    };
 
     use super::{
         STATUS_BAR_CONTAINER_ID, STATUS_DIMENSIONS_ID, STATUS_EXPORT_PROGRESS_ID,
-        STATUS_ZOOM_FIT_ID, STATUS_ZOOM_IN_ID, STATUS_ZOOM_OUT_ID, STATUS_ZOOM_PERCENT_ID,
-        StatusBarCallbacks, StatusBarProps, format_dimensions, format_zoom_percent,
-        render_status_bar,
+        STATUS_READOUTS_ID, STATUS_ZOOM_FIT_ID, STATUS_ZOOM_IN_ID, STATUS_ZOOM_OUT_ID,
+        STATUS_ZOOM_PERCENT_ID, StatusBarCallbacks, StatusBarProps, format_dimensions,
+        format_zoom_percent, render_status_bar,
     };
 
     #[test]
@@ -353,12 +418,15 @@ mod tests {
             });
         });
 
-        for (width, page, count) in [
-            (900., 12_345, 23_456),
-            (640., 12_345, 23_456),
-            (900., 2, 12),
+        for (width, height, page, count) in [
+            (400., 540., 12_345, 23_456),
+            (900., 600., 12_345, 23_456),
+            (640., 600., 12_345, 23_456),
+            (900., 600., 2, 12),
+            (640., 360., 12_345, 23_456),
         ] {
-            let window = cx.open_window(size(px(width), px(600.)), |window, cx| {
+            let fit_hits = Rc::new(Cell::new(0));
+            let window = cx.open_window(size(px(width), px(height)), |window, cx| {
                 let nav = cx.new(|cx| {
                     let mut nav = PageNav::new(window, cx);
                     nav.sync_state(page, count, true, ThemeTokens::light(), window, cx);
@@ -369,57 +437,138 @@ mod tests {
                     zoom: 1.25,
                     pdf_nav: Some(nav),
                     export_progress: Some(format_export_pdf_page_progress(2, 5, 12_345, 23_456)),
+                    fit_hits: fit_hits.clone(),
                     ..Default::default()
                 });
                 Root::new(view, window, cx)
             });
-            cx.update_window(window.into(), |_, window, cx| {
+            let mut vcx = VisualTestContext::from_window(window.into(), cx);
+            vcx.update(|window, _| window.activate_window());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
                 window.render_frame(cx);
                 assert_eq!(window.rem_size(), px(45.));
                 let bar = window.find(STATUS_BAR_CONTAINER_ID).bounds();
                 assert_eq!(bar.size.width, px(width));
-                assert!(bar.top() >= px(0.) && bar.bottom() <= px(600.), "{bar:?}");
                 let zoom = window.find(STATUS_ZOOM_OUT_ID).bounds();
                 let fit = window.find(STATUS_ZOOM_FIT_ID).bounds();
                 assert_eq!(fit.right(), bar.right() - px(SPACE_MD));
-                assert!(window.find(STATUS_EXPORT_PROGRESS_ID).bounds().right() <= zoom.left());
+                let readouts = window.find(STATUS_READOUTS_ID).bounds();
+                assert!(
+                    readouts.right() <= zoom.left() || readouts.bottom() <= zoom.top(),
+                    "{width}: {readouts:?} overlaps {zoom:?}"
+                );
+                assert!(
+                    bar.top() >= px(TITLEBAR_HEIGHT + TOOLBAR_HEIGHT) + fit.size.height
+                        && bar.bottom() <= px(height),
+                    "{bar:?}"
+                );
+                assert!(zoom.top() >= bar.top() && zoom.bottom() <= bar.bottom());
                 // The same five-digit numbers occur in PageNav and the export readout.
                 // Check each mounted control by ID, not the first match for its text.
-                let controls = [
-                    STATUS_DIMENSIONS_ID,
-                    PAGE_NAV_PREV_ID,
-                    PAGE_NAV_INPUT_ID,
-                    PAGE_NAV_TOTAL_ID,
-                    PAGE_NAV_NEXT_ID,
-                    PAGE_NAV_REDACTED_BADGE_ID,
-                    STATUS_EXPORT_PROGRESS_ID,
-                    STATUS_ZOOM_OUT_ID,
-                    STATUS_ZOOM_PERCENT_ID,
-                    STATUS_ZOOM_IN_ID,
-                    STATUS_ZOOM_FIT_ID,
-                ]
-                .map(|id| {
-                    let control = window.find(id);
-                    assert!(control.visible(), "{width}: {id} not visible");
-                    (id, control.bounds())
-                });
-                for (i, (id, bounds)) in controls.iter().enumerate() {
-                    assert!(
-                        bounds.left() >= bar.left()
-                            && bounds.right() <= bar.right()
-                            && bounds.top() >= bar.top()
-                            && bounds.bottom() <= bar.bottom(),
-                        "{width}: {id} {bounds:?} outside {bar:?}",
-                    );
-                    for (other, rect) in &controls[..i] {
+                for (area, controls) in [
+                    (
+                        readouts,
+                        &[
+                            STATUS_DIMENSIONS_ID,
+                            PAGE_NAV_PREV_ID,
+                            PAGE_NAV_INPUT_ID,
+                            PAGE_NAV_TOTAL_ID,
+                            PAGE_NAV_NEXT_ID,
+                            PAGE_NAV_REDACTED_BADGE_ID,
+                            STATUS_EXPORT_PROGRESS_ID,
+                        ][..],
+                    ),
+                    (
+                        bar,
+                        &[
+                            STATUS_ZOOM_OUT_ID,
+                            STATUS_ZOOM_PERCENT_ID,
+                            STATUS_ZOOM_IN_ID,
+                            STATUS_ZOOM_FIT_ID,
+                        ][..],
+                    ),
+                ] {
+                    for (i, &id) in controls.iter().enumerate() {
+                        let control = window.find(id);
+                        let bounds = control.bounds();
+                        if bounds.bottom() <= area.bottom() {
+                            assert!(
+                                control.visible() && bounds.top() >= area.top(),
+                                "{width}: {id} not visible"
+                            );
+                        }
                         assert!(
-                            !bounds.intersects(rect),
-                            "{width}: {id} {bounds:?} overlaps {other} {rect:?}",
+                            bounds.left() >= area.left() && bounds.right() <= area.right(),
+                            "{width}: {id} {bounds:?} outside {area:?}"
                         );
+                        for &other in &controls[..i] {
+                            let rect = window.find(other).bounds();
+                            assert!(
+                                !bounds.intersects(&rect),
+                                "{width}: {id} {bounds:?} overlaps {other} {rect:?}"
+                            );
+                        }
                     }
                 }
-            })
-            .unwrap();
+                for id in [PAGE_NAV_REDACTED_BADGE_ID, STATUS_EXPORT_PROGRESS_ID] {
+                    let overflow = window.find(id).bounds().bottom() - readouts.bottom();
+                    if overflow > px(0.) {
+                        window.scroll(
+                            STATUS_READOUTS_ID,
+                            ScrollDelta::Pixels(point(px(0.), -overflow)),
+                            cx,
+                        );
+                        window.render_frame(cx);
+                    }
+                    let end = window.find(id).bounds();
+                    assert!(
+                        end.bottom() <= readouts.bottom() && end.bottom() > readouts.top(),
+                        "{width}: {id} {end:?} vs {readouts:?}"
+                    );
+                    assert_eq!(window.find(STATUS_ZOOM_FIT_ID).bounds(), fit);
+                }
+            });
+            for id in [
+                PAGE_NAV_PREV_ID,
+                PAGE_NAV_NEXT_ID,
+                STATUS_ZOOM_OUT_ID,
+                STATUS_ZOOM_IN_ID,
+                STATUS_ZOOM_FIT_ID,
+            ] {
+                vcx.update(|window, cx| {
+                    for _ in 0..6 {
+                        window.focus_next(cx);
+                        window.render_frame(cx);
+                        if window.find(id).focused() == Some(true) {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        window.find(id).focused(),
+                        Some(true),
+                        "Tab to {id} at {width}"
+                    );
+                });
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let bounds = window.find(id).bounds();
+                    let area = window
+                        .find(if matches!(id, PAGE_NAV_PREV_ID | PAGE_NAV_NEXT_ID) {
+                            STATUS_READOUTS_ID
+                        } else {
+                            STATUS_BAR_CONTAINER_ID
+                        })
+                        .bounds();
+                    assert!(
+                        bounds.top() >= area.top() && bounds.bottom() <= area.bottom(),
+                        "{width}: {id} {bounds:?} vs {area:?}"
+                    );
+                });
+            }
+            vcx.update(|window, cx| window.press("enter", cx));
+            assert_eq!(fit_hits.get(), 1, "keyboard Fit at {width}");
         }
     }
 

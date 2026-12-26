@@ -31,6 +31,7 @@ pub const PAGE_NAV_INPUT_ID: &str = "page-nav-jump-input";
 pub const PAGE_NAV_TOTAL_ID: &str = "page-nav-total";
 pub const PAGE_NAV_NEXT_ID: &str = "page-nav-next";
 pub const PAGE_NAV_REDACTED_BADGE_ID: &str = "page-nav-redacted-badge";
+pub(crate) const REDACTED_BADGE_LABEL: &str = "本页已打码";
 
 /// Callback invoked with a 1-based target page (`1..=page_count`) when navigation occurs.
 pub type PageNavCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -396,7 +397,7 @@ impl Render for PageNav {
                         div()
                             .id(PAGE_NAV_REDACTED_BADGE_ID)
                             .role(Role::Status)
-                            .aria_label("本页已打码")
+                            .aria_label(REDACTED_BADGE_LABEL)
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .px(px(SPACE_SM))
@@ -408,7 +409,7 @@ impl Render for PageNav {
                             .text_size(px(meta))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_hsla(tokens.accent_text))
-                            .child("本页已打码"),
+                            .child(REDACTED_BADGE_LABEL),
                     ))
                 }),
         )
