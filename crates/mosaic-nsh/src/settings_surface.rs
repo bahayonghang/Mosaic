@@ -22,8 +22,20 @@ use crate::ui::{
     ui_text_input,
 };
 
+mod font_picker;
+use font_picker::{FontPicker, SYSTEM_FONT};
+
 /// Host-to-NSH event carrying the authoritative settings snapshot.
 pub const SETTINGS_STATE_EVENT: &str = "settings_state";
+
+/// Local inventory is delivered once on demand, never in ordinary snapshots.
+pub const SETTINGS_FONTS_EVENT: &str = "settings_fonts";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsFonts {
+    pub session_id: u64,
+    pub families: Vec<String>,
+}
 
 /// Enqueued behind input events, never inferred from a possibly stale host snapshot.
 pub const SETTINGS_EXIT_REQUEST_EVENT: &str = "settings_exit_request";
@@ -61,6 +73,7 @@ pub struct SettingsSurfaceState {
     pub backdrop: BackdropPreference,
     pub reduce_transparency: bool,
     pub ui_font_size: u8,
+    pub ui_font_family: Option<String>,
     pub windows_build: Option<u32>,
     #[serde(default)]
     pub material_override_note: Option<String>,
@@ -93,6 +106,7 @@ impl SettingsSurfaceState {
             backdrop: settings.backdrop,
             reduce_transparency: settings.reduce_transparency,
             ui_font_size: settings.ui_font_size,
+            ui_font_family: settings.ui_font_family.clone(),
             windows_build,
             material_override_note,
             effective_material: "尚未检测".to_owned(),
@@ -140,6 +154,8 @@ pub enum SettingsSurfaceAction {
     SetBackdrop { backdrop: BackdropPreference },
     SetReduceTransparency { enabled: bool },
     SetFontSize { size: u8 },
+    RequestFontFamilies,
+    SetFontFamily { family: Option<String> },
     ResetTypography,
     Retry,
     OpenRepository,
@@ -288,7 +304,8 @@ const fn backdrop_label(pref: BackdropPreference) -> &'static str {
     }
 }
 
-fn typography_section(draft: Signal<SettingsDraftState>) -> View {
+fn typography_section(session: SettingsSession) -> View {
+    let draft = session.draft;
     let size = computed(move || draft.with(|state| state.committed.ui_font_size));
     let readout = computed(move || SharedString::from(format!("{} px", size.get())));
     let step = move |delta: i8| {
@@ -334,7 +351,7 @@ fn typography_section(draft: Signal<SettingsDraftState>) -> View {
         ));
     let control = ui_setting_card(
         "界面字号",
-        Some("只调整界面文字，不改变文档缩放。".into()),
+        Some("字体和字号不改变文档缩放。".into()),
         view()
             .flex_row()
             .flex_wrap()
@@ -342,12 +359,17 @@ fn typography_section(draft: Signal<SettingsDraftState>) -> View {
             .items_center()
             .gap(px(SPACE_MD))
             .child(stepper)
+            .child(session.fonts.button(draft))
             .child(ui_button(
                 "恢复默认",
                 UiButtonVariant::Secondary,
                 UiButtonSize::Sm,
                 move || {
-                    draft.update(|s| s.committed.ui_font_size = DEFAULT_UI_FONT_SIZE);
+                    session.fonts.close();
+                    draft.update(|s| {
+                        s.committed.ui_font_size = DEFAULT_UI_FONT_SIZE;
+                        s.committed.ui_font_family = None;
+                    });
                     post_settings_action(draft, SettingsSurfaceAction::ResetTypography);
                 },
             )),
@@ -357,6 +379,7 @@ fn typography_section(draft: Signal<SettingsDraftState>) -> View {
         .flex_col()
         .gap(px(SPACE_MD))
         .child(control)
+        .child(session.fonts.panel(draft, session.composing))
         .child(
             ui_card()
                 .w_full()
@@ -364,7 +387,20 @@ fn typography_section(draft: Signal<SettingsDraftState>) -> View {
                 .gap(px(SPACE_SM))
                 .child(ui_text("预览", UiTextRole::Title))
                 .child(ui_selectable_text("PDF 第 3 页，共 12 页", UiTextRole::Body).w_full())
-                .child(ui_selectable_text("报告_Q2_2026.pdf", UiTextRole::Meta).w_full()),
+                .child(ui_selectable_text("报告_Q2_2026.pdf", UiTextRole::Meta).w_full())
+                .child(
+                    ui_selectable_text(
+                        move || {
+                            draft.with(|s| {
+                                let name =
+                                    s.committed.ui_font_family.as_deref().unwrap_or(SYSTEM_FONT);
+                                SharedString::from(format!("所选字体：{name}"))
+                            })
+                        },
+                        UiTextRole::Meta,
+                    )
+                    .w_full(),
+                ),
         )
 }
 
@@ -439,6 +475,7 @@ fn about_section(draft: Signal<SettingsDraftState>) -> View {
 struct SettingsSession {
     draft: Signal<SettingsDraftState>,
     category: Signal<SettingsCategory>,
+    fonts: FontPicker,
     composing: Signal<bool>,
     exit_queued: Signal<bool>,
     leaving: Signal<Option<SettingsExit>>,
@@ -449,6 +486,7 @@ impl SettingsSession {
         if self.exit_queued.get_untracked() || self.leaving.get_untracked().is_some() {
             return;
         }
+        self.fonts.close();
         if self
             .draft
             .with_untracked(|s| s.changed() || s.save != SuffixSave::Idle)
@@ -550,6 +588,7 @@ pub fn SettingsSurface() -> impl IntoElement {
             SettingsSurfaceState::default(),
         )),
         category: signal(SettingsCategory::Appearance),
+        fonts: FontPicker::new(),
         composing: signal(false),
         exit_queued: signal(false),
         leaving: signal(None),
@@ -566,6 +605,7 @@ pub fn SettingsSurface() -> impl IntoElement {
             let failed = incoming.suffix_write_failed;
             session.draft.update(|s| s.apply_host_state(incoming));
             if opened {
+                session.fonts.close();
                 session.leaving.set(None);
                 session.category.set(SettingsCategory::Appearance);
                 scroller.scroll_to_offset(px(0.0), false);
@@ -580,6 +620,14 @@ pub fn SettingsSurface() -> impl IntoElement {
         }
     });
 
+    on_host_event(SETTINGS_FONTS_EVENT, move |payload| {
+        if let Ok(fonts) = SettingsFonts::deserialize(payload)
+            && session.draft.with_untracked(|s| s.committed.session_id) == fonts.session_id
+        {
+            session.fonts.receive(fonts.families);
+        }
+    });
+
     on_host_event(SETTINGS_EXIT_REQUEST_EVENT, move |payload| {
         let Ok(request) = serde_json::from_value::<SettingsExitRequest>(payload.clone()) else {
             return;
@@ -588,6 +636,10 @@ pub fn SettingsSurface() -> impl IntoElement {
             || session.leaving.get_untracked().is_some()
             || session.exit_queued.get_untracked()
         {
+            return;
+        }
+        // The Host Shell forwards Escape from a focused text field via this event.
+        if request.intent == SettingsExit::Workbench && session.fonts.dismiss() {
             return;
         }
         session.exit_queued.set(true);
@@ -614,7 +666,7 @@ pub fn SettingsSurface() -> impl IntoElement {
             }
             if session.leaving.get_untracked().is_some() {
                 session.continue_editing();
-            } else {
+            } else if !session.fonts.dismiss() {
                 session.request_exit(SettingsExit::Workbench);
             }
         },
@@ -882,6 +934,7 @@ fn settings_page(
             move || category.get() == tab,
             target,
             move || {
+                session.fonts.close();
                 category.set(tab);
                 scroller.scroll_to_offset(px(0.0), false);
             },
@@ -946,7 +999,7 @@ fn settings_page(
                 ))
                 .child(when(
                     move || category.get() == SettingsCategory::Typography,
-                    move || typography_section(draft),
+                    move || typography_section(session),
                 ))
                 .child(when(
                     move || category.get() == SettingsCategory::Export,
@@ -980,8 +1033,9 @@ mod tests {
     };
 
     use super::{
-        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsDraftState, SettingsExit,
-        SettingsMessage, SettingsSurface, SettingsSurfaceAction, SettingsSurfaceState,
+        SETTINGS_ACTION_CHANNEL, SETTINGS_FONTS_EVENT, SETTINGS_STATE_EVENT, SettingsDraftState,
+        SettingsExit, SettingsFonts, SettingsMessage, SettingsSurface, SettingsSurfaceAction,
+        SettingsSurfaceState,
     };
 
     fn mounted(width: f32) -> (Core<ApproxTextEngine>, MountBatch) {
@@ -1131,6 +1185,271 @@ mod tests {
             EventKind::KeyCommand,
             &EventPayload::Value(PayloadValue::Number(binding.into())),
         ));
+    }
+
+    #[test]
+    fn font_picker_opens_only_on_demand_and_escape_restores_its_trigger() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let typography = app.commit().unwrap();
+        assert!(control(&typography, "搜索本机字体").is_none());
+        assert!(posts(&mut app).is_empty());
+        let trigger = control(&typography, "界面字体").expect("choose UI font");
+        press(&mut app, trigger);
+        let picker = app.commit().unwrap();
+        assert!(control(&picker, "搜索本机字体").is_some());
+        assert!(text_contains(&picker, "系统默认"));
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::RequestFontFamilies]
+        );
+        key_while(&mut app, &page, "escape", true);
+        let closed = app.commit().unwrap();
+        assert!(closed.items.iter().any(|item| matches!(item,
+            MountItem::Command { id, command: Command::Focus } if *id == trigger)));
+        key(&mut app, &page, "escape");
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench
+            }]
+        );
+    }
+
+    fn send_fonts(app: &mut Core<ApproxTextEngine>, session_id: u64, families: Vec<String>) {
+        let response = SettingsFonts {
+            session_id,
+            families,
+        };
+        app.host_event(
+            SETTINGS_FONTS_EVENT,
+            &serde_json::to_value(response).unwrap(),
+        );
+    }
+
+    #[test]
+    fn font_picker_filters_locally_and_applies_the_mixed_script_match() {
+        let (mut app, page) = mounted(760.0);
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let typography = app.commit().unwrap();
+        let trigger = control(&typography, "界面字体").unwrap();
+        press(&mut app, trigger);
+        let picker = app.commit().unwrap();
+        let search = control(&picker, "搜索本机字体").unwrap();
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::RequestFontFamilies]
+        );
+        let name = "审阅 Sans Édition";
+        send_fonts(&mut app, 0, vec!["Atlas".into(), name.into()]);
+        let update = app.commit().expect("show installed families");
+        assert!(control(&update, name).is_some());
+        app.component_event(search, EventKind::Focus, &EventPayload::None);
+        let edit = |text: &str, count| EventPayload::Text {
+            text: text.into(),
+            count,
+        };
+        let typo = edit("不存在", 1);
+        app.component_event(search, EventKind::ChangeText, &typo);
+        let empty = app.commit().unwrap();
+        assert!(text_contains(&empty, "没有匹配的字体"));
+        let list = control(&picker, "字体列表").unwrap();
+        assert!(empty.items.iter().any(|item| matches!(item,
+            MountItem::Delete { id } if *id == list)));
+        app.component_event(search, EventKind::SubmitEditing, &typo);
+        assert!(posts(&mut app).is_empty());
+        let query = edit("  阅 sANS é  ", 2);
+        app.component_event(search, EventKind::ChangeText, &query);
+        let filtered = app.commit().unwrap();
+        assert!(control(&filtered, name).is_some());
+        assert!(control(&filtered, "Atlas").is_none());
+
+        let composition =
+            |flag| EventPayload::Map(vec![("composing", nsh_core::PayloadValue::Bool(flag))]);
+        app.component_event(search, EventKind::CompositionChange, &composition(true));
+        app.component_event(search, EventKind::SubmitEditing, &query);
+        key_while(&mut app, &page, "escape", true);
+        assert!(posts(&mut app).is_empty(), "IME must keep the picker open");
+        app.component_event(search, EventKind::CompositionChange, &composition(false));
+        app.component_event(search, EventKind::SubmitEditing, &query);
+        let selected = app.commit().unwrap();
+        assert!(text_contains(&selected, name));
+        assert!(selected.items.iter().any(|item| matches!(item,
+            MountItem::Command { id, command: Command::Focus } if *id == trigger)));
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetFontFamily {
+                family: Some(name.into())
+            }]
+        );
+        press(&mut app, trigger);
+        let reopened = app.commit().unwrap();
+        let system = control(&reopened, "系统默认").unwrap();
+        press(&mut app, system);
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetFontFamily { family: None }]
+        );
+    }
+
+    #[test]
+    fn font_picker_arrows_reach_beyond_the_initial_view_and_keep_search_focused() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let typography = app.commit().unwrap();
+        let trigger = control(&typography, "界面字体").unwrap();
+        press(&mut app, trigger);
+        let picker = app.commit().unwrap();
+        let search = control(&picker, "搜索本机字体").unwrap();
+        let system = control(&picker, "系统默认").unwrap();
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::RequestFontFamilies]
+        );
+        let mut names: Vec<_> = (0..400).map(|n| format!("示例 {n}")).collect();
+        let last = format!("{}终", "Example中文".repeat(12));
+        names.push(last.clone());
+        send_fonts(&mut app, 0, names);
+        let loaded = app.commit().unwrap();
+        assert!(control(&loaded, &last).is_none(), "only mount nearby rows");
+
+        app.component_event(search, EventKind::Focus, &EventPayload::None);
+        let focus = app.commit().unwrap();
+        key_while(&mut app, &focus, "down", true);
+        let first = app.commit().unwrap();
+        assert!(first.items.iter().any(|item| matches!(item,
+            MountItem::ViewProps { id, props } if *id == search
+                && props.accessibility.active_descendant == Some(system))));
+        key_while(&mut app, &focus, "up", true);
+        let mut visible = app.commit().unwrap();
+        let list = control(&picker, "字体列表").unwrap();
+        let mut applied = 0;
+        for item in first.items.iter().chain(&visible.items) {
+            if let MountItem::Command {
+                id,
+                command: Command::ScrollTo { x, y, .. },
+            } = item
+                && *id == list
+            {
+                applied += 1;
+                app.set_scroll_offset(list, nsh_core::Point::new(*x, *y), applied);
+            }
+        }
+        if let Some(ack) = app.commit() {
+            visible.items.extend(ack.items);
+        }
+        let final_row = control(&visible, &last).expect("scroll the last row into the viewport");
+        assert!(visible.items.iter().any(|item| matches!(item,
+            MountItem::ViewProps { id, props } if *id == search
+                && props.accessibility.active_descendant == Some(final_row))));
+        app.component_event(
+            search,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "".into(),
+                count: 0,
+            },
+        );
+        let selected = app.commit().unwrap();
+        assert!(text_contains(&selected, &last));
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetFontFamily { family: Some(last) }]
+        );
+        press(&mut app, control(&typography, "恢复默认").unwrap());
+        assert!(text_contains(&app.commit().unwrap(), "系统默认"));
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::ResetTypography]);
+    }
+
+    #[test]
+    fn font_picker_rejects_stale_replies_and_preserves_the_draft_through_window_close() {
+        use super::{SETTINGS_EXIT_REQUEST_EVENT, SettingsExitRequest};
+
+        let (mut app, page) = mounted(900.0);
+        let state = SettingsSurfaceState {
+            session_id: 7,
+            ui_font_family: Some("已移除".into()),
+            ..Default::default()
+        };
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+        app.commit();
+        press(&mut app, control(&page, "导出").unwrap());
+        let input = control(&app.commit().unwrap(), "导出文件名后缀").unwrap();
+        let raw = "  _未完成?  ";
+        app.component_event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: raw.into(),
+                count: 1,
+            },
+        );
+        app.commit();
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let typography = app.commit().unwrap();
+        let trigger = control(&typography, "界面字体").unwrap();
+        press(&mut app, trigger);
+        let picker = app.commit().unwrap();
+        let search = control(&picker, "搜索本机字体").unwrap();
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::RequestFontFamilies]
+        );
+        send_fonts(&mut app, 6, vec!["上次的字体".into()]);
+        assert!(
+            app.commit()
+                .is_none_or(|b| !text_contains(&b, "上次的字体"))
+        );
+        send_fonts(&mut app, 7, Vec::new());
+        assert!(text_contains(
+            &app.commit().unwrap(),
+            "未找到可用的本机字体"
+        ));
+        app.component_event(search, EventKind::Focus, &EventPayload::None);
+        let edit = EventPayload::Text {
+            text: "仅搜索".into(),
+            count: 1,
+        };
+        app.component_event(search, EventKind::ChangeText, &edit);
+        app.commit();
+        let mut refreshed = state;
+        refreshed.ui_font_size = 20;
+        refreshed.write_failed = true;
+        app.host_event(
+            SETTINGS_STATE_EVENT,
+            &serde_json::to_value(refreshed).unwrap(),
+        );
+        app.commit();
+        app.component_event(search, EventKind::SubmitEditing, &edit);
+        let exit = |intent| {
+            serde_json::to_value(SettingsExitRequest {
+                session_id: 7,
+                intent,
+            })
+            .unwrap()
+        };
+        app.host_event(SETTINGS_EXIT_REQUEST_EVENT, &exit(SettingsExit::Workbench));
+        let back = app.commit().unwrap();
+        assert!(back.items.iter().any(|item| matches!(item,
+            MountItem::Command { id, command: Command::Focus } if *id == trigger)));
+        assert!(posts(&mut app).is_empty());
+        press(&mut app, trigger);
+        let reopened = app.commit().unwrap();
+        assert!(control(&reopened, "系统默认").is_some());
+        app.host_event(SETTINGS_EXIT_REQUEST_EVENT, &exit(SettingsExit::Window));
+        app.run_component_tasks();
+        assert!(app.wants_frame());
+        app.run_frame(nsh_core::time::now());
+        app.run_component_tasks();
+        let prompt = app
+            .commit()
+            .expect("changing font must not bypass the suffix guard");
+        press(&mut app, control(&prompt, "继续编辑").unwrap());
+        let resumed = app.commit().unwrap();
+        assert!(resumed.items.iter().any(|item| matches!(item,
+            MountItem::InputValue { text, .. } if text == raw)));
+        assert!(text_contains(&resumed, "保留字符"));
+        assert!(posts(&mut app).is_empty());
     }
 
     #[test]

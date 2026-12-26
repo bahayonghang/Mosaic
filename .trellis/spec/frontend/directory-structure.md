@@ -25,6 +25,7 @@ crates/mosaic-app/
   Cargo.toml                 depends on mosaic-core, mosaic-nsh, gpui-kit (gpui-fast), nsh-platform-gpui, rfd, open, log
   src/
     main.rs                  entry point, DirectWrite font probing, window clamping, MosaicRootPlugin registration
+    fonts.rs                 local family inventory, resolution and About diagnostics
     shell.rs                 MosaicShell top-level view: AppView hosting, HostChannel bridge, doc sessions, export/close guard
     root_plugin.rs           MosaicRootPlugin: CJK FontFallbacks, global tnum, line-height, transparent_black vs window_bg
     theme_bridge.rs          sole Hsla projection from mosaic_core::theme::ThemeTokens to GPUI Kit and NSH Theme

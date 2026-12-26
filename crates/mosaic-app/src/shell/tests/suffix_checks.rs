@@ -24,6 +24,20 @@ fn replace(vcx: &mut VisualTestContext, text: &str) {
     });
 }
 
+// Start on Increase and leave focus on the family trigger.
+pub(super) fn choose_font(vcx: &mut VisualTestContext, query: &str, family: &str) {
+    keys(vcx, &["tab", "enter"]);
+    wait_for_surface(vcx, &["搜索本机字体", "Arial", "Consolas"], &[]);
+    replace(vcx, query);
+    wait_for_surface(vcx, &[query, family], &["没有匹配的字体"]);
+    keys(vcx, &["down", "enter"]);
+    wait_for_surface(
+        vcx,
+        &[&format!("所选字体：{family}"), "界面字体"],
+        &["搜索本机字体"],
+    );
+}
+
 #[track_caller]
 fn wait_for_prompt(vcx: &mut VisualTestContext) {
     wait_for_surface(
@@ -254,10 +268,15 @@ pub(super) fn typography_and_export(cx: &mut TestAppContext) {
     keys(&mut vcx, &["down"]);
     wait_for_surface(&mut vcx, &["15 px"], &[]);
     keys(&mut vcx, &["tab", "tab"]);
+    choose_font(&mut vcx, "aRi", "Arial");
+    keys(&mut vcx, &["shift-tab"]);
     for size in 16..=20 {
         keys(&mut vcx, &["enter"]);
         wait_for_surface(&mut vcx, &[&format!("{size} px")], &["重试"]);
     }
+    let saved = load_settings_from(&dir.path().join("settings.json"), None);
+    assert_eq!(saved.ui_font_family.as_deref(), Some("Arial"));
+    assert_eq!(saved.ui_font_size, 20);
     keys(&mut vcx, &["escape"]);
     wait_for_surface(&mut vcx, &["证书.png"], &["返回工作台"]);
     assert_eq!(cx.update(transform), original);
@@ -269,7 +288,7 @@ pub(super) fn typography_and_export(cx: &mut TestAppContext) {
 pub(super) fn typography_retry(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
-    fs::write(&path, r#"{"export_suffix":"_已保存"}"#).unwrap();
+    fs::write(&path, r#"{"export_suffix":"_已保存","theme":"dark"}"#).unwrap();
     let (_, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
     for (draft, preview, invalid) in [
         ("  _隐A/9  ", "证书_隐A/9.jpg", true),
@@ -286,21 +305,66 @@ pub(super) fn typography_retry(cx: &mut TestAppContext) {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         keys(&mut vcx, &["tab", "tab", "enter"]);
-        wait_for_surface(&mut vcx, &["16 px", "未能保存到本机", "重试"], &[]);
+        wait_for_surface(
+            &mut vcx,
+            &["16 px", "所选字体：系统默认", "未能保存到本机", "重试"],
+            &["所选字体：Arial"],
+        );
         vcx.update(|window, _| {
             assert_eq!(window.rem_size(), gpui_kit::px(16. * query_text_scale()));
         });
+        keys(&mut vcx, &["tab", "enter"]);
+        wait_for_surface(&mut vcx, &["搜索本机字体", "字体列表", "Arial"], &[]);
+        replace(&mut vcx, "不存在");
+        // GPUI retains the last screen-reader announcement even after the
+        // option is gone. Check the result list, not an isolated name.
+        wait_for_surface(
+            &mut vcx,
+            &["没有匹配的字体", "所选字体：系统默认"],
+            &["字体列表"],
+        );
+        keys(&mut vcx, &["escape"]);
+        wait_for_surface(
+            &mut vcx,
+            &["界面字体", "16 px", "重试"],
+            &["搜索本机字体", "放弃更改"],
+        );
+        keys(&mut vcx, &["shift-tab"]);
+        choose_font(&mut vcx, "aRi", "Arial");
+        keys(
+            &mut vcx,
+            &["shift-tab", "shift-tab", "shift-tab", "shift-tab"],
+        );
+        wait_for_surface(&mut vcx, &["16 px", "Arial", "重试"], &[]);
+        keys(&mut vcx, &["down"]);
+        wait_for_surface(&mut vcx, &[preview, "重试"], &["16 px"]);
+        keys(&mut vcx, &["down"]);
+        wait_for_surface(
+            &mut vcx,
+            &["首选：Arial", "实际：Arial", "回退", "重试"],
+            &[preview, "16 px"],
+        );
+        keys(&mut vcx, &["up", "up"]);
+        wait_for_surface(&mut vcx, &["16 px", "Arial", "重试"], &["实际：Arial"]);
         fs::remove_dir(&path).unwrap();
-        keys(&mut vcx, &["shift-tab", "shift-tab", "enter"]);
+        keys(&mut vcx, &["tab", "enter"]);
         wait_for_surface(&mut vcx, &["16 px"], &["重试", "未能保存到本机"]);
         let retried = load_settings_from(&path, None);
         assert_eq!(retried.ui_font_size, 16);
+        assert_eq!(retried.ui_font_family.as_deref(), Some("Arial"));
         assert_eq!(retried.export_suffix, "_已保存");
 
         // Retry unmounts on success; the last tab stop is typography Reset.
         keys(&mut vcx, &["shift-tab", "enter"]);
-        wait_for_surface(&mut vcx, &["15 px"], &["重试"]);
-        keys(&mut vcx, &["shift-tab", "shift-tab", "shift-tab"]);
+        wait_for_surface(
+            &mut vcx,
+            &["15 px", "所选字体：系统默认"],
+            &["重试", "所选字体：Arial"],
+        );
+        keys(
+            &mut vcx,
+            &["shift-tab", "shift-tab", "shift-tab", "shift-tab"],
+        );
         wait_for_surface(&mut vcx, &["15 px"], &[]);
         keys(&mut vcx, &["down"]);
         if invalid {
@@ -310,6 +374,8 @@ pub(super) fn typography_retry(cx: &mut TestAppContext) {
         }
         let reset = load_settings_from(&path, None);
         assert_eq!(reset.ui_font_size, 15);
+        assert_eq!(reset.ui_font_family, None);
+        assert_eq!(reset.theme, ThemeMode::Dark);
         assert_eq!(reset.export_suffix, "_已保存");
         keys(&mut vcx, &["escape"]);
         wait_for_prompt(&mut vcx);

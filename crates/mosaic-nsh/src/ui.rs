@@ -162,7 +162,7 @@ fn styled_button_core<F>(
     state: UiControlState,
     glyph: Option<&'static str>,
     on_press: F,
-) -> impl IntoElement
+) -> nsh_base::ButtonElement
 where
     F: Fn() + 'static,
 {
@@ -232,10 +232,86 @@ where
             s.bg(move || theme().sidebar_accent)
                 .border_color(move || theme().ring)
         })
-        .into_element()
     } else {
-        base.into_element()
+        base
     }
+}
+
+/// An inline disclosure returns keyboard focus to its button when dismissed.
+pub fn ui_disclosure(
+    label: &'static str,
+    target: ElementRef,
+    expanded: Signal<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    styled_button_core(
+        label.into(),
+        UiButtonVariant::Secondary,
+        UiButtonSize::Sm,
+        false,
+        UiControlState::default(),
+        None,
+        on_press,
+    )
+    .element_ref(&target)
+    .expanded(move || Some(expanded.get()))
+    .gap(px(SPACE_SM))
+    .child(dynamic(move || {
+        line_icon(if expanded.get() {
+            "M5 12L10 7L15 12"
+        } else {
+            "M5 8L10 13L15 8"
+        })
+        .text_color(move || theme().secondary_foreground)
+    }))
+}
+
+/// Keyboard highlight follows the search field, independently of the saved choice.
+pub fn ui_list_option(
+    label: Memo<SharedString>,
+    selected: Memo<bool>,
+    highlighted: Memo<bool>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    view()
+        .w_full()
+        .role(AccessibilityRole::Option)
+        .label(move || label.get())
+        .focusable(false)
+        .accessibility_state(move || AccessibilityState {
+            selected: selected.get(),
+            ..Default::default()
+        })
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .min_h(|| row_height(36.0))
+        .px(px(SPACE_SM))
+        .gap(px(SPACE_SM))
+        .rounded(px(RADIUS_CONTROL))
+        .border_2()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .style_when(
+            move || selected.get(),
+            |s| s.bg(move || theme().sidebar_accent),
+        )
+        .hover(|s| s.bg(move || theme().accent))
+        .style_when(
+            move || highlighted.get(),
+            |s| s.border_color(move || theme().ring),
+        )
+        .child(line_icon("M3 10L8 15L17 5").text_color(move || {
+            if selected.get() {
+                theme().foreground
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        }))
+        .child(
+            ui_text(move || label.get(), UiTextRole::Body)
+                .flex_1()
+                .min_w(px(0.0)),
+        )
 }
 
 /// App-owned narrow button wrapping `nsh_base::button()` with explicit semantic `variant`, `size`,
@@ -490,6 +566,10 @@ fn rail_icon(icon: UiRailIcon) -> CanvasView {
         UiRailIcon::Export => "M10 2V13M6 9L10 13L14 9M3 13V17H17V13",
         UiRailIcon::About => "M10 2A8 8 0 1 0 10 18A8 8 0 1 0 10 2M10 9V14M10 6V6.5",
     };
+    line_icon(path)
+}
+
+fn line_icon(path: &'static str) -> CanvasView {
     canvas(
         Painter::new()
             .stroke_style_from_view(nsh_core::SvgPaint::CurrentColor)

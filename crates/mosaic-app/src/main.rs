@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod export_actions;
+mod fonts;
 mod import_actions;
 mod overlay_guard;
 mod page_nav;
@@ -18,8 +19,8 @@ mod toolbar;
 mod viewport;
 
 use gpui_kit::{
-    AppContext as _, Bounds, Font, Pixels, Size, TaskExt as _, TextSystem, TitlebarOptions,
-    WindowBounds, WindowOptions,
+    AppContext as _, Bounds, Font, Pixels, SharedString, Size, TaskExt as _, TextSystem,
+    TitlebarOptions, WindowBounds, WindowOptions,
     base::{LayoutDirection, Root},
     px, size,
 };
@@ -34,7 +35,8 @@ use mosaic_core::{
 };
 
 use crate::{
-    root_plugin::{ActiveMaterialGlobal, MosaicRootPlugin},
+    fonts::UiFonts,
+    root_plugin::MosaicRootPlugin,
     shell::{MosaicShell, to_gpui_background_appearance},
 };
 
@@ -69,43 +71,36 @@ fn clamp_size_to_visible(
     }
 }
 
-/// Verifies whether a single font family resolves directly via DirectWrite (`resolve_font` +
-/// `get_font_for_id`, `gpui-windows.md` §5) rather than silently substituting an unrelated fallback.
-fn is_font_directly_installed(candidate: &str, text_system: &TextSystem) -> bool {
-    let query = Font {
-        family: candidate.to_owned().into(),
+/// GPUI returns a fallback ID for unavailable faces. Read back the direct family
+/// so diagnostics and both engines start from the same installed name.
+fn resolved_family(candidate: &'static str, text_system: &TextSystem) -> SharedString {
+    let id = text_system.resolve_font(&Font {
+        family: candidate.into(),
         ..Font::default()
-    };
-    let font_id = text_system.resolve_font(&query);
-    text_system
-        .get_font_for_id(font_id)
-        .is_some_and(|resolved| resolved.family.eq_ignore_ascii_case(candidate))
+    });
+    text_system.get_font_for_id(id).unwrap_or_default().family
 }
 
-fn probe_installed_font(candidates: &[&str], text_system: &TextSystem) -> (String, bool) {
+fn probe_installed_font(candidates: &[&'static str], text_system: &TextSystem) -> String {
+    let mut family = Font::default().family;
     for &candidate in candidates {
-        if is_font_directly_installed(candidate, text_system) {
-            return (candidate.to_owned(), true);
+        family = resolved_family(candidate, text_system);
+        if family.eq_ignore_ascii_case(candidate) {
+            break;
         }
     }
-    let fallback = candidates.first().copied().unwrap_or("Segoe UI").to_owned();
-    (fallback, false)
+    family.to_string()
 }
 
 /// Filters `CJK_FONT_FALLBACKS` against DirectWrite installation checks while preserving
 /// Simplified Chinese (`Microsoft YaHei UI`) priority before Japanese/Korean fallbacks.
-fn probe_cjk_fallbacks(candidates: &[&str], text_system: &TextSystem) -> (Vec<String>, bool) {
-    let verified: Vec<String> = candidates
+fn probe_cjk_fallbacks(text_system: &TextSystem) -> Vec<String> {
+    CJK_FONT_FALLBACKS
         .iter()
         .copied()
-        .filter(|candidate| is_font_directly_installed(candidate, text_system))
+        .filter(|name| resolved_family(name, text_system).eq_ignore_ascii_case(name))
         .map(str::to_owned)
-        .collect();
-    if verified.is_empty() {
-        (candidates.iter().map(|s| (*s).to_owned()).collect(), false)
-    } else {
-        (verified, true)
-    }
+        .collect()
 }
 
 fn main() {
@@ -123,25 +118,11 @@ fn main() {
             LayoutDirection::Ltr.set_global(cx);
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
 
-            let (ui_font, ui_direct) = probe_installed_font(UI_FONT_CANDIDATES, cx.text_system());
-            let (cjk_fallbacks, cjk_direct) =
-                probe_cjk_fallbacks(CJK_FONT_FALLBACKS, cx.text_system());
-            let (mono_font, mono_direct) =
-                probe_installed_font(MONO_FONT_CANDIDATES, cx.text_system());
-            let primary_cjk = cjk_fallbacks
-                .first()
-                .map(String::as_str)
-                .unwrap_or("Microsoft YaHei UI");
-            let font_probe_summary = format!(
-                "字体: {} ({}) + {} ({}) / {} ({})",
-                ui_font,
-                if ui_direct { "DirectWrite" } else { "回退" },
-                primary_cjk,
-                if cjk_direct { "DirectWrite" } else { "回退" },
-                mono_font,
-                if mono_direct { "DirectWrite" } else { "回退" },
+            let fonts = UiFonts::new(
+                probe_installed_font(UI_FONT_CANDIDATES, cx.text_system()),
+                probe_cjk_fallbacks(cx.text_system()),
+                probe_installed_font(MONO_FONT_CANDIDATES, cx.text_system()),
             );
-            log::info!("{font_probe_summary}");
 
             // Seed OS capability + persisted settings + R1 material state before first frame
             let initial_os = query_os_capabilities(false);
@@ -153,10 +134,6 @@ fn main() {
                 in_app_reduce_transparency: initial_settings.reduce_transparency,
                 runtime_backdrop_error: None,
                 os: initial_os,
-            });
-            cx.set_global(ActiveMaterialGlobal {
-                resolved: initial_resolved.clone(),
-                cjk_fallbacks: cjk_fallbacks.clone(),
             });
 
             let visible_bounds = cx.primary_display().map(|d| d.visible_bounds());
@@ -179,16 +156,7 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    MosaicShell::new(
-                        ui_font,
-                        cjk_fallbacks,
-                        mono_font,
-                        font_probe_summary,
-                        window,
-                        cx,
-                    )
-                })
+                cx.new(|cx| MosaicShell::new(fonts, initial_settings, window, cx))
             })
             .detach_and_log_err(cx);
 

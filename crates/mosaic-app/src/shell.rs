@@ -35,7 +35,7 @@ use mosaic_core::{
     },
     settings::{
         AppSettings, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, SettingsStore,
-        load_settings, validate_and_normalize_export_suffix,
+        validate_and_normalize_export_suffix,
     },
     theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_LINE_HEIGHT, TITLE_REM},
     windows_os::{
@@ -59,8 +59,8 @@ use mosaic_nsh::{
     },
     settings_surface::{
         MOSAIC_REPOSITORY_URL, SETTINGS_ACTION_CHANNEL, SETTINGS_EXIT_REQUEST_EVENT,
-        SETTINGS_STATE_EVENT, SettingsExit, SettingsExitRequest, SettingsMessage,
-        SettingsSurfaceAction, SettingsSurfaceState,
+        SETTINGS_FONTS_EVENT, SETTINGS_STATE_EVENT, SettingsExit, SettingsExitRequest,
+        SettingsFonts, SettingsMessage, SettingsSurfaceAction, SettingsSurfaceState,
     },
 };
 use nsh_core::access::Capabilities as NshCapabilities;
@@ -72,6 +72,7 @@ use crate::{
         format_export_progress, pick_save_as_image_path, pick_save_as_pdf_path, render_shell_toast,
         reveal_in_explorer,
     },
+    fonts::UiFonts,
     import_actions::{
         ImportToast, accept_drop_paths, can_accept_external_paths, pick_image_files,
         pick_import_folder, render_drop_overlay_banner, spawn_import_scan,
@@ -595,10 +596,8 @@ pub struct MosaicShell {
     material: MaterialInput,
     resolved: ResolvedMaterial,
     last_backdrop: Option<EffectiveBackdrop>,
-    ui_font: String,
-    cjk_fallbacks: Vec<String>,
-    mono_font: String,
-    font_probe_summary: String,
+    fonts: UiFonts,
+    waiting_font_session: Option<u64>,
     workspace: Workspace,
     doc_sessions: HashMap<String, DocLoadState>,
     active_tool: MosaicTool,
@@ -640,30 +639,8 @@ impl Focusable for MosaicShell {
 
 impl MosaicShell {
     pub fn new(
-        ui_font: String,
-        cjk_fallbacks: Vec<String>,
-        mono_font: String,
-        font_probe_summary: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_preferences(
-            ui_font,
-            cjk_fallbacks,
-            mono_font,
-            font_probe_summary,
-            load_settings,
-            window,
-            cx,
-        )
-    }
-
-    fn with_preferences(
-        ui_font: String,
-        cjk_fallbacks: Vec<String>,
-        mono_font: String,
-        font_probe_summary: String,
-        preferences: impl FnOnce(Option<u32>) -> AppSettings,
+        mut fonts: UiFonts,
+        settings: AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -688,7 +665,7 @@ impl MosaicShell {
         };
         let system_dark = is_window_appearance_dark(window.appearance());
         let os = query_os_capabilities(system_dark);
-        let settings = preferences(os.windows_build);
+        fonts.select(settings.ui_font_family.as_deref(), cx.text_system());
 
         let material = MaterialInput {
             theme: settings.theme,
@@ -855,10 +832,8 @@ impl MosaicShell {
             material,
             resolved: initial_resolved,
             last_backdrop: None,
-            ui_font,
-            cjk_fallbacks,
-            mono_font,
-            font_probe_summary,
+            fonts,
+            waiting_font_session: None,
             workspace: Workspace::new(),
             doc_sessions: HashMap::new(),
             active_tool: MosaicTool::Rect,
@@ -2186,9 +2161,7 @@ impl MosaicShell {
             EffectiveBackdrop::Opaque => "纯色",
         }
         .to_owned();
-        snapshot
-            .font_diagnostics
-            .clone_from(&self.font_probe_summary);
+        snapshot.font_diagnostics = self.fonts.diagnostics().to_owned();
         snapshot.session_id = self.settings_session_id;
         snapshot.write_failed = self.write_failed;
         snapshot.suffix_write_failed = self.suffix_write_failed;
@@ -2411,9 +2384,23 @@ impl MosaicShell {
                         self.apply_live_settings(window, cx);
                     }
                 }
+                SettingsSurfaceAction::RequestFontFamilies => {
+                    self.request_font_families(window, cx);
+                }
+                SettingsSurfaceAction::SetFontFamily { family } => {
+                    if let Some(name) = &family
+                        && !self
+                            .fonts
+                            .cached_families()
+                            .is_some_and(|names| names.contains(name))
+                    {
+                        return;
+                    }
+                    self.set_font_family(family, window, cx);
+                }
                 SettingsSurfaceAction::ResetTypography => {
                     self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE;
-                    self.apply_live_settings(window, cx);
+                    self.set_font_family(None, window, cx);
                 }
                 SettingsSurfaceAction::Retry => self.persist_settings(cx),
                 SettingsSurfaceAction::OpenRepository => cx.open_url(MOSAIC_REPOSITORY_URL),
@@ -2464,6 +2451,62 @@ impl MosaicShell {
                 cx.notify();
             }
         }
+    }
+
+    fn request_font_families(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(families) = self.fonts.cached_families() {
+            self.send_font_families(families, cx);
+            return;
+        }
+        // A new Settings session can open before the first scan finishes.
+        // Share that scan, but only answer the latest session that requested it.
+        if self
+            .waiting_font_session
+            .replace(self.settings_session_id)
+            .is_some()
+        {
+            return;
+        }
+        let text = cx.text_system().clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { UiFonts::installed(&text) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let families = task.await;
+            let _ = weak.update_in(cx, |shell, _, cx| {
+                if shell.waiting_font_session.take() == Some(shell.settings_session_id)
+                    && shell.overlay_guard.stack().contains_settings()
+                {
+                    shell.send_font_families(&families, cx);
+                }
+                shell.fonts.set_families(families);
+            });
+        })
+        .detach();
+    }
+
+    fn send_font_families(&self, families: &[String], cx: &gpui_kit::App) {
+        let reply = SettingsFonts {
+            session_id: self.settings_session_id,
+            families: families.to_vec(),
+        };
+        let payload = serde_json::to_value(reply).expect("serializable font families");
+        let _ = self
+            .settings_view
+            .read(cx)
+            .host()
+            .send(SETTINGS_FONTS_EVENT, payload);
+    }
+
+    fn set_font_family(
+        &mut self,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fonts.select(family.as_deref(), cx.text_system());
+        self.settings.ui_font_family = family;
+        self.apply_live_settings(window, cx);
     }
 
     fn handle_key_down(
@@ -2622,13 +2665,9 @@ impl MosaicShell {
         }
 
         self.last_backdrop = Some(resolved.backdrop);
-        self.resolved = resolved.clone();
+        self.resolved = resolved;
 
         cx.set_reduce_motion(self.material.os.reduce_motion);
-        cx.set_global(ActiveMaterialGlobal {
-            resolved: resolved.clone(),
-            cjk_fallbacks: self.cjk_fallbacks.clone(),
-        });
         self.sync_typography(query_text_scale(), window, cx);
     }
 
@@ -2637,14 +2676,14 @@ impl MosaicShell {
     fn sync_typography(&self, os_scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let resolved = &self.resolved;
         let effective_body = f32::from(self.settings.ui_font_size) * os_scale;
-        apply_to_gpui_theme(resolved, &self.ui_font, &self.mono_font, effective_body, cx);
+        let fonts = &self.fonts;
+        cx.set_global(ActiveMaterialGlobal {
+            resolved: resolved.clone(),
+            fallbacks: gpui_kit::FontFallbacks::from_fonts(fonts.fallbacks().to_vec()),
+        });
+        apply_to_gpui_theme(resolved, fonts.ui(), fonts.mono(), effective_body, cx);
 
-        let nsh_theme = to_nsh_theme(
-            resolved.tokens,
-            &self.ui_font,
-            &self.cjk_fallbacks,
-            &self.mono_font,
-        );
+        let nsh_theme = to_nsh_theme(resolved.tokens, fonts.ui(), fonts.fallbacks(), fonts.mono());
         let nsh_appearance = to_nsh_appearance(resolved.appearance);
         for surface in [
             &self.empty_state_view,
@@ -3283,10 +3322,15 @@ mod tests {
             {
                 return;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "expected {expected:?}, not {absent:?}"
-            );
+            if std::time::Instant::now() >= deadline {
+                let missing: Vec<_> = expected
+                    .iter()
+                    .filter(|text| !tree.contains(**text))
+                    .collect();
+                let unexpected: Vec<_> =
+                    absent.iter().filter(|text| tree.contains(**text)).collect();
+                panic!("missing {missing:?}, unexpected {unexpected:?}");
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -3303,15 +3347,14 @@ mod tests {
         let mut entity = None;
         let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
             let shell = cx.new(|cx| {
-                let mut shell = super::MosaicShell::with_preferences(
+                let fonts = super::UiFonts::new(
                     "Segoe UI".into(),
                     vec!["Microsoft YaHei UI".into()],
                     "Consolas".into(),
-                    "字体测试".into(),
-                    |build| mosaic_core::settings::load_settings_from(&path, build),
-                    window,
-                    cx,
                 );
+                let build = super::query_os_capabilities(false).windows_build;
+                let settings = mosaic_core::settings::load_settings_from(&path, build);
+                let mut shell = super::MosaicShell::new(fonts, settings, window, cx);
                 shell.settings_store = super::SettingsStore::at(path);
                 shell
             });
@@ -3337,7 +3380,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"ui_font_size":20}"#).unwrap();
+        std::fs::write(&path, r#"{"ui_font_size":20,"ui_font_family":"Arial"}"#).unwrap();
         let scale = super::query_text_scale();
         let open = |vcx: &mut gpui_kit::VisualTestContext, size: u8| {
             keys(vcx, &["ctrl-,"]);
@@ -3351,6 +3394,7 @@ mod tests {
         };
         let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
         vcx.update(|window, _| assert_eq!(window.rem_size(), px(20. * scale)));
+        glyphs.assert_painted_in("打开文件夹", 20. * scale, Some("Arial"));
         // Re-enter at the lower boundary. Tab must skip Decrease.
         for (start, steps) in [
             (20, [19, 18, 17, 16, 15, 14]),
@@ -3387,15 +3431,69 @@ mod tests {
             &[],
         );
         glyphs.assert_painted("字体与大小", 48.);
-        glyphs.assert_painted("PDF 第 3 页，共 12 页", 30.);
-        glyphs.assert_painted("报告_Q2_2026.pdf", 28.);
-        // At the upper boundary the second Tab must skip Increase and reach Reset.
+        glyphs.assert_painted_in("PDF 第 3 页，共 12 页", 30., Some("Arial"));
+        glyphs.assert_painted_in("报告_Q2_2026.pdf", 28., Some("Arial"));
+        // At the upper boundary the second Tab must skip Increase and reach the picker.
         keys(&mut vcx, &["tab", "tab", "space"]);
+        wait_for_surface(&mut vcx, &["搜索本机字体", "Arial", "Consolas"], &[]);
+        keys(&mut vcx, &["escape"]);
+        wait_for_surface(&mut vcx, &["界面字体", "20 px"], &["搜索本机字体"]);
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                for (session_id, family) in [
+                    (s.settings_session_id, "不在目录的字体"),
+                    (s.settings_session_id - 1, "Consolas"),
+                ] {
+                    let message = super::SettingsMessage {
+                        session_id,
+                        action: super::SettingsSurfaceAction::SetFontFamily {
+                            family: Some(family.into()),
+                        },
+                    };
+                    s.handle_nsh_event(super::NshShellEvent::Settings(message), window, cx);
+                }
+            });
+        });
+        assert_eq!(
+            load_settings_from(&path, None).ui_font_family.as_deref(),
+            Some("Arial")
+        );
+        keys(&mut vcx, &["tab", "space"]);
         wait_for_surface(&mut vcx, &["15 px"], &["重试"]);
         vcx.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
-        let (_, mut restarted) = workbench_window(cx, path, 900., 600.);
+        let (_, mut restarted) = workbench_window(cx, path.clone(), 900., 600.);
         restarted.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
+        glyphs.assert_painted_in("打开文件夹", 15. * scale, Some("Segoe UI"));
         open(&mut restarted, 15);
+        wait_for_surface(&mut restarted, &["系统默认"], &["Arial"]);
+
+        std::fs::write(
+            &path,
+            r#"{"ui_font_size":17,"ui_font_family":"Removed 宋体"}"#,
+        )
+        .unwrap();
+        let (_, mut missing) = workbench_window(cx, path.clone(), 900., 600.);
+        glyphs.assert_painted_in("打开文件夹", 17. * scale, Some("Segoe UI"));
+        open(&mut missing, 17);
+        keys(&mut missing, &["down", "down"]);
+        wait_for_surface(
+            &mut missing,
+            &["首选：Removed 宋体", "回退", "实际：Segoe UI"],
+            &[],
+        );
+        keys(&mut missing, &["up", "up"]);
+        wait_for_surface(&mut missing, &["17 px", "Removed 宋体"], &["系统信息"]);
+        keys(&mut missing, &["tab", "tab", "tab", "enter"]);
+        wait_for_surface(&mut missing, &["搜索本机字体", "系统默认"], &[]);
+        keys(&mut missing, &["down", "enter"]);
+        wait_for_surface(
+            &mut missing,
+            &["17 px", "系统默认"],
+            &["搜索本机字体", "Removed 宋体"],
+        );
+        let saved = load_settings_from(&path, None);
+        assert_eq!(saved.ui_font_family, None);
+        assert_eq!(saved.ui_font_size, 17);
     }
 
     fn check_settings_launcher(
@@ -3686,7 +3784,7 @@ mod tests {
         vcx.update(|window, cx| window.press("down", cx));
         wait_for_surface(
             vcx,
-            &["字体测试", "Windows 版本号", "在浏览器中打开 Mosaic 项目"],
+            &["Segoe UI", "Windows 版本号", "在浏览器中打开 Mosaic 项目"],
             &["恢复默认"],
         );
         vcx.update(|window, cx| {
@@ -4085,8 +4183,10 @@ mod tests {
                 window.press("down", cx);
             });
             wait_for_surface(vcx, &["19 px"], &["跟随系统"]);
-            keys(vcx, &["tab", "tab", "enter"]);
-            wait_for_surface(vcx, &["20 px"], &["19 px"]);
+            keys(vcx, &["tab", "tab"]);
+            suffix_checks::choose_font(vcx, "conSo", "Consolas");
+            keys(vcx, &["shift-tab", "enter"]);
+            wait_for_surface(vcx, &["20 px", "Consolas"], &["19 px"]);
             vcx.update(|window, cx| {
                 shell.update(cx, |s, cx| s.sync_typography(1.5, window, cx));
                 window.render_frame(cx);
@@ -4258,7 +4358,7 @@ mod tests {
                 check_settings_navigation(&shell, &mut vcx, cx);
             }
             check_settings_launcher(&shell, &mut vcx);
-            vcx.update(|window, cx| {
+            let long_name = vcx.update(|window, cx| {
                 shell.update(cx, |s, cx| s.sync_typography(1., window, cx));
                 window.render_frame(cx);
                 assert_eq!(window.rem_size(), px(15.));
@@ -4355,6 +4455,7 @@ mod tests {
                         }
                     }
                 }
+                long_name
             });
             for (body, os, em) in [(15, 1., 15.), (20, 1.5, 30.), (19, 1., 19.)] {
                 vcx.update(|window, cx| {
@@ -4389,13 +4490,20 @@ mod tests {
             let drop_path = dir.path().join("dropped.png");
             image::RgbaImage::new(1, 1).save(&drop_path).unwrap();
             check_settings_over_pdf(&mut vcx, &shell, drop_path);
-            glyphs.assert_painted("仍然退出", 30.);
-            glyphs.assert_painted("导出", 48.);
-            glyphs.assert_painted("_打码版", 30.);
-            glyphs.assert_readout_font("800%", gpui_kit::FontWeight::NORMAL);
-            glyphs.assert_readout_font("400", gpui_kit::FontWeight::SEMIBOLD);
+            glyphs.assert_painted_in("仍然退出", 30., Some("Consolas"));
+            glyphs.assert_painted_in("导出", 48., Some("Consolas"));
+            glyphs.assert_painted_in("_打码版", 30., Some("Consolas"));
+            glyphs.assert_painted_in("导出", 30., Some("Consolas"));
+            vcx.update(|window, cx| {
+                check_title(&shell, window, cx, 420., 30., Some(&long_name));
+                check_chrome(&shell, window, cx, width, 420., 30., true);
+            });
+            for family in ["Segoe UI", "Consolas"] {
+                glyphs.assert_readout_font("800%", family, gpui_kit::FontWeight::NORMAL);
+                glyphs.assert_readout_font("400", family, gpui_kit::FontWeight::SEMIBOLD);
+            }
             check_tree_roundtrip(&mut vcx, &shell);
-            glyphs.assert_painted("文件", 34.);
+            glyphs.assert_painted_in("文件", 34., Some("Consolas"));
             check_batch_only_export(&mut vcx, &shell);
             check_interrupted_brush(&mut vcx, &shell);
         }

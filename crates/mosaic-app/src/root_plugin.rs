@@ -19,7 +19,7 @@ use crate::theme_bridge::to_gpui_hsla;
 #[derive(Clone)]
 pub struct ActiveMaterialGlobal {
     pub resolved: ResolvedMaterial,
-    pub cjk_fallbacks: Vec<String>,
+    pub fallbacks: FontFallbacks,
 }
 
 impl Global for ActiveMaterialGlobal {}
@@ -49,7 +49,7 @@ impl RootPlugin for MosaicRootPlugin {
         });
 
         let mut refinement = StyleRefinement::default().line_height(relative(BODY_LINE_HEIGHT));
-        let fallbacks: Vec<String> = if let Some(active) = cx.try_global::<ActiveMaterialGlobal>() {
+        let fallbacks = if let Some(active) = cx.try_global::<ActiveMaterialGlobal>() {
             let bg = if active.resolved.root_transparent {
                 transparent_black()
             } else {
@@ -58,16 +58,12 @@ impl RootPlugin for MosaicRootPlugin {
             refinement = refinement
                 .bg(bg)
                 .text_color(to_gpui_hsla(active.resolved.tokens.ink));
-            if active.cjk_fallbacks.is_empty() {
-                CJK_FONT_FALLBACKS.iter().map(|s| (*s).to_owned()).collect()
-            } else {
-                active.cjk_fallbacks.clone()
-            }
+            active.fallbacks.clone()
         } else {
-            CJK_FONT_FALLBACKS.iter().map(|s| (*s).to_owned()).collect()
+            FontFallbacks::from_fonts(CJK_FONT_FALLBACKS.iter().map(|s| (*s).to_owned()).collect())
         };
 
-        refinement.text.font_fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        refinement.text.font_fallbacks = Some(fallbacks);
         refinement.text.font_features = Some(TNUM_FEATURES.clone());
 
         surface.style().refine(&refinement);

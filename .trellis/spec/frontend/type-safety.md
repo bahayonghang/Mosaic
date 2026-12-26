@@ -17,12 +17,13 @@ Every boundary between `crates/mosaic-app` (`MosaicShell`) and `crates/mosaic-ns
 |---------|----------------------------|---------------------------|
 | `EmptyStateSurface` | `EMPTY_STATE_DRAG_EVENT` (`bool`) | `WORKSPACE_ACTION_CHANNEL` → `EmptyStateAction` |
 | `FolderTreeSurface` | `FOLDER_TREE_STATE_EVENT` → `FolderTreeSurfaceState` | `FOLDER_TREE_ACTION_CHANNEL` → `FolderTreeAction` |
-| `SettingsSurface` | `SETTINGS_STATE_EVENT` → `SettingsSurfaceState`; `SETTINGS_EXIT_REQUEST_EVENT` → `SettingsExitRequest { session_id, intent }` | `SETTINGS_ACTION_CHANNEL` → `SettingsMessage { session_id, action: SettingsSurfaceAction }` |
+| `SettingsSurface` | `SETTINGS_STATE_EVENT` → `SettingsSurfaceState`; `SETTINGS_EXIT_REQUEST_EVENT` → `SettingsExitRequest { session_id, intent }`; `SETTINGS_FONTS_EVENT` → `SettingsFonts { session_id, families }` | `SETTINGS_ACTION_CHANNEL` → `SettingsMessage { session_id, action: SettingsSurfaceAction }` |
 | `ConfirmDialogSurface` | `CONFIRM_DIALOG_STATE_EVENT` → `ConfirmDialogState` | `CONFIRM_DIALOG_ACTION_CHANNEL` → `ConfirmDialogAction` |
 
 - Tag action enums explicitly with `#[serde(tag = "...", rename_all = "snake_case")]` and cover every variant with a JSON round-trip unit test in the owning surface module.
 - Never parse ad-hoc JSON maps by raw string keys inside `shell.rs` when a typed struct/enum exists.
 - `SettingsSurfaceAction::OpenRepository` carries no URL. Only the host opens the fixed Mosaic repository; deny generic URL access, file and script URLs, and unrelated channels.
+- `RequestFontFamilies` retrieves a cached local list on demand, not on every settings snapshot. Filter it inside the picker. `SetFontFamily` may select system default or a verified local family only; reject stale sessions. `ResetTypography` restores the system stack and 15 logical px together.
 
 ## Domain Value Types & Exhaustive Matching
 

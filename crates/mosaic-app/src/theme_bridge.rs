@@ -47,16 +47,27 @@ pub fn to_nsh_appearance(appearance: ResolvedAppearance) -> NshAppearance {
 /// Formats an explicit comma-separated UI font stack (`ui_font, cjk_1, cjk_2, ...`) so
 /// `nsh-platform-gpui`'s `GpuiTextEngine` installs Simplified Chinese `FontFallbacks` explicitly.
 pub fn build_nsh_sans_stack(ui_font: &str, cjk_fallbacks: &[String]) -> String {
-    let mut stack = vec![ui_font.to_owned()];
-    for fb in cjk_fallbacks {
-        if !stack
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(fb))
+    // NSH interprets bare generic names and leading quotes as CSS syntax.
+    // Keep those installed names literal, including escaped quotes/backslashes.
+    let mut stack = if matches!(
+        nsh_core::font_families(ui_font).next(),
+        Some(nsh_core::FamilyName::Named(name)) if name == ui_font
+    ) {
+        ui_font.to_owned()
+    } else {
+        serde_json::to_string(ui_font).expect("serializable font family")
+    };
+    for (i, fb) in cjk_fallbacks.iter().enumerate() {
+        if !fb.eq_ignore_ascii_case(ui_font)
+            && !cjk_fallbacks[..i]
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(fb))
         {
-            stack.push(fb.clone());
+            stack.push_str(", ");
+            stack.push_str(fb);
         }
     }
-    stack.join(", ")
+    stack
 }
 
 /// Installs the resolved `style:native-glass (terracotta)` tokens into GPUI Kit's global `Theme`.
@@ -234,6 +245,20 @@ mod tests {
                 assert_eq!(color.light, to_nsh_hsla(expected));
                 assert_eq!(color.dark, to_nsh_hsla(expected));
             }
+        }
+    }
+
+    #[test]
+    fn installed_family_names_are_not_nsh_keywords_or_stack_syntax() {
+        for name in ["Serif", "'Test' 字体", r#""A\B""#] {
+            let stack = build_nsh_sans_stack(name, &["Microsoft YaHei UI".into()]);
+            let mut names = Vec::new();
+            nsh_core::for_each_font_family(&stack, |family| {
+                if let nsh_core::FamilyName::Named(name) = family {
+                    names.push(name.to_owned());
+                }
+            });
+            assert_eq!(names, [name, "Microsoft YaHei UI"]);
         }
     }
 

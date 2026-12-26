@@ -49,6 +49,9 @@ pub fn control(batch: &MountBatch, label: &str) -> Option<NodeId> {
         {
             Some(*id)
         }
+        MountItem::AccessibilityLabel { id, label: name } if name.as_deref() == Some(label) => {
+            Some(*id)
+        }
         _ => None,
     })
 }
@@ -165,6 +168,7 @@ fn typography_preview_reflows_in_place_and_keeps_the_logical_value_at_large_os_s
         let details = app.commit().unwrap();
         let decrease = control(&details, "减小字号").unwrap();
         let increase = control(&details, "增大字号").unwrap();
+        let family = control(&details, "界面字体").unwrap();
         let reset = control(&details, "恢复默认").unwrap();
         check_run(&app, &details, "PDF 第 3 页，共 12 页", 15.0);
         for (ui_font_size, scale) in [(14, 14.0 / 15.0), (20, 2.0), (15, 1.0)] {
@@ -178,8 +182,15 @@ fn typography_preview_reflows_in_place_and_keeps_the_logical_value_at_large_os_s
             check_run(&app, &update, "字体与大小", 24.0 * scale);
             let setting_label = check_run(&app, &update, "界面字号", 17.0 * scale);
             check_run(&app, &update, "PDF 第 3 页，共 12 页", 15.0 * scale);
-            check_run(&app, &update, "报告_Q2_2026.pdf", 14.0 * scale);
+            let preview = check_run(&app, &update, "报告_Q2_2026.pdf", 14.0 * scale);
+            if width >= 900.0 {
+                assert!(
+                    preview.page.y.0 + preview.frame.size.height.0 <= 568.0,
+                    "{width} at {scale}: mixed preview below the fold: {preview:?}"
+                );
+            }
             check_run(&app, &update, &format!("{ui_font_size} px"), 14.0 * scale);
+            check_run(&app, &update, "界面字体", 15.0 * scale);
             check_run(&app, &update, "恢复默认", 15.0 * scale);
             let first = app.measure(decrease).unwrap();
             let wrapped =
@@ -192,7 +203,7 @@ fn typography_preview_reflows_in_place_and_keeps_the_logical_value_at_large_os_s
                     "{width} at {scale}: {first:?}, {setting_label:?}"
                 );
             }
-            for id in [tab, decrease, increase, reset] {
+            for id in [tab, decrease, increase, family, reset] {
                 let bounds = app.measure(id).unwrap();
                 assert!(
                     bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= width,
@@ -203,6 +214,55 @@ fn typography_preview_reflows_in_place_and_keeps_the_logical_value_at_large_os_s
                     "{width} at {scale}: {bounds:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn font_picker_wraps_long_names_and_keeps_the_preview_and_reset_reachable() {
+    use crate::settings_surface::{
+        SETTINGS_ACTION_CHANNEL, SETTINGS_FONTS_EVENT, SettingsFonts, SettingsSurface,
+    };
+    let name = format!("示例 {} Bold", "WIDE".repeat(28));
+    for width in [480.0, 761.0, 900.0, 1280.0] {
+        let (mut app, page) = mount_scaled(
+            Root::of::<SettingsSurface>(),
+            SETTINGS_ACTION_CHANNEL,
+            width,
+            2.0,
+        );
+        app.component_event(
+            control(&page, "字体与大小").unwrap(),
+            EventKind::Press,
+            &EventPayload::None,
+        );
+        let typography = app.commit().unwrap();
+        let trigger = control(&typography, "界面字体").unwrap();
+        app.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let picker = app.commit().unwrap();
+        let list = control(&picker, "字体列表").unwrap();
+        let names = SettingsFonts {
+            session_id: 0,
+            families: vec![name.clone()],
+        };
+        app.host_event(SETTINGS_FONTS_EVENT, &serde_json::to_value(names).unwrap());
+        let loaded = app.commit().unwrap();
+        let selected = control(&loaded, &name).expect("full accessible name");
+        let text = check_run(&app, &loaded, &name, 30.0);
+        assert!(text.frame.size.height.0 > 60.0, "long row wraps at {width}");
+        let bounds = app.measure(list).unwrap();
+        assert!(
+            text.page.x.0 + text.frame.size.width.0 <= bounds.page.x.0 + bounds.frame.size.width.0
+        );
+        app.component_event(selected, EventKind::Press, &EventPayload::None);
+        let chosen = app.commit().unwrap();
+        assert!(text_contains(&chosen, &name));
+        for label in ["界面字体", "恢复默认"] {
+            let button = app.measure(control(&typography, label).unwrap()).unwrap();
+            assert!(
+                button.page.y.0 + button.frame.size.height.0 <= 568.0,
+                "{width}: {label} below the fold after selection: {button:?}"
+            );
         }
     }
 }

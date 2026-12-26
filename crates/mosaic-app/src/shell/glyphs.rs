@@ -36,13 +36,18 @@ impl Glyphs {
     }
 
     #[track_caller]
-    pub(super) fn assert_readout_font(&self, text: &str, weight: gpui_kit::FontWeight) {
+    pub(super) fn assert_readout_font(
+        &self,
+        text: &str,
+        family: &str,
+        weight: gpui_kit::FontWeight,
+    ) {
         let lines = self.lines.lock().unwrap();
         let fonts = self.fonts.lock().unwrap();
         let found = lines.iter().filter(|line| line.text == text).any(|line| {
             let font = &fonts[&line.requested];
             font.weight == weight
-                && font.family.as_ref() == "Segoe UI"
+                && font.family.as_ref() == family
                 && font
                     .features
                     .tag_value_list()
@@ -55,18 +60,24 @@ impl Glyphs {
         });
         drop(fonts);
         drop(lines);
-        assert!(
-            found,
-            "missing tabular {text} in the production UI/CJK stack"
-        );
+        assert!(found, "missing tabular {text} in the {family}/CJK stack");
     }
 
     #[track_caller]
     pub(super) fn assert_painted(&self, text: &str, em: f32) {
+        self.assert_painted_in(text, em, None);
+    }
+
+    #[track_caller]
+    pub(super) fn assert_painted_in(&self, text: &str, em: f32, family: Option<&str>) {
         let sizes = {
             let lines = self.lines.lock().unwrap();
+            let fonts = self.fonts.lock().unwrap();
             let painted = self.painted.lock().unwrap();
-            let matching = lines.iter().filter(|line| line.text == text);
+            let matching = lines.iter().filter(|line| {
+                line.text == text
+                    && family.is_none_or(|name| fonts[&line.requested].family.as_ref() == name)
+            });
             if matching.clone().any(|line| {
                 (line.size - px(em)).abs() < px(0.01)
                     && !line.glyphs.is_empty()
@@ -79,7 +90,7 @@ impl Glyphs {
             }
             matching.map(|line| line.size).collect::<Vec<_>>()
         };
-        panic!("missing glyphs for {text} at {em}px; shaped sizes: {sizes:?}");
+        panic!("missing glyphs for {text} in {family:?} at {em}px; shaped sizes: {sizes:?}");
     }
 }
 
@@ -125,7 +136,10 @@ impl PlatformTextSystem for Glyphs {
         self.system.add_fonts(fonts)
     }
     fn all_font_names(&self) -> Vec<String> {
-        self.system.all_font_names()
+        // Bound discovery to a fixed Windows fixture; keep real shaping and rasterization.
+        ["Segoe UI", "Microsoft YaHei UI", "Arial", "Consolas"]
+            .map(String::from)
+            .into()
     }
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let id = self.system.font_id(font)?;

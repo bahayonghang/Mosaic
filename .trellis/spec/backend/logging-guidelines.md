@@ -14,7 +14,7 @@
 
 | Level | Intended Events |
 |-------|-----------------|
-| `info` | Startup telemetry that aids host QA without noise (e.g., DirectWrite UI/CJK/mono font probe summary in `main.rs`). |
+| `info` | Non-sensitive startup diagnostics. Keep local font choices and inventories out of logs; show resolution in Settings → About. |
 | `warn` | Recoverable host/OS issues with automatic fallback: `settings.json` persistence failures, DWM attribute sync or backdrop verification fallback, or failure to launch the system browser for external URLs. |
 | `error` | Embedded NSH surface runtime errors reported via `AppView::on_error(...)` or unrecoverable host-bridge faults. |
 | `debug` / `trace` | Opt-in diagnostic tracing behind `RUST_LOG` during local investigation; never emit per-frame or per-mousemove logs at `info`. |

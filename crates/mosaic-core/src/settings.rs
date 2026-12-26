@@ -83,6 +83,13 @@ pub struct AppSettings {
         deserialize_with = "read_ui_font_size"
     )]
     pub ui_font_size: u8,
+    /// The requested local family, not the current machine's fallback.
+    #[serde(
+        default,
+        deserialize_with = "read_ui_font_family",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ui_font_family: Option<String>,
     /// Unknown top-level JSON fields preserved verbatim across load/save round-trips.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -109,6 +116,29 @@ fn read_ui_font_size<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::E
         .unwrap_or(DEFAULT_UI_FONT_SIZE))
 }
 
+/// A preference names one horizontal face, never a comma-separated fallback stack.
+/// The host separately verifies availability and usability on the current machine.
+pub fn normalize_font_family(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    (!name.is_empty()
+        && !name.starts_with('@')
+        && name.chars().nth(128).is_none()
+        && !raw.chars().any(|ch| ch == ',' || ch.is_control()))
+    .then_some(name)
+}
+
+fn read_ui_font_family<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let serde_json::Value::String(raw) = serde_json::Value::deserialize(de)? else {
+        return Ok(None);
+    };
+    Ok(match normalize_font_family(&raw) {
+        Some(name) if name.len() == raw.len() => Some(raw),
+        name => name.map(str::to_owned),
+    })
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self::default_for_os(None)
@@ -126,6 +156,7 @@ impl AppSettings {
             backdrop: default_backdrop_for_os(windows_build),
             reduce_transparency: false,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
+            ui_font_family: None,
             extra: BTreeMap::new(),
         }
     }
@@ -143,6 +174,8 @@ struct RawAppSettings {
         deserialize_with = "read_ui_font_size"
     )]
     ui_font_size: u8,
+    #[serde(default, deserialize_with = "read_ui_font_family")]
+    ui_font_family: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -193,6 +226,7 @@ pub fn load_settings_from(path: &Path, windows_build: Option<u32>) -> AppSetting
             .unwrap_or_else(|| default_backdrop_for_os(windows_build)),
         reduce_transparency: raw.reduce_transparency.unwrap_or(false),
         ui_font_size: raw.ui_font_size,
+        ui_font_family: raw.ui_font_family,
         extra: raw.extra,
     }
 }
@@ -371,6 +405,55 @@ mod tests {
     }
 
     #[test]
+    fn font_family_round_trips_one_local_name_without_resetting_other_settings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = super::SettingsStore::at(path.clone());
+        let mut input = json!({
+            "ui_font_size": 19, "theme": "black", "backdrop": "acrylic",
+            "export_suffix": "_私有", "future": {"unknown": ["保留"]}
+        });
+        let long = "文A".repeat(64);
+        let bad = [
+            json!(null),
+            json!(true),
+            json!(18),
+            json!(["Demo"]),
+            json!({"family": "Demo"}),
+            json!(" 　"),
+            json!("ab\u{0}cd"),
+            json!("A,B"),
+            json!(" @Vertical "),
+            json!("字".repeat(129)),
+        ];
+        for (raw, expected) in bad.into_iter().map(|value| (value, None)).chain([
+            (json!("  示例 Sans 2　"), Some("示例 Sans 2")),
+            (json!(long), Some(long.as_str())),
+        ]) {
+            input["ui_font_family"] = raw;
+            fs::write(&path, input.to_string()).unwrap();
+            let live = load_settings_from(&path, None);
+            store.persist(&live).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved.get("ui_font_family"),
+                expected.map(serde_json::Value::from).as_ref()
+            );
+            for key in [
+                "ui_font_size",
+                "theme",
+                "backdrop",
+                "export_suffix",
+                "future",
+            ] {
+                assert_eq!(saved[key], input[key], "{key}");
+            }
+            assert_eq!(load_settings_from(&path, None), live);
+        }
+    }
+
+    #[test]
     fn font_size_repairs_only_the_invalid_preference_on_next_write() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -435,6 +518,7 @@ mod tests {
         settings.backdrop = BackdropPreference::MicaAlt;
         settings.reduce_transparency = true;
         settings.ui_font_size = 20;
+        settings.ui_font_family = Some("示例 Sans".to_owned());
         assert!(store.persist(&settings).is_err());
 
         fs::remove_dir(&path).unwrap();
