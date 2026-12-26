@@ -62,22 +62,22 @@ typography:
     lineHeight: 1.25
   title:
     fontFamily: '"Segoe UI Variable Text", "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif'
-    fontSize: 15px
+    fontSize: 17px
     fontWeight: 600
     lineHeight: 1.4
   body:
     fontFamily: '"Segoe UI Variable Text", "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif'
-    fontSize: 13px
+    fontSize: 15px
     fontWeight: 400
-    lineHeight: 1.45
+    lineHeight: 1.5
   meta:
     fontFamily: '"Segoe UI Variable Text", "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif'
-    fontSize: 12px
+    fontSize: 14px
     fontWeight: 400
     lineHeight: 1.4
   code:
     fontFamily: '"Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace'
-    fontSize: 12px
+    fontSize: 14px
     fontWeight: 400
     lineHeight: 1.5
 rounded:
@@ -94,7 +94,7 @@ spacing:
 ---
 <!-- design-atlas: entry=style:native-glass; source=first-party; license=MIT -->
 <!-- palette: terracotta; reason: explicit --palette terracotta -->
-<!-- customized: Mosaic Windows GPUI Kit Host Shell + Embedded pure-Rust NSH Surface layout, 32px custom title bar, 40px adaptive toolbar (empty-state collapse & 900px zero-overflow tiers), opaque redaction canvas, DirectWrite 400/600 weights, and PixelMark identity -->
+<!-- customized: Mosaic Windows GPUI Kit Host Shell + Embedded pure-Rust NSH Surface, readable UI scale, adaptive editing controls, unified Settings and PixelMark identity. The design targets below are pending implementation. -->
 
 ## Overview
 
@@ -215,6 +215,18 @@ Switch colourways with `apply style:native-glass --force --palette <preset|hue:N
 
 - Prefer host OS native variable sans stacks (`Segoe UI Variable`, `SF Pro`, system CJK fallbacks) with tabular numerals (`tnum`) enabled on counters, metrics, and slider readouts.
 - On Windows stock DirectWrite, use `NORMAL` (400) and `SEMIBOLD` (600) only; avoid `500` on mixed Latin/CJK chains.
+
+## Mosaic workbench redesign (agreed, pending implementation)
+
+The 2026-12-26 design review set the following targets, including the typography tokens above. They are **not** a runtime verification record. The migration build uses 13 px body / 12 px metadata, a 40 px command bar, a 28 px status bar and separate Settings, About and appearance flyout surfaces. Prior Windows results below apply only to that build.
+
+- **Readable controls**: use 15 logical px for body text and actual button labels, 14 for supporting text and numbers, 17 for groups and 24 for page headings. Apply one shared scale to Host Shell and Embedded NSH Surfaces, including inputs, dialogs, menus, notifications and the Empty State. Changing a container's size must not reduce its label. Measure with the same fonts, fallback order and tabular figures used to draw. Allow controls to grow and reflow before hiding secondary labels. Windows DPI and system text enlargement must not be applied twice. UI preferences never change document zoom, source coordinates, Mosaic Operations or exported pixels.
+- **Editing**: keep the uncached title bar at 32 logical px and native caption targets at 46×32 even when app and Windows text sizes increase together. If measured text no longer fits, use named icons with keyboard and hover tooltips for **设置** and the sidebar toggle. Keep a continuous drag area, a visible Unexported State indicator and a keyboard-accessible way to recover the full active filename. Never shrink or clip text to fit. Keep Windows build and Material Tier out of the editor. Group tool choice, tool-specific sizes and history separately. Keep **导出** directly available; its adjacent menu contains **另存为** and **全部导出**. Keep dimensions, PDF page navigation and current-page redaction status together, with zoom and fit on the right. Preserve export progress and errors.
+- **One Settings page**: **设置** or `Ctrl+,` opens **外观** in the same window, replacing the long flyout and separate About destination. Keep the title bar; remove the editor's commands and status bar from view and focus order. The four destinations are **外观**, **字体与大小**, **导出**, **关于**. Only the font picker needs search. Close nested controls one level at a time with `Escape`; returning restores focus to the launcher and preserves document, page, zoom, pan, history and edits. No background editing or dropped files.
+- **外观**: show System, Light, Dark and OLED previews, supported materials only (Mica, Mica Alt, Acrylic, Solid where available), Reduce Transparency, effective material and any override reason. Preserve the requested material across forced opaque states. **字体与大小**: searchable installed families, system default with CJK fallback, 14–20 logical px in steps of 1, mixed-script preview and reset. No separate application zoom. Apply both categories immediately, persist locally, and expose write failures with retry.
+- **导出**: keep the existing suffix validation, filename preview, default and explicit save. Preserve drafts across category, theme and focus changes. Before leaving with a changed draft offer save, discard or continue editing. Never confuse a draft with an applied suffix or bypass the document close guard. **关于**: version, supported formats, non-overwriting guarantee, repository link, system build and actual font diagnostics.
+- **Windows identity**: use the same 4×4 PixelMark with a 2×2 terracotta centre in the app, executable, taskbar, Alt+Tab, shortcuts and installer assets. Tune the smallest sizes for both light and dark backgrounds. An installer icon alone is not evidence that a running window has an icon.
+- **Windows verification for [#10](https://github.com/bahayonghang/Mosaic/issues/10)**: automated checks must pass. If an interactive desktop, a required DPI or an authorized test installation is unavailable, implementation may be delivered with each missing native check and reason marked `unverified`. A failed native check is not an unavailable check. Keep captures private; never infer native success from headless results.
 
 ## Layout
 
@@ -567,14 +579,14 @@ Opaque fallback — OLED Pure Black (`alpha == 1.0`):
 - Never let pure `#000000` or `#FFFFFF` leak into component rules outside `:root` / `:root[data-theme=...]` token blocks in Web/Tauri builds.
 - Never use `FontWeight::MEDIUM (500)` on Windows DirectWrite or hardcode colour literals outside the single `theme` token module.
 - Never put `PointerEvents::None` inside `.style_when(...)` on **Embedded NSH Surfaces** (`nsh-core` class-cascade lockout pitfall).
-- Never render a disabled editing toolbar wall in Empty State or allow the `40 px` command toolbar to clip or overflow at `900×600` minimum window size.
+- Never render a disabled editing toolbar wall in Empty State or shrink text to fit the command bar at `900×600`.
 
 ## Responsive Behavior
 
 - Collapse the `232 px` Settings navigation rail into a compact icon-only strip with tooltips below the narrow-pane threshold (`<= 760 px`).
 - Wrap setting-card trailing controls onto their own row whenever remaining label width falls below `120 px`.
-- Switch toolbar/title strips into compact density metrics (`32 px` title bar / `40 px` command toolbar / `28 px` status bar) and clamp `window_min_size` (`900×600`) against the primary monitor work area (`visible_bounds`).
-- Hide or collapse the `40 px` editing toolbar when the **Workspace** has zero open documents; when documents are open, degrade toolbar controls progressively by measured available width (full labels -> compact labels -> icons with tooltips -> overflow menu) so zero controls clip at `900 px`.
+- Mosaic targets a `32 px` title strip, `48 px` editing toolbar and `32 px` status bar at default text size. These override the generic shell metrics above. Allow control rows to grow for larger text. Clamp `window_min_size` (`900×600`) against the primary monitor work area (`visible_bounds`).
+- Hide the editing toolbar with zero open documents. Measure the remaining pane after the Folder Tree and splitter; use full labels, compact labels, named icons with tooltips, then an overflow menu. Keep the active tool, export, PDF paging and zoom reachable even with a `420 px` sidebar.
 - Provide an always-reachable sidebar collapse/restore toggle in window chrome or shortcut when the **Folder Tree** sidebar is collapsed to `0 px`.
 
 ## Known Gaps
