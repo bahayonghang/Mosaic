@@ -249,7 +249,12 @@ pub fn set_window_icons(hwnd: isize) -> std::io::Result<WindowIcons> {
             large: load(SM_CXICON, SM_CYICON)?,
         };
         // Returned handles can be borrowed class icons; never destroy them.
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icons.small.0 as isize);
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            icons.small.0 as isize,
+        );
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icons.large.0 as isize);
         Ok(icons)
     }
