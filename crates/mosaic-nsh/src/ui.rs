@@ -71,10 +71,11 @@ pub fn ui_scroll_canvas() -> Scroll {
     scroll().flex_1().bg(move || theme().background)
 }
 
-/// Left Settings navigation rail surface bound to `theme().sidebar` and `1px` right divider.
-pub fn ui_nav_rail(width: impl IntoReactive<Points>) -> View {
+/// An independent scroll ancestor lets NSH reveal keyboard focus even when
+/// the work area is shorter than the icon stack.
+pub fn ui_nav_rail(width: impl IntoReactive<Points>) -> Scroll {
     let width = width.into_reactive();
-    view()
+    scroll()
         .w(move || width.get())
         .flex_shrink_0()
         .flex_col()
@@ -569,6 +570,10 @@ fn rail_icon(icon: UiRailIcon) -> CanvasView {
     line_icon(path)
 }
 
+const LINE_ICON_SIZE: f32 = 20.0;
+const RAIL_ROW_MIN: f32 = 40.0;
+const RAIL_INDICATOR: f32 = 3.0;
+
 fn line_icon(path: &'static str) -> CanvasView {
     canvas(
         Painter::new()
@@ -579,8 +584,8 @@ fn line_icon(path: &'static str) -> CanvasView {
             .stroke_svg(path),
     )
     .accessible(false)
-    .w(px(20.0))
-    .h(px(20.0))
+    .w(px(LINE_ICON_SIZE))
+    .h(px(LINE_ICON_SIZE))
     .flex_shrink_0()
 }
 
@@ -591,7 +596,7 @@ pub fn ui_settings_back(on_press: impl Fn() + 'static) -> impl IntoElement {
         .tooltip(rail_hint(LABEL.into()))
         .on_press(on_press)
         .w_full()
-        .min_h(px(40.0))
+        .min_h(px(RAIL_ROW_MIN))
         .flex_row()
         .items_center()
         .justify_center()
@@ -603,7 +608,7 @@ pub fn ui_settings_back(on_press: impl Fn() + 'static) -> impl IntoElement {
         .focus_visible(|s| s.border_color(move || theme().ring))
         .child(rail_icon(UiRailIcon::Back).text_color(move || theme().sidebar_foreground))
         .child(when(
-            move || !should_collapse_settings_rail(window().width.0),
+            || !should_collapse_settings_rail(),
             || ui_text(LABEL, UiTextRole::Body),
         ))
 }
@@ -624,7 +629,7 @@ fn control_hint(label: SharedString) -> nsh_base::TooltipElement {
 fn rail_hint(label: SharedString) -> nsh_base::TooltipElement {
     control_hint(label)
         .placement(Placement::Right)
-        .disabled(move || !should_collapse_settings_rail(window().width.0))
+        .disabled(|| !should_collapse_settings_rail())
 }
 
 /// The rail is one Tab stop. Up/Down, Home and End select and focus a category.
@@ -637,8 +642,7 @@ pub fn ui_nav_tabs(items: impl IntoElement) -> impl IntoElement {
         .child(items)
 }
 
-/// Settings navigation rail entry supporting `232px` expanded mode and `54px` (`52–56px`) icon
-/// collapse at `<= 760px` with `DESIGN.md`'s `3px` terracotta left accent selection indicator.
+/// Both rail widths keep the selected tab's `3px` terracotta indicator and accessible name.
 pub fn ui_nav_rail_item<F>(
     label: impl Into<SharedString>,
     icon: UiRailIcon,
@@ -656,7 +660,6 @@ where
     let selected_indicator = selected.clone();
     let selected_icon = selected.clone();
     let selected_label = selected;
-    let collapsed = move || should_collapse_settings_rail(window().width.0);
 
     tab()
         .element_ref(&focus_target)
@@ -673,7 +676,7 @@ where
             }
         })
         .w_full()
-        .min_h(px(40.0))
+        .min_h(px(RAIL_ROW_MIN))
         .border_2()
         .border_color(AdaptiveColor::TRANSPARENT)
         .px(px(SPACE_SM))
@@ -681,7 +684,7 @@ where
         .flex_row()
         .items_center()
         .gap(px(SPACE_SM))
-        .style_when(collapsed, |s| {
+        .style_when(should_collapse_settings_rail, |s| {
             s.justify_center().px(px(0.0)).gap(px(SPACE_XS))
         })
         .bg(AdaptiveColor::TRANSPARENT)
@@ -692,7 +695,7 @@ where
         // 3px left-edge joined terracotta accent indicator (`DESIGN.md` / `#3` AC2)
         .child(
             view()
-                .w(px(3.0))
+                .w(px(RAIL_INDICATOR))
                 .h(px(16.0))
                 .rounded(px(RADIUS_PILL))
                 .bg(move || {
@@ -710,7 +713,7 @@ where
                 theme().muted_foreground
             }
         }))
-        .child(when(move || !collapsed(), {
+        .child(when(|| !should_collapse_settings_rail(), {
             let label = label.clone();
             let selected_label = selected_label.clone();
             move || {
@@ -1235,14 +1238,25 @@ where
         .into_element()
 }
 
-/// Returns `true` when the Settings viewport width is at or below the `760px` rail collapse threshold.
-pub const fn should_collapse_settings_rail(viewport_width: f32) -> bool {
-    viewport_width <= SETTINGS_RAIL_BREAKPOINT
+pub(crate) fn should_collapse_settings_rail() -> bool {
+    settings_rail_width(window(), font_scale()) == SETTINGS_RAIL_COLLAPSED_WIDTH
 }
 
-/// Returns the active Settings navigation rail width (`232px` expanded, `54px` collapsed at `<= 760px`).
-pub const fn settings_rail_width(viewport_width: f32) -> f32 {
-    if should_collapse_settings_rail(viewport_width) {
+/// Use named icons on narrow panes or when enlarged labels would exceed either axis.
+pub fn settings_rail_width(viewport: Size<Points>, scale: f32) -> f32 {
+    // The longest tab has five full-em Chinese characters. Reserve the outer
+    // divider, rail and tab padding, focus border, marker, icon and both gaps.
+    let label_width =
+        SETTINGS_RAIL_WIDTH - 1.0 - 6.0 * SPACE_SM - 4.0 - RAIL_INDICATOR - LINE_ICON_SIZE;
+    let body = BODY_PX * scale;
+    let row = RAIL_ROW_MIN.max((body * BODY_LINE_HEIGHT).ceil() + 4.0);
+    let heading = (TITLE_PX * scale * TITLE_LINE_HEIGHT).ceil() + 2.0 * SPACE_MD;
+    // Back, four categories, six gaps, a divider and the rail's vertical padding.
+    let height = 5.0 * row + heading + 6.0 * SPACE_XS + 1.0 + 2.0 * SPACE_SM;
+    if viewport.width.0 <= SETTINGS_RAIL_BREAKPOINT
+        || 5.0 * body > label_width
+        || viewport.height.0 < height
+    {
         SETTINGS_RAIL_COLLAPSED_WIDTH
     } else {
         SETTINGS_RAIL_WIDTH
@@ -1255,7 +1269,7 @@ mod tests {
         SETTINGS_RAIL_BREAKPOINT, SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH,
     };
 
-    use super::{settings_rail_width, should_collapse_settings_rail};
+    use super::{Size, px, settings_rail_width};
 
     #[test]
     fn deep_tree_keeps_whole_guides_and_space_for_label_dot_and_remove() {
@@ -1276,19 +1290,20 @@ mod tests {
 
     #[test]
     fn settings_rail_collapses_at_or_below_760px_into_52_to_56px_icon_strip() {
-        assert!(should_collapse_settings_rail(SETTINGS_RAIL_BREAKPOINT));
-        assert!(should_collapse_settings_rail(760.0));
-        assert!(should_collapse_settings_rail(640.0));
-        assert!(!should_collapse_settings_rail(760.5));
-        assert!(!should_collapse_settings_rail(900.0));
-
-        let collapsed = settings_rail_width(760.0);
+        let width_at = |width| settings_rail_width(Size::new(px(width), px(568.0)), 1.0);
+        assert_eq!(
+            width_at(SETTINGS_RAIL_BREAKPOINT),
+            SETTINGS_RAIL_COLLAPSED_WIDTH
+        );
+        assert_eq!(width_at(640.0), SETTINGS_RAIL_COLLAPSED_WIDTH);
+        assert_eq!(width_at(760.5), SETTINGS_RAIL_WIDTH);
+        let collapsed = width_at(760.0);
         assert_eq!(collapsed, SETTINGS_RAIL_COLLAPSED_WIDTH);
         assert!(
             (52.0..=56.0).contains(&collapsed),
             "collapsed rail width {collapsed} must stay within 52..=56px"
         );
-        assert_eq!(settings_rail_width(761.0), SETTINGS_RAIL_WIDTH);
-        assert_eq!(settings_rail_width(900.0), 232.0);
+        assert_eq!(width_at(761.0), SETTINGS_RAIL_WIDTH);
+        assert_eq!(width_at(900.0), 232.0);
     }
 }

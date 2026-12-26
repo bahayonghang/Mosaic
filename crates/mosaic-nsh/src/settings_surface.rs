@@ -705,7 +705,7 @@ fn settings_page(
     let draft = session.draft;
     let category = session.category;
     let focus_suffix = signal(category.get_untracked() == SettingsCategory::Export);
-    let rail_width = move || px(settings_rail_width(window().width.0));
+    let rail_width = || px(settings_rail_width(window(), font_scale()));
     let save_suffix = move || session.save();
 
     let build_export_section = move || {
@@ -952,7 +952,7 @@ fn settings_page(
         }))
         .child(ui_divider())
         .child(when(
-            move || !should_collapse_settings_rail(window().width.0),
+            || !should_collapse_settings_rail(),
             || {
                 view()
                     .p(px(SPACE_MD))

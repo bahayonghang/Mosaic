@@ -1,5 +1,6 @@
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, Size,
+    ApproxTextEngine, AttributedText, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId,
+    Points, Size, TextEngine, TextLayout,
     element::{Environment, JsEvent, Root},
     platform::{Idiom, InputModality, Os},
     tailwind::state,
@@ -16,8 +17,18 @@ fn mount_scaled(
     width: f32,
     font_scale: f32,
 ) -> (Core<ApproxTextEngine>, MountBatch) {
+    mount_with_engine(ApproxTextEngine, root, channel, width, font_scale)
+}
+
+fn mount_with_engine<T: TextEngine + 'static>(
+    engine: T,
+    root: Root,
+    channel: &str,
+    width: f32,
+    font_scale: f32,
+) -> (Core<T>, MountBatch) {
     let window = Size::new(Points(width), Points(568.0));
-    let mut app = Core::new(ApproxTextEngine, window);
+    let mut app = Core::new(engine, window);
     apply_font_scale(&mut app, window, font_scale);
     let mut access = nsh_core::access::Access::default();
     access.declared.host.push(channel.to_owned());
@@ -30,7 +41,11 @@ fn mount_scaled(
     (app, batch)
 }
 
-fn apply_font_scale(app: &mut Core<ApproxTextEngine>, window: Size<Points>, font_scale: f32) {
+fn apply_font_scale(
+    app: &mut Core<impl TextEngine + 'static>,
+    window: Size<Points>,
+    font_scale: f32,
+) {
     // Like nsh-engine: the environment informs layout callbacks, the core scales glyphs.
     app.set_font_scale(font_scale);
     app.set_environment(Environment {
@@ -65,7 +80,7 @@ pub fn text_contains(batch: &MountBatch, fragment: &str) -> bool {
 
 /// Inspect the actual runs handed to the renderer, not their parent control or its theme.
 fn check_run(
-    app: &Core<ApproxTextEngine>,
+    app: &Core<impl TextEngine + 'static>,
     batch: &MountBatch,
     label: &str,
     px: f32,
@@ -301,6 +316,123 @@ fn larger_rendered_names_keep_a_full_line_and_a_separate_remove_target() {
         assert!(row.page.x.0 + row.frame.size.width.0 <= remove.page.x.0);
         assert!(remove.page.x.0 + remove.frame.size.width.0 <= width);
     }
+}
+
+// ApproxTextEngine budgets 0.55 em even for Chinese. Model full-em advances
+// without changing the mounted font sizes, line heights or viewport.
+struct FullEmText;
+
+impl TextEngine for FullEmText {
+    type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        ApproxTextEngine.prepare(text)
+    }
+
+    fn measure(&self, text: &Self::Prepared, width: Option<Points>) -> Size<Points> {
+        let size = ApproxTextEngine.measure(text, width.map(|w| w * 0.55));
+        Size::new(size.width / 0.55, size.height)
+    }
+
+    fn layout(&self, text: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        ApproxTextEngine.layout(text, size)
+    }
+}
+
+#[test]
+fn settings_rail_keeps_back_and_every_category_visible_at_maximum_text_size() {
+    use crate::settings_surface::{SETTINGS_ACTION_CHANNEL, SettingsSurface};
+
+    let (mut app, page) = mount_with_engine(
+        FullEmText,
+        Root::of::<SettingsSurface>(),
+        SETTINGS_ACTION_CHANNEL,
+        900.0,
+        1.0,
+    );
+    let items = ["返回工作台", "外观", "字体与大小", "导出", "关于"]
+        .map(|label| (label, control(&page, label).unwrap()));
+    // 900×600 less the title strip, then a work area shorter than the usual minimum.
+    for (height, os_scale, rail) in [
+        (568.0, 2.25, 54.0),
+        (320.0, 2.25, 54.0),
+        (320.0, 1.5, 54.0),
+        (568.0, 1.5, 232.0),
+    ] {
+        let window = Size::new(Points(900.0), Points(height));
+        app.set_viewport(window);
+        apply_font_scale(&mut app, window, 20.0 / 15.0 * os_scale);
+        let update = app.commit().unwrap();
+        let mut bottom = 0.0;
+        for (label, id) in items {
+            let rect = app.measure(id).unwrap();
+            assert!(
+                rect.page.y.0 >= bottom && rect.frame.size.height.0 >= 40.0,
+                "{height}: {label} overlaps or shrank: {rect:?}"
+            );
+            bottom = rect.page.y.0 + rect.frame.size.height.0;
+            assert!(bottom <= height, "{height}: {label} is clipped: {rect:?}");
+            assert!(
+                rect.page.x.0 >= 0.0
+                    && rect.frame.size.width.0 >= 20.0
+                    && rect.page.x.0 + rect.frame.size.width.0 <= rail,
+                "{height}: {label} outside the rail: {rect:?}"
+            );
+            if rail == 232.0 {
+                let run = check_run(&app, &update, label, 20.0 * os_scale);
+                assert!(
+                    run.page.x >= rect.page.x
+                        && run.page.x + run.frame.size.width <= rect.page.x + rect.frame.size.width
+                        && run.page.y >= rect.page.y
+                        && run.page.y.0 + run.frame.size.height.0 <= bottom,
+                    "{label} extends outside its target: {run:?}, {rect:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn even_a_work_area_shorter_than_the_icon_stack_can_reveal_about_and_back() {
+    use crate::settings_surface::{SETTINGS_ACTION_CHANNEL, SettingsSurface};
+    let (mut app, page) = mount_scaled(
+        Root::of::<SettingsSurface>(),
+        SETTINGS_ACTION_CHANNEL,
+        900.0,
+        20.0 / 15.0 * 2.25,
+    );
+    let window = Size::new(Points(900.0), Points(200.0));
+    app.set_viewport(window);
+    apply_font_scale(&mut app, window, 3.0);
+    let update = app.commit().unwrap();
+    let (rail, content) = update
+        .items
+        .iter()
+        .chain(&page.items)
+        .find_map(|item| match item {
+            MountItem::ScrollContent { id, size } if app.measure(*id)?.page.x.0 == 0.0 => {
+                Some((*id, *size))
+            }
+            _ => None,
+        })
+        .expect("the icon rail must scroll when it cannot fit");
+    let bottom = content.height.0 - app.measure(rail).unwrap().frame.size.height.0;
+    for (label, y) in [("关于", bottom), ("返回工作台", 0.0)] {
+        let id = control(&page, label).unwrap();
+        app.set_scroll_offset(rail, nsh_core::Point::new(Points(0.0), Points(y)), 0);
+        app.commit();
+        let rect = app.measure(id).unwrap();
+        assert!(
+            rect.page.y.0 >= 0.0 && rect.page.y + rect.frame.size.height <= window.height,
+            "{label}: {rect:?}"
+        );
+    }
+    assert_hint(
+        &mut app,
+        control(&page, "返回工作台").unwrap(),
+        InputModality::Keyboard,
+        "返回工作台",
+    );
 }
 
 #[test]
