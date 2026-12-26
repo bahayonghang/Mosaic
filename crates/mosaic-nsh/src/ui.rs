@@ -1038,6 +1038,48 @@ where
         )
 }
 
+// Keep the glyph centred on its guide even when keyboard focus draws the border.
+fn tree_row_button(
+    hint: SharedString,
+    glyph: SharedString,
+    is_active: bool,
+) -> nsh_base::ButtonElement {
+    button()
+        .tooltip(control_hint(hint))
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .px(px(SPACE_XS))
+        .border_2()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .rounded(px(RADIUS_CONTROL))
+        .bg(AdaptiveColor::TRANSPARENT)
+        .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .w(px(TREE_GLYPH))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(glyph)
+                        .allow_font_scaling(false)
+                        .text_size(px(META_PX))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(move || {
+                            if is_active {
+                                theme().sidebar_primary
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        )
+}
+
 /// Compact `32px` collapsible folder row with aligned icon rail, `1px` vertical guides,
 /// unexported ancestor dot, and right-aligned `tabular-nums` recursive file count.
 pub fn ui_tree_folder_row<F>(
@@ -1070,39 +1112,11 @@ where
         )
         .child(ui_tree_indent_guides(depth))
         .child(
-            button()
+            tree_row_button(label.clone(), chevron.into(), false)
                 .accessibility_label(Some(a11y_label))
-                .tooltip(control_hint(label.clone()))
                 .expanded(Some(is_expanded))
                 .on_press(on_toggle)
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .px(px(SPACE_XS))
-                .border_2()
-                .border_color(AdaptiveColor::TRANSPARENT)
-                .rounded(px(RADIUS_CONTROL))
-                .bg(AdaptiveColor::TRANSPARENT)
                 .hover(move |s| s.bg(move || theme().accent))
-                .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
-                .child(
-                    // Unified left icon alignment rail
-                    view()
-                        .w(px(TREE_GLYPH))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text(chevron)
-                                .allow_font_scaling(false)
-                                .text_size(px(META_PX))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
                 .child(
                     sized_text(label, UiTextRole::Body)
                         .flex_1()
@@ -1194,44 +1208,10 @@ where
         )
         .child(ui_tree_indent_guides(depth))
         .child(
-            button()
+            tree_row_button(label.clone(), kind_glyph, is_active)
                 .accessibility_label(Some(label.clone()))
-                .tooltip(control_hint(label.clone()))
                 .selected(is_active)
                 .on_press(on_select)
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .px(px(SPACE_XS))
-                .border_2()
-                .border_color(AdaptiveColor::TRANSPARENT)
-                .rounded(px(RADIUS_CONTROL))
-                .bg(AdaptiveColor::TRANSPARENT)
-                .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
-                .child(
-                    // Unified left icon alignment rail matching folder rows
-                    view()
-                        .w(px(TREE_GLYPH))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text(kind_glyph)
-                                .allow_font_scaling(false)
-                                .text_size(px(META_PX))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(move || {
-                                    if is_active {
-                                        theme().sidebar_primary
-                                    } else {
-                                        theme().muted_foreground
-                                    }
-                                }),
-                        ),
-                )
                 .child(
                     sized_text(label, UiTextRole::Body)
                         .flex_1()

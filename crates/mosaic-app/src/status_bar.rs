@@ -15,7 +15,10 @@ use gpui_kit::{
 };
 use mosaic_core::{
     mosaic_types::{ZOOM_MAX, ZOOM_MIN},
-    theme::{BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, STATUSBAR_HEIGHT, ThemeTokens},
+    theme::{
+        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, SPACE_MD, SPACE_SM, SPACE_XS,
+        STATUSBAR_HEIGHT, ThemeTokens,
+    },
 };
 
 use crate::{theme_bridge::to_gpui_hsla, toolbar::command::HintedButton};
@@ -86,7 +89,7 @@ pub fn render_status_bar(
     }
     let em = f32::from(window.rem_size());
     let meta = em * META_REM;
-    let control_height = (em * BODY_LINE_HEIGHT + 4.0).ceil().max(28.0);
+    let control_height = (em * BODY_LINE_HEIGHT + SPACE_XS).ceil().max(28.0);
     let tokens = *tokens;
     let dims_text = format_dimensions(props.display_dimensions);
     let zoom_text = format_zoom_percent(props.zoom, props.has_active_doc);
@@ -105,7 +108,7 @@ pub fn render_status_bar(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(SPACE_SM))
         .when_some(dims_text, |this, dims| {
             this.child(finish_status_element(
                 div()
@@ -140,7 +143,7 @@ pub fn render_status_bar(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(SPACE_XS))
         .child(HintedButton::new(
             STATUS_ZOOM_OUT_ID,
             Button::new(STATUS_ZOOM_OUT_ID)
@@ -202,7 +205,7 @@ pub fn render_status_bar(
                 .h(px(control_height))
                 .icon(Icon::new(IconName::Maximize).xsmall())
                 .w_auto()
-                .px(px(8.0))
+                .px(px(SPACE_SM))
                 .child(crate::toolbar::command::label("适应", em))
                 .selected(fit_active)
                 .disabled(zoom_disabled)
@@ -229,14 +232,14 @@ pub fn render_status_bar(
             .role(Role::Status)
             .aria_label("状态栏")
             .w_full()
-            .min_h(px(STATUSBAR_HEIGHT.max(control_height + 4.0)))
-            .px(px(12.0))
+            .min_h(px(STATUSBAR_HEIGHT.max(control_height + SPACE_XS)))
+            .px(px(SPACE_MD))
             .flex()
             .flex_shrink_0()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(SPACE_SM))
             .bg(to_gpui_hsla(tokens.bar_bg))
             .border_t_1()
             .border_color(to_gpui_hsla(tokens.divider))

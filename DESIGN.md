@@ -94,7 +94,7 @@ spacing:
 ---
 <!-- design-atlas: entry=style:native-glass; source=first-party; license=MIT -->
 <!-- palette: terracotta; reason: explicit --palette terracotta -->
-<!-- customized: Mosaic Windows GPUI Kit Host Shell + Embedded pure-Rust NSH Surface, readable UI scale, adaptive editing controls, unified Settings and PixelMark identity. The design targets below are pending implementation. -->
+<!-- customized: Mosaic Windows GPUI Kit Host Shell + Embedded pure-Rust NSH Surface, readable UI scale, adaptive editing controls, unified Settings and PixelMark identity. -->
 
 ## Overview
 

@@ -17,7 +17,10 @@ use gpui_kit::{
 };
 use mosaic_core::{
     material::ResolvedMaterial,
-    theme::{BODY_LINE_HEIGHT, CAPTION_BUTTON_WIDTH, RADIUS_CONTROL, TITLEBAR_HEIGHT, ThemeTokens},
+    theme::{
+        BODY_LINE_HEIGHT, CAPTION_BUTTON_WIDTH, RADIUS_CONTROL, SPACE_MD, SPACE_SM,
+        TITLEBAR_HEIGHT, ThemeTokens,
+    },
 };
 
 use crate::{
@@ -67,8 +70,8 @@ fn active_name(
         .flex_1()
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .px(px(8.0))
+        .gap(px(SPACE_SM))
+        .px(px(SPACE_SM))
         .window_control_area(WindowControlArea::Drag)
         .focus(move |s| s.border_b_2().border_color(color))
         .on_hover(move |hover, _, cx| {
@@ -134,8 +137,8 @@ fn active_name(
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .occlude()
-                            .px(px(12.0))
-                            .py(px(8.0))
+                            .px(px(SPACE_MD))
+                            .py(px(SPACE_SM))
                             .whitespace_normal()
                             .text_size(px(em))
                             .bg(to_gpui_hsla(tokens.flyout_bg))
@@ -192,11 +195,11 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                 .id("titlebar-brand")
                 .h_full()
                 .flex_shrink_0()
-                .pl(px(12.0))
-                .pr(px(8.0))
+                .pl(px(SPACE_MD))
+                .pr(px(SPACE_SM))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(SPACE_SM))
                 .window_control_area(WindowControlArea::Drag)
                 .child(pixel_mark_sm(&tokens))
                 .when(!props.has_open_documents && labels.is_some(), |brand| {
@@ -246,7 +249,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                 .with_size(px(22.0))
                 .h(px(28.0))
                 .icon(Icon::new(LucideIcon::Settings))
-                .when_some(labels, |b, em| b.px(px(8.0)).child(label("设置", em)))
+                .when_some(labels, |b, em| b.px(px(SPACE_SM)).child(label("设置", em)))
                 .when(labels.is_none(), |b| b.w(px(32.0)))
                 .on_click(move |_, window, cx| {
                     let _ = shell.update(cx, |s, cx| s.open_settings(window, cx));

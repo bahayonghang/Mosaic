@@ -15,7 +15,7 @@ use gpui_kit::{
 #[cfg(test)]
 use gpui_kit::{KeyDownEvent, Keystroke};
 use mosaic_core::theme::{
-    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_SPLITTER_WIDTH,
+    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_SPLITTER_WIDTH, SPACE_SM,
     ThemeTokens,
 };
 
@@ -157,7 +157,7 @@ pub fn render_sidebar_chrome_toggle(
         .h(px(28.0))
         .icon(Icon::new(icon))
         .when_some(label_size, |b, em| {
-            b.px(px(8.0))
+            b.px(px(SPACE_SM))
                 .child(crate::toolbar::command::label(label, em))
         })
         .when(label_size.is_none(), |b| b.w(px(32.0)))

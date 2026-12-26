@@ -17,7 +17,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, relative,
 };
-use mosaic_core::theme::{META_LINE_HEIGHT, META_REM, RADIUS_CONTROL, RADIUS_PILL, ThemeTokens};
+use mosaic_core::theme::{
+    META_LINE_HEIGHT, META_REM, RADIUS_CONTROL, RADIUS_PILL, SPACE_SM, SPACE_XS, ThemeTokens,
+};
 
 use crate::{theme_bridge::to_gpui_hsla, toolbar::command::HintedButton};
 
@@ -310,7 +312,7 @@ impl Render for PageNav {
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(SPACE_XS))
                 .line_height(relative(META_LINE_HEIGHT))
                 .child(
                     HintedButton::new(
@@ -345,7 +347,7 @@ impl Render for PageNav {
                                 .id(PAGE_NAV_INPUT_ID)
                                 .small()
                                 .h(px(height))
-                                .px(px(4.0))
+                                .px(px(SPACE_XS))
                                 .py_0()
                                 .aria_label("跳转到指定页码")
                                 .accessibility_id(PAGE_NAV_INPUT_ID)
@@ -395,7 +397,7 @@ impl Render for PageNav {
                             .aria_label("本页已打码")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(8.0))
+                            .px(px(SPACE_SM))
                             .rounded(px(RADIUS_PILL))
                             .shadow_none()
                             .bg(badge_bg)

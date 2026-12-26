@@ -20,7 +20,7 @@ use mosaic_core::{
     export::{ExportImageFormat, build_default_export_path},
     overlay::{ConfirmDialogKind, OverlayStack},
     settings::{DEFAULT_EXPORT_SUFFIX, validate_and_normalize_export_suffix},
-    theme::{BODY_LINE_HEIGHT, RADIUS_CARD, SPACE_SM, ThemeTokens},
+    theme::{BODY_LINE_HEIGHT, RADIUS_CARD, SPACE_MD, SPACE_SM, ThemeTokens},
     workspace::Workspace,
 };
 
@@ -343,8 +343,8 @@ pub fn render_shell_toast(
             .flex_row()
             .items_center()
             .gap(px(SPACE_SM))
-            .px(px(12.0))
-            .py(px(8.0))
+            .px(px(SPACE_MD))
+            .py(px(SPACE_SM))
             .rounded(px(RADIUS_CARD))
             .shadow_none()
             .bg(to_gpui_hsla(tokens.flyout_bg))
