@@ -23,4 +23,5 @@ lopdf.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Globalization"] }
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_HiDpi"] }

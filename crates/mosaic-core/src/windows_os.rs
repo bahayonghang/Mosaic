@@ -1,4 +1,4 @@
-//! Documented Windows OS capability queries and DWM attribute synchronization (`gpui-windows.md`).
+//! Windows OS capabilities, DirectWrite queries, window icons and DWM synchronization.
 
 use crate::material::{EffectiveBackdrop, OsCapabilities};
 
@@ -29,40 +29,230 @@ pub fn query_os_capabilities(system_dark_mode: bool) -> OsCapabilities {
     }
 }
 
+#[cfg(windows)]
+pub mod direct_write {
+    use windows::{
+        Win32::{
+            Globalization::GetUserDefaultLocaleName,
+            Graphics::DirectWrite::{
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_PROPERTY_ID_FAMILY_NAME,
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LOCALITY_LOCAL, DWriteCreateFactory,
+                IDWriteFactory3, IDWriteFontSet,
+            },
+        },
+        core::HSTRING,
+    };
+
+    /// A snapshot shared by all family queries in a single inventory scan.
+    pub struct LocalFonts(IDWriteFontSet);
+
+    pub struct FontCoverage {
+        pub chinese: bool,
+        pub latin: bool,
+        pub single_weight: bool,
+    }
+
+    pub fn local_fonts() -> Option<LocalFonts> {
+        // SAFETY: the factory owns the collection query and the out pointer
+        // lives through the call. Exclude downloadable fonts and forced scans.
+        unsafe {
+            let factory: IDWriteFactory3 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let mut collection = None;
+            factory
+                .GetSystemFontCollection(false, &mut collection, false)
+                .ok()?;
+            Some(LocalFonts(collection?.GetFontSet().ok()?))
+        }
+    }
+
+    /// Keep each localized alias beside its canonical family in the given order.
+    pub fn with_localized_names(mut stack: Vec<String>) -> Vec<String> {
+        let Some(set) = local_fonts() else {
+            return stack;
+        };
+        let mut locale = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH, including NUL.
+        // SAFETY: the binding passes the capacity of this writable slice.
+        let len = unsafe { GetUserDefaultLocaleName(&mut locale) };
+        if len == 0 {
+            return stack;
+        }
+        let locale = HSTRING::from_wide(&locale[..len as usize - 1]);
+        for index in (0..stack.len()).rev() {
+            if let Some(alias) = set.localized_name(&stack[index], &locale)
+                && !stack.contains(&alias)
+            {
+                stack.insert(index + 1, alias);
+            }
+        }
+        stack
+    }
+
+    impl LocalFonts {
+        fn localized_name(&self, family: &str, locale: &HSTRING) -> Option<String> {
+            // SAFETY: both names are NUL-terminated through the query. The
+            // output slice includes room for the terminator of the first value.
+            unsafe {
+                let names = self
+                    .0
+                    .GetMatchingFonts(
+                        &HSTRING::from(family),
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )
+                    .ok()?
+                    .GetPropertyValues2(DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, locale)
+                    .ok()?;
+                if names.GetCount() == 0 {
+                    return None;
+                }
+                let len = names.GetStringLength(0).ok()? as usize;
+                let mut value = vec![0; len + 1];
+                names.GetString(0, &mut value).ok()?;
+                String::from_utf16(&value[..len]).ok()
+            }
+        }
+
+        /// Check both samples against the local normal and semibold faces, without fallback.
+        pub fn coverage(&self, family: &str, chinese: &str, latin: &str) -> Option<FontCoverage> {
+            let name = HSTRING::from(family);
+            let face = |weight| {
+                // SAFETY: the lookup borrows a live set and NUL-terminated name;
+                // only the first match in a nonempty, local set is opened.
+                unsafe {
+                    let matches = self
+                        .0
+                        .GetMatchingFonts(
+                            &name,
+                            weight,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                        )
+                        .ok()?;
+                    if matches.GetFontCount() == 0 {
+                        return None;
+                    }
+                    let reference = matches.GetFontFaceReference(0).ok()?;
+                    if reference.GetLocality() != DWRITE_LOCALITY_LOCAL {
+                        return None;
+                    }
+                    let face = reference.CreateFontFace().ok()?;
+                    if face.IsSymbolFont().as_bool() {
+                        return None;
+                    }
+                    let supports = |sample: &str| {
+                        sample
+                            .chars()
+                            .all(|ch| face.HasCharacter(ch as u32).as_bool())
+                    };
+                    Some((face.GetWeight(), supports(chinese), supports(latin)))
+                }
+            };
+            let (normal, normal_chinese, normal_latin) = face(DWRITE_FONT_WEIGHT_NORMAL)?;
+            let (emphasis, bold_chinese, bold_latin) = face(DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            Some(FontCoverage {
+                chinese: normal_chinese && bold_chinese,
+                latin: normal_latin && bold_latin,
+                single_weight: normal == emphasis,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OwnedIcon(windows_sys::Win32::UI::WindowsAndMessaging::HICON);
+
+#[cfg(windows)]
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        // SAFETY: only non-shared handles created by LoadImageW enter this type.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0) };
+    }
+}
+
+/// Both icons are borrowed by the HWND until replaced or detached.
+#[cfg(windows)]
+#[must_use = "retain the icon pair for the window's lifetime"]
+pub struct WindowIcons {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    thread: u32,
+    small: OwnedIcon,
+    large: OwnedIcon,
+}
+
+#[cfg(windows)]
+impl Drop for WindowIcons {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON, WM_SETICON,
+        };
+
+        // SAFETY: destruction runs on the owning thread. Skip a destroyed or
+        // recycled HWND, and detach only our own icons before the fields drop.
+        unsafe {
+            if GetWindowThreadProcessId(self.hwnd, std::ptr::null_mut()) != self.thread {
+                return;
+            }
+            for role in [ICON_SMALL, ICON_BIG] {
+                let current = SendMessageW(self.hwnd, WM_GETICON, role as usize, 0);
+                if current == self.small.0 as isize || current == self.large.0 as isize {
+                    SendMessageW(self.hwnd, WM_SETICON, role as usize, 0);
+                }
+            }
+        }
+    }
+}
+
 /// Select both shell icons for the current DPI on the thread that owns the live HWND.
 /// Group 1 is also the window class icon selected by gpui-fast-windows.
 #[cfg(windows)]
-pub fn set_window_icons(hwnd: isize) -> std::io::Result<()> {
+pub fn set_window_icons(hwnd: isize) -> std::io::Result<WindowIcons> {
     use windows_sys::Win32::{
         Foundation::HWND,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             WindowsAndMessaging::{
-                ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON,
-                SendMessageW, WM_SETICON,
+                GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, IMAGE_ICON, LoadImageW, SM_CXICON,
+                SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
             },
         },
     };
 
     let hwnd = hwnd as HWND;
     // SAFETY: the caller supplies a live HWND. Null selects the current module;
-    // MAKEINTRESOURCE(1) names our linked icon group. LR_SHARED keeps the handles
-    // valid for the window's lifetime and forbids destroying them ourselves.
+    // MAKEINTRESOURCE(1) names our linked icon group. Do not share: Windows'
+    // shared resource cache can return the same image for different sizes.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
-        let group = std::ptr::without_provenance(1);
         let dpi = GetDpiForWindow(hwnd);
-        for (role, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
-            let px = GetSystemMetricsForDpi(metric, dpi);
-            let icon = LoadImageW(module, group, IMAGE_ICON, px, px, LR_SHARED);
+        if module.is_null() || dpi == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let load = |cx, cy| {
+            let width = GetSystemMetricsForDpi(cx, dpi);
+            let height = GetSystemMetricsForDpi(cy, dpi);
+            let group = std::ptr::without_provenance(1);
+            let icon = LoadImageW(module, group, IMAGE_ICON, width, height, 0);
             if icon.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-            SendMessageW(hwnd, WM_SETICON, role as usize, icon as isize);
-        }
+            Ok(OwnedIcon(icon))
+        };
+        // Stage the pair before changing either role. A failed second load
+        // drops the first icon without disturbing the previous window icons.
+        let icons = WindowIcons {
+            hwnd,
+            thread: GetWindowThreadProcessId(hwnd, std::ptr::null_mut()),
+            small: load(SM_CXSMICON, SM_CYSMICON)?,
+            large: load(SM_CXICON, SM_CYICON)?,
+        };
+        // Returned handles can be borrowed class icons; never destroy them.
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icons.small.0 as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icons.large.0 as isize);
+        Ok(icons)
     }
-    Ok(())
 }
 
 /// Synchronizes `DWMWA_USE_IMMERSIVE_DARK_MODE` on the given `HWND` (`gpui-windows.md` §1).

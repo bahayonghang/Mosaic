@@ -4599,7 +4599,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
- "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 
@@ -4616,6 +4615,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

@@ -22,7 +22,7 @@ crates/mosaic-core/
     overlay.rs               OverlayStack (Settings < ConfirmDialog) & overlay_active guard
     theme.rs                 single-source Design Atlas style:native-glass (terracotta) tokens & WCAG 2.2 AA contrast tests
     material.rs              Windows R1 Material Tier priority truth table (Mica/MicaAlt/Acrylic/Solid)
-    windows_os.rs            Win32/DWM queries, dark mode and window icon assignment
+    windows_os.rs            Win32/DWM queries, DirectWrite inventory and coverage, per-window DPI icon ownership
   examples/
     pixel_mark.rs            renders Windows ICO and PNG assets from the shared theme grid
   tests/

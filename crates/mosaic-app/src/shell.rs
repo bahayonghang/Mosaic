@@ -646,11 +646,14 @@ impl MosaicShell {
     ) -> Self {
         #[cfg(windows)]
         let sub_icons = {
-            let apply = |window: &Window| {
-                if let Some(hwnd) = window_hwnd(window)
-                    && let Err(error) = mosaic_core::windows_os::set_window_icons(hwnd)
-                {
-                    log::warn!("无法设置窗口图标：{error}");
+            let mut icons = None;
+            let mut apply = move |window: &Window| {
+                let Some(hwnd) = window_hwnd(window) else {
+                    return;
+                };
+                match mosaic_core::windows_os::set_window_icons(hwnd) {
+                    Ok(pair) => drop(icons.replace(pair)),
+                    Err(error) => log::warn!("无法设置窗口图标：{error}"),
                 }
             };
             apply(window);

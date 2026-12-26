@@ -3,6 +3,8 @@
 
 use gpui_kit::{FontWeight, TextSystem, font};
 use mosaic_core::settings::normalize_font_family;
+#[cfg(windows)]
+use mosaic_core::windows_os::direct_write;
 
 pub(crate) struct UiFonts {
     system: String,
@@ -23,6 +25,14 @@ struct Coverage {
 }
 
 impl Coverage {
+    // GPUI's Windows IDs identify requests, not physical faces. They cannot
+    // distinguish a single weight or a missing character mapped to .notdef.
+    #[cfg(windows)]
+    fn local(set: &direct_write::LocalFonts, family: &str) -> Option<Self> {
+        let face = set.coverage(family, CHINESE, LATIN)?;
+        Self::usable(face.chinese, face.latin, face.single_weight)
+    }
+
     fn usable(chinese: bool, latin: bool, single_weight: bool) -> Option<Self> {
         (chinese || latin).then_some(Self {
             missing_chinese: !chinese,
@@ -79,7 +89,7 @@ impl UiFonts {
             }
             #[cfg(windows)]
             {
-                direct_write::coverage(&set, name).is_some()
+                Coverage::local(&set, name).is_some()
             }
             #[cfg(not(windows))]
             {
@@ -169,7 +179,7 @@ impl UiFonts {
 
 fn probe(text: &TextSystem, family: &str) -> Option<Coverage> {
     #[cfg(windows)]
-    let coverage = direct_write::coverage(&direct_write::local_fonts()?, family)?;
+    let coverage = Coverage::local(&direct_write::local_fonts()?, family)?;
 
     let mut query = font(family.to_owned());
     let normal = text.resolve_font(&query);
@@ -197,129 +207,6 @@ fn probe(text: &TextSystem, family: &str) -> Option<Coverage> {
         Coverage::usable(supports(CHINESE), supports(LATIN), normal == emphasis)?
     };
     Some(coverage)
-}
-
-#[cfg(windows)]
-mod direct_write {
-    use windows::{
-        Win32::{
-            Globalization::GetUserDefaultLocaleName,
-            Graphics::DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_PROPERTY_ID_FAMILY_NAME,
-                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LOCALITY_LOCAL, DWriteCreateFactory,
-                IDWriteFactory3, IDWriteFontSet,
-            },
-        },
-        core::HSTRING,
-    };
-
-    use super::{CHINESE, Coverage, LATIN};
-
-    pub(super) fn local_fonts() -> Option<IDWriteFontSet> {
-        // SAFETY: the factory owns the collection query and the out pointer
-        // lives through the call. Exclude downloadable fonts and forced scans.
-        unsafe {
-            let factory: IDWriteFactory3 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let mut collection = None;
-            factory
-                .GetSystemFontCollection(false, &mut collection, false)
-                .ok()?;
-            collection?.GetFontSet().ok()
-        }
-    }
-
-    // GPUI accepts the canonical family; NSH first filters its stack by
-    // localized installed names. Keep each alias ahead of the next locale.
-    pub(super) fn with_localized_names(mut stack: Vec<String>) -> Vec<String> {
-        let Some(set) = local_fonts() else {
-            return stack;
-        };
-        let mut locale = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH, including NUL.
-        // SAFETY: the binding passes the capacity of this writable slice.
-        let len = unsafe { GetUserDefaultLocaleName(&mut locale) };
-        if len == 0 {
-            return stack;
-        }
-        let locale = HSTRING::from_wide(&locale[..len as usize - 1]);
-        for index in (0..stack.len()).rev() {
-            if let Some(alias) = localized_name(&set, &stack[index], &locale)
-                && !stack.contains(&alias)
-            {
-                stack.insert(index + 1, alias);
-            }
-        }
-        stack
-    }
-
-    fn localized_name(set: &IDWriteFontSet, family: &str, locale: &HSTRING) -> Option<String> {
-        // SAFETY: both names are NUL-terminated through the query. The
-        // output slice includes room for the terminator of the first value.
-        unsafe {
-            let names = set
-                .GetMatchingFonts(
-                    &HSTRING::from(family),
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                )
-                .ok()?
-                .GetPropertyValues2(DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, locale)
-                .ok()?;
-            if names.GetCount() == 0 {
-                return None;
-            }
-            let len = names.GetStringLength(0).ok()? as usize;
-            let mut value = vec![0; len + 1];
-            names.GetString(0, &mut value).ok()?;
-            String::from_utf16(&value[..len]).ok()
-        }
-    }
-
-    // GPUI's Windows font IDs identify requests rather than physical faces;
-    // even a single-weight family gets distinct IDs for 400 and 600. Its
-    // glyph lookup can also return Some(.notdef) for a missing character.
-    pub(super) fn coverage(set: &IDWriteFontSet, family: &str) -> Option<Coverage> {
-        let name = HSTRING::from(family);
-        let face = |weight| {
-            // SAFETY: the lookup borrows a live set and NUL-terminated name;
-            // only the first match in a nonempty, local set is opened.
-            unsafe {
-                let matches = set
-                    .GetMatchingFonts(
-                        &name,
-                        weight,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .ok()?;
-                if matches.GetFontCount() == 0 {
-                    return None;
-                }
-                let reference = matches.GetFontFaceReference(0).ok()?;
-                if reference.GetLocality() != DWRITE_LOCALITY_LOCAL {
-                    return None;
-                }
-                let face = reference.CreateFontFace().ok()?;
-                if face.IsSymbolFont().as_bool() {
-                    return None;
-                }
-                let supports = |sample: &str| {
-                    sample
-                        .chars()
-                        .all(|ch| face.HasCharacter(ch as u32).as_bool())
-                };
-                Some((face.GetWeight(), supports(CHINESE), supports(LATIN)))
-            }
-        };
-        let (normal, chinese, latin) = face(DWRITE_FONT_WEIGHT_NORMAL)?;
-        let (emphasis, emphasized_chinese, emphasized_latin) = face(DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-        Coverage::usable(
-            chinese && emphasized_chinese,
-            latin && emphasized_latin,
-            normal == emphasis,
-        )
-    }
 }
 
 #[cfg(test)]
