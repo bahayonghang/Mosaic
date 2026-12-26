@@ -2,12 +2,21 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export_actions;
+mod import_actions;
+mod overlay_guard;
+mod page_nav;
 mod pixel_mark;
 mod root_plugin;
 mod settings_popover;
 mod shell;
+mod shortcuts;
+mod sidebar_host;
+mod status_bar;
 mod theme_bridge;
 mod title_bar;
+mod toolbar;
+mod viewport;
 
 use gpui_kit::{
     AppContext as _, Bounds, Font, Pixels, Size, TaskExt as _, TextSystem, TitlebarOptions,
@@ -16,10 +25,11 @@ use gpui_kit::{
     px, size,
 };
 use mosaic_core::{
-    material::{BackdropPreference, MaterialInput, resolve_material},
+    material::{MaterialInput, resolve_material},
+    settings::load_settings,
     theme::{
         CJK_FONT_FALLBACKS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
-        MIN_WINDOW_WIDTH, MONO_FONT_CANDIDATES, ThemeMode, UI_FONT_CANDIDATES,
+        MIN_WINDOW_WIDTH, MONO_FONT_CANDIDATES, UI_FONT_CANDIDATES,
     },
     windows_os::query_os_capabilities,
 };
@@ -131,13 +141,14 @@ fn main() {
             );
             log::info!("{font_probe_summary}");
 
-            // Seed OS capability + R1 material state before the first window frame
+            // Seed OS capability + persisted settings + R1 material state before first frame
             let initial_os = query_os_capabilities(false);
+            let initial_settings = load_settings(initial_os.windows_build);
             cx.set_reduce_motion(initial_os.reduce_motion);
             let initial_resolved = resolve_material(&MaterialInput {
-                theme: ThemeMode::System,
-                backdrop: BackdropPreference::Mica,
-                in_app_reduce_transparency: false,
+                theme: initial_settings.theme,
+                backdrop: initial_settings.backdrop,
+                in_app_reduce_transparency: initial_settings.reduce_transparency,
                 runtime_backdrop_error: None,
                 os: initial_os,
             });

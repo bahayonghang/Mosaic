@@ -16,8 +16,18 @@ mosaic-nsh.workspace = true
 gpui-kit.workspace = true
 nsh-platform-gpui.workspace = true
 nsh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+open.workspace = true
+rfd.workspace = true
+image.workspace = true
+smallvec.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

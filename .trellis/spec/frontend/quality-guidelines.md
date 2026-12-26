@@ -1,47 +1,48 @@
 # Quality Guidelines
 
-> Code quality standards for frontend development.
+> Three-seam verification strategy, Seam 3 headless GPUI regressions, and Design Atlas Windows Dual-Track QA.
 
 ---
 
-## Commands (established by task `10-06-app-shell`, 2026-10-06)
+## Mandatory Local Gates
 
 ```bash
-pnpm typecheck   # tsc --noEmit, strict mode, noUnusedLocals/Parameters
-pnpm lint        # eslint: typescript-eslint recommended + react-hooks
-pnpm test        # vitest run (jsdom)
+just fetch-pdfium   # stage SHA-256 verified chromium/8179 pdfium.dll (once per checkout)
+just ci             # cargo fmt --all -- --check + clippy -D warnings + cargo test --workspace
+just tree-gpui      # verify single gpui-fast instance across gpui-kit and nsh-platform-gpui
+just bench-24mp     # release 24 MP (6000x4000) incremental latency/memory + multi-page PDF benchmark
 ```
 
-All three must pass before a task is reported complete.
+All checks in `just ci` and `just tree-gpui` must pass before committing.
 
-## Testing
+## Three Testing Seams
 
-- vitest with `globals: true` and jsdom. `src/test/setup.ts` stubs `matchMedia` and `ResizeObserver` because jsdom lacks them.
-- Pure logic (mosaic math, naming, store reducers) gets unit tests. UI behavior that needs Tauri APIs is checked manually in `pnpm tauri dev`.
+### Seam 1 — Core Domain & PDF (`crates/mosaic-core`)
 
-## Dev server
+- Co-located unit tests cover workspace deduplication, recursive import scanning, header-level pixel-cap rejection (`16384×16384`), EXIF orientation normalization, dirty-region mosaic pixel parity against `render_full_reference`, per-page Undo/Redo, direct RGBA export (JPG/PNG/WebP/BMP, EXIF stripping, `same-file` NTFS hard-link rejection, atomic `_2.._9999` collision creation, partial-file cleanup), versioned JSON settings round-trips, and live PDFium + `lopdf` fixture tests verifying **Redacted Page Replacement**.
 
-- Vite runs on port 5180 (HMR 5181). Windows on the development machine reserves TCP 1190-2621 (Hyper-V exclusion ranges), so the template default 1420 fails to bind. Check `netsh interface ipv4 show excludedportrange protocol=tcp` before changing the port.
+### Seam 2 — Theme Contrast, R1 Material Table & Static Style Guards
 
-## Browser preview without Tauri
+- `crates/mosaic-core/src/theme.rs` enforces unrounded WCAG 2.2 AA contrast thresholds across all 6 token groups plus `alpha == 1.0` on OLED and opaque fallbacks.
+- `crates/mosaic-core/src/material.rs` verifies every branch of the R1 priority truth table.
+- `crates/mosaic-app/tests/style_guard.rs` statically enforces all 7 Design Atlas Windows GPUI + NSH source rules (see [Component Guidelines](./component-guidelines.md)).
 
-- `src/dev/browserMocks.ts` is loaded only when `import.meta.env.DEV` is true and `window.__TAURI_INTERNALS__` is absent. It mocks the IPC (`read_file` reads through Vite `/@fs/`, `scan_paths` echoes the given paths) and exposes `window.__mosaic.useDocStore` for manual checks. Production builds never include it.
-- Tests use `mockWindows("main")` and `mockIPC` from `@tauri-apps/api/mocks` in `src/test/setup.ts`.
-- `src/test/setup.ts` also stubs `ImageData`; jsdom has no canvas, so canvas compositing is checked in a browser, not in vitest.
-- The browser mock answers `export_image` / `write_export` with `C:\mock\exported<suffix>.png` (suffix from `settingsStore`, because `mockIPC` drops request headers) and stores the request body in `window.__lastExport`. It answers `plugin:app|version` with the `package.json` version and records `plugin:opener|open_url` in `window.__lastOpenUrl`. `window.__mosaic` exposes `useDocStore` and `useSettingsStore`.
-- When the preview pane is hidden or covered, the page draws no frames (`requestAnimationFrame` never fires). Radix exit animations then never finish, so a closed dialog or menu stays in the DOM and blocks the next open. Reload the page between dialog checks in that state.
-- Vite serves modules changed by HMR with a `?t=` query, also after a page reload. To call app modules from the console, import the URL found in `performance.getEntriesByType("resource")`, otherwise a second module instance with a separate store is created.
+### Seam 3 — Headless GPUI Desktop Regression Suite (`#[gpui_kit::test]`)
 
-## Canvas memory (established by task `10-06-pdf-mosaic`)
+`crates/mosaic-app` enables `gpui-kit`'s `test-support` feature strictly in `[dev-dependencies]` and runs real GPUI layout/focus/input/window-close tests inside `just ci` using `TestAppContext`, `TestSupportExt`, and `TestWindowExt`:
 
-- A GPU-backed 2D canvas (the default for `OffscreenCanvas` and `<canvas>`) keeps its pixel memory until garbage collection, also after `width = 0`. Code that creates one canvas per page in a loop grows by one page of RGBA per iteration (16 MB per A4 page at 200 DPI; 100 pages reached 2 GB).
-- Canvases created in a loop use `getContext("2d", { willReadFrequently: true })` (CPU-backed) and are resized to 0 after use. `renderComposite` does this; the on-screen `PageRenderer` keeps the GPU canvas.
-- `ImageBitmap.close()` releases memory at once.
+- `overlay_guard.rs`: shortcut & file-drop suppression under Settings/About/ConfirmDialog, single-level layered `Escape`, and keyboard focus restoration to `titlebar-settings-trigger` in both empty and non-empty workspaces.
+- `sidebar_host.rs`: `0px` collapse/restore, `Ctrl+B` shortcut gating under `overlay_active`, and preserved expanded width (`180..=420px`).
+- `toolbar.rs`: zero-overflow layout verification across `900×600` (`660px` content pane with `240px` sidebar) and `1280×800` in both Rect and Brush modes, slider interaction, and export-lock disabling.
+- `status_bar.rs` & `viewport.rs`: `tabular-nums` dimension/zoom formatting, cursor-anchored zoom clamping (`5%–800%`), and rotation display sync.
+- `shortcuts.rs`: focus-aware `Space` pan safety (never hijacks buttons/sliders/inputs/popovers), window blur & deactivation reset, and text-input shortcut suppression.
+- `import_actions.rs` & `export_actions.rs`: overlay drop gating, opaque toast `"打开文件夹"` reveal wiring, and `simulate_close()` Close Guard confirmation flow.
+- `page_nav.rs` & `shell.rs`: activated-window `PageNav` `Escape` draft cancellation without blur-commit jumps, page clamping (`1..=count`), `"本页已打码"` badge, and mixed image/PDF batch export state transitions.
 
-## End-to-end checks in the real window (established by task `10-06-image-mosaic-editor`)
+## Design Atlas Windows Dual-Track Real-Host Verification
 
-- Build the debug binary (`cargo build --manifest-path src-tauri/Cargo.toml`) and start it with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` while `pnpm dev` runs. `http://127.0.0.1:9333/json` lists the page; `Runtime.evaluate` over its WebSocket runs JS against the real IPC, and `Page.captureScreenshot` captures the real WebView2 rendering.
-- A title-bar close is simulated by posting `WM_CLOSE` to the window handle. JS `getCurrentWindow().close()` needs `core:window:allow-close`, which the app does not grant.
-- Write test scripts that contain Windows paths with the Write tool. Bash heredocs turn `\\` into `\` inside the script.
-- A second instance with other `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` fails to start while the first one uses the same WebView2 user data folder. Set `WEBVIEW2_USER_DATA_FOLDER` to a separate folder, and build to a separate `CARGO_TARGET_DIR` when the first binary is still locked.
-- Memory: sum `PrivateMemorySize64` over `mosaic.exe` and its child processes (WebView2 browser, renderer, GPU) every 100-200 ms. One sample per second misses the short peak while a large IPC body is sent.
+Headless tests verify layout, focus, and state logic, while real Windows GPU composition, DWM backdrop materials, and DPI scaling require host verification per `DESIGN.md`:
+
+- **Track A (Background / Structural)**: Non-activating window capture + `UIAutomationClient` AccessKit tree snapshot using deterministic `accessibility_id`s at `125%` and `150%` DPI, plus opaque fallback verification (High Contrast / Reduce Transparency / OLED Pure Black / Windows 10).
+- **Track B (Foreground / Visual & Performance)**: Unobstructed foreground DWM readback, title-bar Mica pixel sampling, Windows 11 Snap Layouts `WM_NCHITTEST` check, `900×600` and `1280×800` narrow-window checks, release 24 MP (`6000×4000`) `< 33 ms` incremental dirty-region and `<= 2.5×` working-memory verification (`just bench-24mp`), zero UI-thread stalls during block-size slider drag, multi-page PDF timing, and PresentMon `60 s` idle `<= 1` frame budget.
+- **Honest reporting**: Any host check not executed on the current machine must be marked explicitly as `unverified` in `DESIGN.md` `Known Gaps` or the QA report—never inferred from headless tests.

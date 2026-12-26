@@ -1,70 +1,53 @@
 # Directory Structure
 
-> How frontend code is organized in this project.
+> How pure-Rust desktop UI code is organized across `crates/mosaic-nsh` and `crates/mosaic-app`.
 
 ---
 
-## Layout (established by task `10-06-app-shell`, 2026-10-06)
+## Embedded NSH Surfaces (`crates/mosaic-nsh`)
 
-```
-src/
-  main.tsx, App.tsx       entry and top-level layout
-  components/ui/          shadcn/ui generated primitives (do not hand-restyle; see component-guidelines)
-  components/layout/      app chrome: Toolbar, Sidebar, StatusBar, EmptyState, PixelMark, Kbd
-  features/<feature>/     feature logic: import/, editor/, export/, pdf/
-  store/                  zustand stores (`docStore.ts`) and the shared document model (`types.ts`)
-  lib/                    constants.ts (supported extensions), utils.ts (`cn`)
-  styles/globals.css      Tailwind entry and theme tokens
-  test/setup.ts           vitest setup (jest-dom matchers, jsdom stubs)
-```
-
-## Editor and export (established by task `10-06-image-mosaic-editor`, 2026-10-06)
-
-```
-src/features/editor/
-  mosaicEngine.ts        pure math: blockMean, snapRect, strokeBounds, defaultBlock, defaultRadius, slider limits
-  mosaic.worker.ts       blockMean for pages > 4 MP
-  pageRenderer.ts        PageRenderer (composite of one page), opsDelta, renderComposite, active renderer registry
-  tools/                 rectTool, brushTool: one press-to-release gesture -> one MosaicOp
-  Viewport.tsx           visible canvas, zoom/pan transform, pointer gestures, preview rect and brush cursor
-  useShortcuts.ts        editor keys (Ctrl+O stays in features/import)
-src/features/export/
-  exporters.ts           registry Record<DocKind, Exporter>; the PDF task registers `pdf`
-  exportImage.ts         composite -> PNG -> invoke("export_image")
-  exportActions.ts       exportCurrent, saveAsCurrent, exportAll (toasts, exportedVersion)
-  useCloseGuard.ts, CloseGuard.tsx   close confirmation (E15)
-src/store/editorStore.ts tool, per-document block and brush sizes, zoom, ViewApi
+```text
+crates/mosaic-nsh/
+  Cargo.toml                 depends on mosaic-core, nsh-core, nsh-base, serde, serde_json
+  src/
+    lib.rs                   exports all 5 surfaces + ui_sets() registering nsh_base::registry()
+    ui.rs                    app-owned narrow semantic UI wrapper over nsh/base (sole nsh_base style gate)
+    empty_state.rs           EmptyStateSurface (PixelMark, drop guidance, Open Files / Open Folder)
+    folder_tree.rs           FolderTreeSurface (nested tree, 3px terracotta pill, counts, unexported dots)
+    settings_surface.rs      SettingsSurface & SettingsDraftState (export suffix, 4-mode theme, OS-stratified backdrop)
+    about_surface.rs         AboutSurface (runtime version, non-overwriting copy, repository external link)
+    confirm_dialog.rs        ConfirmDialogSurface (RemoveDocument, ResetWorkspace, CloseWindow with tabular-nums)
 ```
 
-## Workspace (established by task `10-07-workspace-reset`, 2026-10-07)
+## GPUI Kit Host Shell (`crates/mosaic-app`)
 
+```text
+crates/mosaic-app/
+  Cargo.toml                 depends on mosaic-core, mosaic-nsh, gpui-kit (gpui-fast), nsh-platform-gpui, rfd, open, log
+  src/
+    main.rs                  entry point, DirectWrite font probing, window clamping, MosaicRootPlugin registration
+    shell.rs                 MosaicShell top-level view: AppView hosting, HostChannel bridge, doc sessions, export/close guard
+    root_plugin.rs           MosaicRootPlugin: CJK FontFallbacks, global tnum, line-height, transparent_black vs window_bg
+    theme_bridge.rs          sole Hsla projection from mosaic_core::theme::ThemeTokens to GPUI Kit and NSH Theme
+    title_bar.rs             uncached 32px custom title bar (PixelMark, material pill, active doc, Snap Layouts 46x32 captions)
+    pixel_mark.rs            4x4 PixelMark vector/tile identity rendered from PIXEL_MARK_TILES
+    settings_popover.rs      flat opaque .shadow_none() Popover anchored to titlebar-settings-trigger
+    sidebar_host.rs          Folder Tree host sizing (180..=420px, default 240px, 0px collapse/restore, Ctrl+B)
+    toolbar.rs               40px adaptive editing toolbar (4 responsive ToolbarTiers, single-layer sliders, overflow Popover)
+    viewport.rs              strictly opaque GPUI RenderImage canvas, 5%-800% cursor-anchored zoom, Rect/Brush/Hand gestures
+    status_bar.rs            28px status bar (tabular-nums dimensions, PageNav slot, export progress, zoom controls)
+    page_nav.rs              PDF PageNav widget (Prev/Next, clamped 1..=count jump input, redacted badge, Escape draft cancel)
+    shortcuts.rs             centralized WorkspaceShortcut router, text-input & overlay suppression, SpacePanState safety
+    overlay_guard.rs         OverlayInputGuard bridging OverlayStack into key-down and .can_drop() with focus restoration
+    import_actions.rs        rfd::AsyncFileDialog pickers, background scan spawn, opaque drop banner, ImportToast
+    export_actions.rs        rfd Save As builders (image/PDF), detached explorer /select reveal, ShellToast, Close Guard helper
+  tests/
+    style_guard.rs           static source scanner enforcing Design Atlas Windows GPUI & NSH invariants
 ```
-src/features/workspace/
-  resetWorkspace.ts      release all documents, clear docStore, reset editorStore
-  ResetButton.tsx        toolbar reset button + confirmation AlertDialog
-```
 
-## Settings (established by task `10-07-settings-and-about`, 2026-10-07; page shell by `10-07-settings-page`)
+## Dependency & Boundary Rules
 
-```
-src/features/settings/
-  SettingsMenu.tsx       toolbar gear + dropdown; owns the about dialog; settings opens via callback
-  SettingsPage.tsx       full-window settings; draft suffix, live example, validation
-  settingsPageOpen.ts    `[data-settings-page]` query for workspace listeners
-  AboutDialog.tsx        name, version (`getVersion`), description, repository link (opener plugin)
-src/lib/exportName.ts    DEFAULT_EXPORT_SUFFIX, suffixError, suffixedName (shared with Rust rule)
-src/store/settingsStore.ts  persisted user settings
-```
-
-## Sidebar (established by task `10-07-sidebar-folder-tree`, 2026-10-07)
-
-```
-src/features/sidebar/
-  buildTree.ts           folder tree of the open documents, ancestorKeys
-```
-
-## Rules
-
-- Import with the `@/` alias (maps to `src/`), not deep relative paths across folders.
-- Tests sit next to the file they test: `Foo.tsx` -> `Foo.test.tsx`.
-- `src/lib/constants.ts` `SUPPORTED_EXTENSIONS` must match the Rust list in `src-tauri/src/commands/files.rs`.
+- **`mosaic-nsh` stays platform-agnostic**: `crates/mosaic-nsh` depends on `mosaic-core`, `nsh-core`, and `nsh-base` only—never `gpui-kit`, `nsh-platform-gpui`, `rfd`, or `windows-sys`.
+- **Single narrow UI wrapper**: All Embedded NSH feature surfaces (`empty_state.rs`, `folder_tree.rs`, `settings_surface.rs`, `about_surface.rs`, `confirm_dialog.rs`) consume `crate::ui::*` exclusively—zero direct `nsh_base` imports or raw `nsh_base` styling outside `crates/mosaic-nsh/src/ui.rs` (enforced by `crates/mosaic-app/tests/style_guard.rs`).
+- **Single `gpui-fast` version**: `gpui-kit` and `nsh-platform-gpui` must unify onto one `gpui-fast` instance (`just tree-gpui`).
+- **Co-located Seam 3 tests**: Headless `#[gpui_kit::test]` regression suites live inside `#[cfg(test)] mod tests` of the module they verify (`overlay_guard.rs`, `sidebar_host.rs`, `toolbar.rs`, `status_bar.rs`, `viewport.rs`, `shortcuts.rs`, `import_actions.rs`, `export_actions.rs`, `page_nav.rs`, `shell.rs`).

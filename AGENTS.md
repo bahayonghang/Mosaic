@@ -28,31 +28,45 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 # Mosaic
 
-Mosaic 用来快速给图片打码，包括 JPG 和其他常见图片格式，也包括 PDF。
+Mosaic 用来快速给图片和 PDF 打马赛克，所有编辑均执行**非覆盖导出（Non-Overwriting Export）**，绝不覆盖原文件。
 
-技术栈：Rust Cargo workspace，桌面端采用 **Host Shell**（`gpui-kit` on `gpui-fast`）嵌入纯 Rust **Embedded NSH Surface**（`nsh-platform-gpui`，关闭 QuickJS），遵循 [DESIGN.md](./DESIGN.md)（`style:native-glass` / `terracotta`）、[GLOSSARY.md](./GLOSSARY.md) 与 [docs/adr/](./docs/adr/)。
+技术栈：纯 Rust Cargo workspace，桌面端采用 **Host Shell**（`gpui-kit` on `gpui-fast`）嵌入纯 Rust **Embedded NSH Surface**（`nsh-platform-gpui`，关闭 QuickJS），PDF 渲染与**已打码页替换（Redacted Page Replacement）**使用 `pdfium-render`（绑定版本锁定的本地 `pdfium.dll`），遵循 [DESIGN.md](./DESIGN.md)（`style:native-glass` / `terracotta`）、[GLOSSARY.md](./GLOSSARY.md) 与 [docs/adr/](./docs/adr/)。
 
 Workspace 结构：
-- `crates/mosaic-core/` — 无头领域核心、Design Atlas 单源主题令牌、R1 材质表与 Windows 系统探测
-- `crates/mosaic-nsh/` — 纯 Rust NSH 共享窄 UI 封装层（封装 `nsh/base`）与嵌入式声明式业务面板
-- `crates/mosaic-app/` — GPUI Kit 宿主壳、32px 自绘标题栏、主题投影桥、嵌入 `AppView` 与样式守卫测试
+- `crates/mosaic-core/` — 无头领域核心（工作区与导入扫描、EXIF/像素上限加载、脏区并行马赛克与每页撤销重做、直接 RGBA 非覆盖导出与 `same-file` 防护、PDFium 动态渲染与已打码页替换、版本化 JSON 设置、Design Atlas 单源主题令牌、R1 材质表与 Windows DWM/OS 探测）
+- `crates/mosaic-nsh/` — 纯 Rust NSH 共享窄 UI 封装层（`ui.rs` 封装 `nsh/base`）与嵌入式声明式业务面板（`EmptyState`、`FolderTree`、`Settings`、`About`、`ConfirmDialog`）
+- `crates/mosaic-app/` — GPUI Kit 宿主壳（`32px` 非缓存自绘标题栏、`40px` 自适应工具栏、`28px` 状态栏与 `PageNav`、不透明打码视口、主题投影桥、快捷键/遮罩/关闭守卫、静态样式守卫与 Seam 3 无头回归测试）
+- `scripts/` & `Packager.toml` — 版本锁定 PDFium 获取校验（`fetch_pdfium.py`）与 Windows NSIS/MSI 打包脚本（`package_windows.py`）
 
-开发和构建命令：
+开发、验证与打包命令：
 
 ```bash
 just help
+just fetch-pdfium
 just dev
 just ci
 just build
+just package
+just tree-gpui
+just bench-24mp
 ```
 
-等价 Cargo 命令：
+等价 Cargo / Python 命令：
 
 ```bash
+python scripts/fetch_pdfium.py
 cargo run -p mosaic-app
 cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo build --release -p mosaic-app
+python scripts/package_windows.py
+cargo tree -i gpui-fast
+cargo test --release -p mosaic-core --test perf_24mp -- --nocapture
 ```
+
+三层测试接缝（Testing Seams）：
+- **Seam 1（Core & PDF）**：`crates/mosaic-core` 单元测试与 `perf_24mp` 释放态基准（EXIF/像素上限、脏区马赛克、直接 RGBA 非覆盖导出与 NTFS 硬链接防护、版本化 JSON 设置、PDFium 渲染与已打码页替换）。
+- **Seam 2（Theme, Contrast & Style Guards）**：全 6 组 WCAG 2.2 AA 对比度与 R1 材质真值表测试 + `crates/mosaic-app/tests/style_guard.rs` 静态源码守卫。
+- **Seam 3（Headless GPUI & Windows Dual-Track QA）**：`crates/mosaic-app` 内 `#[gpui_kit::test]` 无头回归（遮罩拦截/分层 `Escape`/焦点恢复、侧栏折叠、`900×600` 与 `1280×800` 工具栏降级、`Space` 安全、`PageNav` `Escape` 取消、导出锁与关闭守卫）+ Design Atlas Windows Track A/B 实机验证协议。
 
 不得假定任何尚未写在本仓库或 `.trellis/spec/` 中的目录布局或编码约定。
 

@@ -1,13 +1,29 @@
-# Database Guidelines
+# Persistence & Bounded Memory Guidelines
 
-> Persistence conventions for this project.
+> Local configuration persistence and deterministic working-memory budgets for Mosaic.
 
 ---
 
-## Current State
+## Local Persistence Model
 
-No application code exists in this repository, so no database or persistence convention is established.
+Mosaic is an offline local desktop tool with no SQL or embedded database. User preferences persist as a single versioned JSON file managed by `crates/mosaic-core/src/settings.rs`.
 
-Do not infer libraries, directory layout, error handling, logging, state, types, or quality tooling.
+### Settings File (`%APPDATA%\Mosaic\settings.json`)
 
-Do not assume a data-access approach, schema, migration process, naming rule, or transaction pattern. Do not add examples until the repository contains them.
+- **Dynamic path resolution**: Resolve via `directories::BaseDirs::new().map(|d| d.config_dir().join("Mosaic").join("settings.json"))`. Never hardcode OS user profile paths.
+- **Versioned schema**: `AppSettings` carries `schema_version: u32` (`SETTINGS_SCHEMA_VERSION = 1`), `export_suffix: String` (default `"_打码版"`), `theme: ThemeMode` (`system | light | dark | black`), `backdrop: BackdropPreference` (`mica | mica_alt | acrylic | solid`), and `reduce_transparency: bool`.
+- **Forward compatibility**: Preserve unknown top-level JSON keys verbatim across load/save round-trips via `#[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>`.
+- **Graceful fallback**: Missing, unreadable, non-object, or syntactically invalid JSON falls back to `AppSettings::default_for_os(windows_build)` (`Mica` on Windows 11 `>= 22621`, opaque `Solid` on Windows 10 or non-Windows). An invalid persisted `export_suffix` falls back to `DEFAULT_EXPORT_SUFFIX` without discarding valid sibling fields.
+- **Atomic writes**: `save_settings_to` creates parent directories as needed, serializes pretty-printed JSON with a trailing newline, writes to a same-directory PID-suffixed temp file (`.<file>.tmp.<pid>`), renames into place, and removes the temp file on rename failure.
+
+## Working Memory & Cache Budgets
+
+- **Raster redaction buffers (`MosaicSurfaceBuffer` in `mosaic.rs`)**:
+  - Holds one immutable `Arc<SourceImage>` (`1.0×` RGBA) and one mutable `composite_rgba` (`1.0×` RGBA), keeping `allocated_working_bytes()` at `2.0×` source RGBA (gated `<= 2.5×` on `24 MP` `6000×4000` in `crates/mosaic-core/tests/perf_24mp.rs`).
+  - Pre-decode header validation in `image_loader.rs` enforces `MAX_DECODED_IMAGE_PIXELS` (`16384 × 16384 = 268,435,456` px) and tight decoder `Limits::max_alloc` before allocating full pixel buffers.
+- **Bounded PDF page cache (`PdfPageCache` in `pdf.rs`)**:
+  - Defaults to `PDF_DEFAULT_CACHE_MAX_ENTRIES = 8` and `PDF_DEFAULT_CACHE_MAX_BYTES = 128 * 1024 * 1024` (`128 MiB`) per PDF document, keyed by `PdfCacheKey { page_index, render_w, render_h }`.
+  - Eviction (`insert`) and teardown (`clear`) explicitly drop evicted `Arc<SourceImage>` entries so memory is reclaimed deterministically when switching pages, removing documents, or resetting the workspace.
+- **Direct RGBA export (`export.rs` & `pdf.rs`)**:
+  - Raster exports encode directly from RGBA8 bytes into the target stream (`JpegEncoder` q92 over white-flattened RGB8, `PngEncoder` RGBA8, lossless `WebPEncoder` RGBA8, `BmpEncoder` white-flattened RGB8) with zero intermediate PNG round-trips and zero source EXIF/tEXt metadata copy.
+  - PDF exports serialize pages sequentially through `pdfium-render` using **Redacted Page Replacement** (clearing objects/annotations on edited pages in place and replacing with a `200 DPI` capped-at-`8192px` JPEG `q=92` image) so untouched pages remain compact vectors.

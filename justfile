@@ -54,10 +54,35 @@ test:
 [group('quality')]
 ci: fmt-check clippy test
 
+# 下载、校验 SHA-256 并部署版本锁定的 PDFium 动态库（不依赖系统 PATH）
+[group('build')]
+fetch-pdfium *args:
+    python scripts/fetch_pdfium.py {{args}}
+
 # 构建 release 桌面可执行文件
 [group('build')]
 build:
     cargo build --release -p mosaic-app
+
+# 构建并校验 Windows NSIS（简体中文向导）与 MSI 安装包（内置锁定版本 pdfium.dll）
+[group('package')]
+package *args:
+    python scripts/package_windows.py {{args}}
+
+# 仅构建并校验 Windows NSIS（简体中文向导）安装包
+[group('package')]
+package-nsis *args:
+    python scripts/package_windows.py --formats nsis {{args}}
+
+# 仅构建并校验 Windows MSI（WiX zh-CN）安装包
+[group('package')]
+package-msi *args:
+    python scripts/package_windows.py --formats msi {{args}}
+
+# 运行可复现的 24 MP 脏区性能/内存与 5 页 PDF 基准测试（release 模式）
+[group('bench')]
+bench-24mp: fetch-pdfium
+    cargo test --release -p mosaic-core --test perf_24mp -- --nocapture
 
 # 校验 gpui-fast 仅存在单一版本实例
 [group('build')]

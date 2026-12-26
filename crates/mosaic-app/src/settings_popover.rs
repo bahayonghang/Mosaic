@@ -6,7 +6,8 @@
 //! with desktop arrow cursor (`DA15`, zero `.cursor_pointer()`).
 
 use gpui_kit::{
-    Anchor, AnyElement, FontWeight, IntoElement, ParentElement as _, Styled as _, WeakEntity,
+    Anchor, AnyElement, FocusHandle, FontWeight, IntoElement, ParentElement as _, Styled as _,
+    WeakEntity,
     assets::IconName as LucideIcon,
     component::{
         Icon, IconName, Sizable as _,
@@ -22,7 +23,9 @@ use mosaic_core::{
     theme::{META_PX, RADIUS_CARD, RADIUS_CONTROL, ThemeMode, ThemeTokens},
 };
 
-use crate::{shell::MosaicShell, theme_bridge::to_gpui_hsla};
+use crate::{
+    overlay_guard::TITLEBAR_SETTINGS_TRIGGER_ID, shell::MosaicShell, theme_bridge::to_gpui_hsla,
+};
 
 fn theme_mode_label(mode: ThemeMode) -> &'static str {
     match mode {
@@ -42,12 +45,26 @@ fn backdrop_pref_label(pref: BackdropPreference) -> &'static str {
     }
 }
 
+/// Builds the persistent `32px` title-bar Settings & About trigger `Button` with caller-owned
+/// `FocusHandle` attached directly so keyboard focus restoration lands on the interactive trigger
+/// and `Enter`/`Space` opens the popover immediately (`#3` AC5).
+pub(crate) fn settings_trigger_button(settings_trigger_focus: &FocusHandle) -> Button {
+    Button::new(TITLEBAR_SETTINGS_TRIGGER_ID)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(LucideIcon::Settings).xsmall())
+        .label("外观与关于")
+        .accessibility_label("外观、材质与关于 Mosaic")
+        .track_focus(settings_trigger_focus)
+}
+
 /// Renders the persistent always-reachable Settings & About trigger and flat opaque `Popover`.
 pub fn render_settings_popover(
     shell: WeakEntity<MosaicShell>,
     material: &MaterialInput,
     resolved: &ResolvedMaterial,
     font_probe_summary: &str,
+    settings_trigger_focus: &FocusHandle,
 ) -> AnyElement {
     let tokens = resolved.tokens;
     let current_theme = material.theme;
@@ -68,20 +85,48 @@ pub fn render_settings_popover(
         .rounded(px(RADIUS_CARD))
         .p_3()
         .w(px(304.0))
-        .trigger(
-            Button::new("titlebar-settings-trigger")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(LucideIcon::Settings).xsmall())
-                .label("外观与关于")
-                .accessibility_label("外观、材质与关于 Mosaic"),
-        )
+        .trigger(settings_trigger_button(settings_trigger_focus))
         .content(move |_popover_state, _window, cx| {
             let mut panel = div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .text_color(to_gpui_hsla(tokens.ink));
+
+            // 0. Embedded NSH Settings & About surface launchers
+            let shell_open_settings = shell.clone();
+            let settings_state_entity = cx.entity();
+            let shell_open_about = shell.clone();
+            let about_state_entity = cx.entity();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(section_heading("工作台面板", &tokens))
+                    .child(menu_option_row(
+                        "open-nsh-settings".to_owned(),
+                        "打开完整设置（导出后缀与外观）…",
+                        false,
+                        &tokens,
+                        move |window, cx| {
+                            let _ =
+                                shell_open_settings.update(cx, |s, cx| s.open_settings(window, cx));
+                            settings_state_entity.update(cx, |st, cx| st.dismiss(window, cx));
+                        },
+                    ))
+                    .child(menu_option_row(
+                        "open-nsh-about".to_owned(),
+                        "关于 Mosaic…",
+                        false,
+                        &tokens,
+                        move |window, cx| {
+                            let _ = shell_open_about.update(cx, |s, cx| s.open_about(window, cx));
+                            about_state_entity.update(cx, |st, cx| st.dismiss(window, cx));
+                        },
+                    )),
+            );
+            panel = panel.child(menu_divider(&tokens));
 
             // 1. Theme mode section
             let mut theme_group = div()

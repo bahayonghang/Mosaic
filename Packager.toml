@@ -1,0 +1,50 @@
+# Mosaic Windows desktop packaging configuration for `cargo-packager` (0.11.8).
+# Bundles `target/release/mosaic-app.exe`, application icons, and the pinned
+# SHA-256-verified `pdfium.dll` directly in the application install directory
+# beside `mosaic-app.exe` (zero WebView2 or external `PATH` dependency).
+
+name = "mosaic-app"
+product-name = "Mosaic"
+# WiX MSI strictly requires numeric `major.minor.patch[.build]` versions;
+# corresponds to workspace version `0.3.0-alpha.1` in `Cargo.toml`.
+version = "0.3.0"
+identifier = "io.mosaic.desktop"
+publisher = "Mosaic"
+description = "Fast Windows desktop tool for irreversible mosaic redaction on images and PDFs"
+homepage = "https://github.com/bahayonghang/Mosaic"
+copyright = "MIT License - Mosaic"
+category = "Utility"
+
+out-dir = "target/release/packager"
+binaries-dir = "target/release"
+formats = ["nsis", "wix"]
+
+icons = [
+    "assets/icons/icon.ico",
+    "assets/icons/icon.png",
+]
+
+[[binaries]]
+path = "mosaic-app"
+main = true
+
+# Place verified `pdfium.dll` directly beside `mosaic-app.exe` in `$INSTDIR` / `INSTALLDIR`
+# so `mosaic_core::pdf::resolve_pdfium_dll_path()` resolves `<exe_dir>/pdfium.dll`
+# with zero `PATH` lookup.
+[[resources]]
+src = "target/release/pdfium.dll"
+target = "pdfium.dll"
+
+[windows]
+allow-downgrades = true
+
+[nsis]
+languages = ["SimpChinese"]
+installer-icon = "assets/icons/icon.ico"
+installer-mode = "currentUser"
+compression = "lzma"
+display-language-selector = false
+appdata-paths = ["$APPDATA\\Mosaic"]
+
+[wix]
+languages = ["zh-CN"]

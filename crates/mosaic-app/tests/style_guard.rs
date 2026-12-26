@@ -8,7 +8,10 @@
 //! 4. Zero unguarded `Tooltip::new(` calls.
 //! 5. Zero `.cached(` in `crates/mosaic-app/src/title_bar.rs` (breaks Windows 11 Snap Layouts).
 //! 6. Zero `PointerEvents::None` inside `.style_when(` in `crates/mosaic-nsh/src/` (UTF-8 safe).
-//! 7. Zero `.cursor_pointer()` on desktop command buttons in `title_bar.rs` / `settings_popover.rs`.
+//! 7. Zero `.cursor_pointer(` across all of `crates/mosaic-app/src/` and `crates/mosaic-nsh/src/`,
+//!    and zero `Cursor::Pointer` outside `crates/mosaic-nsh/src/ui.rs` (desktop anti-Web-inertia `DA15`).
+//! 8. Zero `nsh_base` imports or references outside `crates/mosaic-nsh/src/ui.rs` across
+//!    `crates/mosaic-nsh/src/` (narrow UI wrapper boundary).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,28 @@ fn has_style_when_pointer_events_none(source: &str) -> bool {
     false
 }
 
+/// Checks whether a line of production code references the `nsh_base` crate identifier
+/// (word-boundary safe so identifiers like `my_nsh_base_wrapper` wouldn't false-positive).
+fn contains_nsh_base_reference(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = b"nsh_base";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx == bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn relative_unix(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -115,8 +140,9 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
         let is_theme_bridge = rel == "crates/mosaic-app/src/theme_bridge.rs";
         let is_root_plugin = rel == "crates/mosaic-app/src/root_plugin.rs";
         let is_title_bar = rel == "crates/mosaic-app/src/title_bar.rs";
-        let is_settings_popover = rel == "crates/mosaic-app/src/settings_popover.rs";
+        let is_app_crate = rel.starts_with("crates/mosaic-app/src/");
         let is_nsh_crate = rel.starts_with("crates/mosaic-nsh/src/");
+        let is_nsh_ui_wrapper = rel == "crates/mosaic-nsh/src/ui.rs";
 
         for (line_no, code) in &lines {
             // 1. DirectWrite two-weight rule (400 + 600 only)
@@ -187,10 +213,23 @@ fn enforce_design_atlas_windows_gpui_and_nsh_style_guards() {
                 ));
             }
 
-            // 7. Desktop anti-Web-inertia (`DA15`): no hand cursor on desktop command buttons
-            if (is_title_bar || is_settings_popover) && code.contains(".cursor_pointer(") {
+            // 7. Desktop anti-Web-inertia (`DA15`): zero `.cursor_pointer(` across all UI crates,
+            //    and `Cursor::Pointer` is restricted strictly to `crates/mosaic-nsh/src/ui.rs` (`ui_external_link`).
+            if (is_app_crate || is_nsh_crate) && code.contains(".cursor_pointer(") {
                 violations.push(format!(
-                    "{rel}:{line_no}: forbidden `.cursor_pointer(` on desktop command control"
+                    "{rel}:{line_no}: forbidden `.cursor_pointer(` on desktop control (DA15)"
+                ));
+            }
+            if is_nsh_crate && !is_nsh_ui_wrapper && code.contains("Cursor::Pointer") {
+                violations.push(format!(
+                    "{rel}:{line_no}: `Cursor::Pointer` is restricted to ui_external_link in crates/mosaic-nsh/src/ui.rs"
+                ));
+            }
+
+            // 8. NSH narrow UI wrapper boundary: zero `nsh_base` imports/references outside `ui.rs`
+            if is_nsh_crate && !is_nsh_ui_wrapper && contains_nsh_base_reference(code) {
+                violations.push(format!(
+                    "{rel}:{line_no}: direct `nsh_base` usage outside crates/mosaic-nsh/src/ui.rs"
                 ));
             }
         }
@@ -224,4 +263,15 @@ fn style_when_guard_handles_multibyte_chinese_text_without_panicking() {
 
     let bad_chinese = "view().child(text(\"支持中文标题\")).style_when(disabled, |s| s.pointer_events(PointerEvents::None))";
     assert!(has_style_when_pointer_events_none(bad_chinese));
+}
+
+#[test]
+fn nsh_base_boundary_guard_matches_direct_imports_and_paths() {
+    assert!(contains_nsh_base_reference(
+        "use nsh_base::{button, theme};"
+    ));
+    assert!(contains_nsh_base_reference("vec![nsh_base::registry()]"));
+    assert!(contains_nsh_base_reference("let b = nsh_base::button();"));
+    assert!(!contains_nsh_base_reference("use crate::ui::ui_button;"));
+    assert!(!contains_nsh_base_reference("let my_nsh_base_token = 1;"));
 }

@@ -10,6 +10,16 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+image.workspace = true
+pdfium-render.workspace = true
+rayon.workspace = true
+same-file.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -1,28 +1,38 @@
 # Component Guidelines
 
-> How interface pieces are built in this project.
+> Design Atlas `style:native-glass (terracotta)` composition rules and static style-guard invariants across GPUI Kit and Embedded NSH Surfaces.
 
 ---
 
-## Styling (established by task `10-06-app-shell`, 2026-10-06)
+## Single-Source Tokens & Theme Projection
 
-- Tailwind CSS v4 utility classes only. No CSS Modules, no CSS-in-JS. Global CSS lives only in `src/styles/globals.css`.
-- Colors come from theme tokens, never literal values in components: `bg-chrome` (toolbar, sidebar, status bar), `bg-canvas` (behind the image), `bg-signal` / `text-signal` (the only accent: active tool, primary action, edited marker), plus the shadcn tokens (`background`, `foreground`, `muted`, `border`, ...).
-- Dark mode follows the OS through `prefers-color-scheme`. The Tailwind `dark:` variant uses the same media query. There is no manual theme switch.
-- Icons: `lucide-react` only.
-- Font: system stack from `--font-sans` (Segoe UI Variable / Microsoft YaHei UI). No web fonts (the app runs offline).
+- **One colour source of truth**: All 17 canonical colour roles across all 6 WCAG 2.2 AA contrast-gated groups (`{light, dark, oled} × {translucent-reference, opaque-fallback}`) live exclusively in `crates/mosaic-core/src/theme.rs`.
+- **One projection bridge**: `crates/mosaic-app/src/theme_bridge.rs` is the sole site constructing GPUI or NSH `Hsla` values via `RgbaColor::to_hsla()` (`apply_to_gpui_theme` and `to_nsh_theme`). When switching GPUI polarity, update `theme.mode` first so mode reload never clobbers custom semantic tokens; explicitly set `theme.shadow = false`, `theme.colors.selection`, `title_bar`, and opaque `popover` fields afterward.
+- **Root transparency isolation**: Only `crates/mosaic-app/src/root_plugin.rs` may call `transparent_black()` (strictly when `resolved.root_transparent` is `true` for Windows 11 translucent Material Tiers; otherwise it paints solid `window_bg`).
 
-## shadcn/ui primitives
+## Static Style Guards (`crates/mosaic-app/tests/style_guard.rs`)
 
-- Add primitives with `pnpm dlx shadcn@latest add <name>`; they land in `src/components/ui/`.
-- Local changes to generated primitives are limited to: `cn` import from `@/lib/utils`, transitions restricted to color/transform (never `transition-all`), press feedback `active:scale-[0.96]`, the `signal` button variant, and the signal color for pressed toggles. Keep any new change in this list.
-- The shadcn CLI may write `import { cn } from "cn"` and add an npm package `cn`. Replace the import with `@/lib/utils` and remove the package (`pnpm remove cn`). Answer `n` when it asks to overwrite `button.tsx`.
-- Dialog close buttons from shadcn carry the English screen-reader text "Close"; dialogs here pass `showCloseButton={false}` and provide a Chinese "取消" / "关闭" button instead.
-- Radix `ScrollArea` wraps its content in a `display: table` div that grows with its widest child, so `truncate` never applies. A scroll area with truncating rows adds `[&_[data-slot=scroll-area-viewport]>div]:block!` (see `Sidebar.tsx`).
-- Toolbar width (task `10-07-toolbar-labels-and-version`): the header is a `@container`. Below a content width of 1350 px (window 1374 px) the text of "打开文件" / "打开文件夹" is `sr-only`, so at the default 1280 px window the widest state (image document, brush tool) fits with 0 px to spare. A new toolbar item needs a new measurement of that state and a new breakpoint (container queries measure the content box, not the window).
-- `sonner` Toaster uses `theme="system"`; `next-themes` is not used.
+CI statically scans every production file under `crates/{mosaic-core,mosaic-nsh,mosaic-app}/src/**/*.rs` (stopping at `#[cfg(test)]`) and fails on any violation of these seven rules:
 
-## UI text
+1. **DirectWrite two-weight rule**: Zero `FontWeight::MEDIUM` (`500`). Use only `FontWeight::NORMAL` (`400`) and `FontWeight::SEMIBOLD` (`600`) across GPUI and NSH so mixed Latin/CJK rendering stays crisp on Windows DirectWrite.
+2. **Zero raw colour literals**: No `RgbaColor::solid/rgba`, `AdaptiveColor::new/rgb`, `rgb/rgba/hsla(...)`, `"#RRGGBB"` hex strings, direct `Hsla {` outside `theme_bridge.rs`, or `transparent_black()` outside `root_plugin.rs`.
+3. **Zero `.dropdown_menu(`**: GPUI dropdown menus hardcode drop shadows that create dark halos over Mica. Use flat opaque `.shadow_none()` `Popover` with `1px` `flyout_border` instead (see `settings_popover.rs`, `toolbar.rs`).
+4. **Zero unguarded `Tooltip::new(`**: Avoid raw tooltip popups with unstyled shadows; rely on button `.tooltip(...)` / accessible labels and flat styling.
+5. **Uncached `32px` custom title bar**: Zero `.cached(` calls in `crates/mosaic-app/src/title_bar.rs`. Caching the title bar breaks live per-frame `WindowControlArea::Drag` and `46×32` `Min`/`Max`/`Close` hitboxes needed for Windows 11 Snap Layouts.
+6. **Zero `PointerEvents::None` inside `.style_when(...)` in `crates/mosaic-nsh/src/`**: Guards against the `nsh-core` class-cascade pointer lockout footgun using a UTF-8-safe character-window scan.
+7. **Desktop anti-Web-inertia**: Zero `.cursor_pointer()` on desktop command controls in `title_bar.rs`, `settings_popover.rs`, and `mosaic-nsh/src/ui.rs` command buttons. Reserve pointer cursor strictly for external hyperlinks (`ui_external_link`).
 
-- All visible text is Chinese. Icon-only buttons need `aria-label` (Chinese) and a `Tooltip`; shortcuts show in a `Kbd`.
-- Numbers that change (sizes, zoom, counts) use `tabular-nums`.
+## Narrow NSH UI Wrapper (`crates/mosaic-nsh/src/ui.rs`)
+
+- Wrap `nsh/base` controls behind semantic helpers (`ui_button`, `ui_button_with_state`, `ui_action_button`, `ui_option_button`, `ui_text`, `ui_selectable_text`, `ui_danger_text`, `ui_card`, `ui_setting_card`, `ui_nav_rail`, `ui_nav_rail_item`, `ui_text_input`, `ui_switch`, `ui_external_link`, `ui_pixel_mark_lg`).
+- Expose narrow semantic parameters: `UiButtonVariant` (`Primary` — at most one per view — `Secondary`, `Ghost`), `UiButtonSize` (`Sm`, `Md`), `UiControlState` (`disabled`, `selected`, `busy`, `expanded`), and `UiTextRole` (`Display`, `Title`, `Body`, `Meta`).
+- Use `theme().foreground` as the `focus_visible` border on `Primary` buttons (so the ring never blends into terracotta fill) and `theme().ring` on `Secondary`/`Ghost` controls.
+
+## Surface Opacity, Responsive Chrome & Copy
+
+- **Strictly opaque viewport & overlays**: The redaction viewport (`viewport.rs`), popups, overflow menus, drop overlay banner, and export toasts always render opaque (`alpha == 1.0`, `.shadow_none()`, `1px` border) so wallpaper tint never distorts redaction preview.
+- **Responsive desktop chrome**:
+  - Empty State collapses the `40px` editing toolbar completely (never renders a disabled button wall).
+  - Non-empty toolbar degrades across `ToolbarTier::{FullLabels, CompactLabels, IconsOnly, OverflowMenu}` based on measured pane width and active tool (`Brush` raises thresholds due to its extra slider) so zero controls clip at `900×600`.
+  - Settings navigation rail (`232px`) collapses to a `54px` icon strip at `<= 760px`, and setting cards wrap trailing controls onto their own row when remaining label width `< 120px`.
+- **Chinese UI & `tabular-nums`**: All visible labels, tooltips, accessibility labels, and errors are Simplified Chinese. Enable `tabular-nums` (`tnum`, also applied globally in `MosaicRootPlugin`) on dimensions, zoom percentages, folder counts, slider readouts, and confirmation counts.

@@ -1,14 +1,14 @@
-# Frontend Development Guidelines
+# Frontend (Desktop UI) Development Guidelines
 
-> Frontend conventions for this project.
+> Pure-Rust desktop UI conventions across `crates/mosaic-nsh` (Embedded NSH Surfaces) and `crates/mosaic-app` (GPUI Kit Host Shell).
 
 ---
 
 ## Overview
 
-Conventions marked "Established" exist in the repository. The others are not established yet.
+Mosaic's desktop UI is split cleanly across two pure-Rust crates built on `gpui-kit` (`gpui-fast`) and `nsh-platform-gpui` (with QuickJS disabled), governed by `DESIGN.md` (`style:native-glass` / `terracotta`) and `docs/adr/0001..0003`.
 
-Do not infer libraries, directory layout, error handling, logging, state, types, or quality tooling. Update a guideline only after the corresponding convention exists in the repository.
+Conventions marked "Established" exist in the repository and are enforced by `just ci` and `crates/mosaic-app/tests/style_guard.rs`.
 
 ---
 
@@ -16,12 +16,12 @@ Do not infer libraries, directory layout, error handling, logging, state, types,
 
 | Guide | Description | Status |
 |-------|-------------|--------|
-| [Directory Structure](./directory-structure.md) | Frontend file and module layout | Established |
-| [Component Guidelines](./component-guidelines.md) | UI composition | Established |
-| [Hook Guidelines](./hook-guidelines.md) | Shared view logic | Established |
-| [State Management](./state-management.md) | How state is held | Established |
-| [Quality Guidelines](./quality-guidelines.md) | Frontend quality expectations | Established |
-| [Type Safety](./type-safety.md) | Types and validation | Established |
+| [Directory Structure](./directory-structure.md) | `mosaic-nsh` & `mosaic-app` module boundaries and layout | Established |
+| [Component Guidelines](./component-guidelines.md) | Narrow NSH wrapper, Design Atlas tokens, and `style_guard.rs` rules | Established |
+| [Hook Guidelines](./hook-guidelines.md) | GPUI observers, DWM 4-point sync, shortcuts, `OverlayStack`, and NSH signals | Established |
+| [State Management](./state-management.md) | Domain workspace, edit sessions, overlay stack, and export lock ownership | Established |
+| [Quality Guidelines](./quality-guidelines.md) | 3 testing seams, Seam 3 `#[gpui_kit::test]` regressions, and Windows Dual-Track QA | Established |
+| [Type Safety](./type-safety.md) | Rust Edition 2024 contracts, typed Host ↔ NSH JSON payloads, and safe FFI | Established |
 
 ---
 
