@@ -121,9 +121,7 @@ pub fn render_status_bar(
                     .child(dims),
             ))
         })
-        .when_some(props.pdf_page_nav, |this, nav| {
-            this.child(div().flex_shrink_0().flex().items_center().child(nav))
-        })
+        .when_some(props.pdf_page_nav, |this, nav| this.child(nav))
         .when_some(props.export_progress, |this, progress| {
             this.child(finish_status_element(
                 div()
@@ -256,14 +254,20 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui_kit::{
-        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, TestAppContext, Window,
-        base::Root,
-        div, px, size,
-        test::{TestSupportExt as _, TestWindowExt as _},
+    use crate::{
+        export_actions::format_export_pdf_page_progress,
+        page_nav::{
+            PAGE_NAV_CONTAINER_ID, PAGE_NAV_INPUT_ID, PAGE_NAV_NEXT_ID, PAGE_NAV_PREV_ID,
+            PAGE_NAV_REDACTED_BADGE_ID, PAGE_NAV_TOTAL_ID, PageNav,
+        },
+        root_plugin::MosaicRootPlugin,
     };
-    use mosaic_core::theme::{STATUSBAR_HEIGHT, ThemeTokens};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, Window, base::Root, component::Theme, div, px, size,
+        test::TestWindowExt as _,
+    };
+    use mosaic_core::theme::{SPACE_MD, STATUSBAR_HEIGHT, ThemeTokens};
 
     use super::{
         STATUS_BAR_CONTAINER_ID, STATUS_DIMENSIONS_ID, STATUS_EXPORT_PROGRESS_ID,
@@ -287,11 +291,12 @@ mod tests {
         assert_eq!(format_zoom_percent(f32::NAN, true), "–");
     }
 
+    #[derive(Default)]
     struct StatusBarHarness {
         has_active_doc: bool,
         zoom: f32,
         is_fitted: bool,
-        with_pdf_nav: bool,
+        pdf_nav: Option<Entity<PageNav>>,
         export_progress: Option<String>,
         zoom_out_hits: Rc<Cell<usize>>,
         zoom_in_hits: Rc<Cell<usize>>,
@@ -304,13 +309,7 @@ mod tests {
             let z_out = self.zoom_out_hits.clone();
             let z_in = self.zoom_in_hits.clone();
             let z_fit = self.fit_hits.clone();
-            let pdf_nav = self.with_pdf_nav.then(|| {
-                div()
-                    .id("test-pdf-page-nav")
-                    .test_support()
-                    .child("1 / 5")
-                    .into_any_element()
-            });
+            let pdf_nav = self.pdf_nav.clone().map(IntoElement::into_any_element);
 
             div()
                 .id("status-bar-harness-root")
@@ -339,6 +338,92 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn seam3_status_bar_separates_redacted_page_and_zoom_at_max_text(cx: &mut TestAppContext) {
+        *cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            Some("seam3_status_bar_separates_redacted_page_and_zoom_at_max_text"),
+            gpui_kit::platform::current_text_system(),
+        );
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
+            Theme::update(cx, |theme| {
+                theme.font_size = px(20. * 2.25);
+                theme.font_family = "Consolas".into();
+            });
+        });
+
+        for (width, page, count) in [
+            (900., 12_345, 23_456),
+            (640., 12_345, 23_456),
+            (900., 2, 12),
+        ] {
+            let window = cx.open_window(size(px(width), px(600.)), |window, cx| {
+                let nav = cx.new(|cx| {
+                    let mut nav = PageNav::new(window, cx);
+                    nav.sync_state(page, count, true, ThemeTokens::light(), window, cx);
+                    nav
+                });
+                let view = cx.new(|_| StatusBarHarness {
+                    has_active_doc: true,
+                    zoom: 1.25,
+                    pdf_nav: Some(nav),
+                    export_progress: Some(format_export_pdf_page_progress(2, 5, 12_345, 23_456)),
+                    ..Default::default()
+                });
+                Root::new(view, window, cx)
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.rem_size(), px(45.));
+                let bar = window.find(STATUS_BAR_CONTAINER_ID).bounds();
+                assert_eq!(bar.size.width, px(width));
+                assert!(bar.top() >= px(0.) && bar.bottom() <= px(600.), "{bar:?}");
+                let zoom = window.find(STATUS_ZOOM_OUT_ID).bounds();
+                let fit = window.find(STATUS_ZOOM_FIT_ID).bounds();
+                assert_eq!(fit.right(), bar.right() - px(SPACE_MD));
+                assert!(window.find(STATUS_EXPORT_PROGRESS_ID).bounds().right() <= zoom.left());
+                // The same five-digit numbers occur in PageNav and the export readout.
+                // Check each mounted control by ID, not the first match for its text.
+                let controls = [
+                    STATUS_DIMENSIONS_ID,
+                    PAGE_NAV_PREV_ID,
+                    PAGE_NAV_INPUT_ID,
+                    PAGE_NAV_TOTAL_ID,
+                    PAGE_NAV_NEXT_ID,
+                    PAGE_NAV_REDACTED_BADGE_ID,
+                    STATUS_EXPORT_PROGRESS_ID,
+                    STATUS_ZOOM_OUT_ID,
+                    STATUS_ZOOM_PERCENT_ID,
+                    STATUS_ZOOM_IN_ID,
+                    STATUS_ZOOM_FIT_ID,
+                ]
+                .map(|id| {
+                    let control = window.find(id);
+                    assert!(control.visible(), "{width}: {id} not visible");
+                    (id, control.bounds())
+                });
+                for (i, (id, bounds)) in controls.iter().enumerate() {
+                    assert!(
+                        bounds.left() >= bar.left()
+                            && bounds.right() <= bar.right()
+                            && bounds.top() >= bar.top()
+                            && bounds.bottom() <= bar.bottom(),
+                        "{width}: {id} {bounds:?} outside {bar:?}",
+                    );
+                    for (other, rect) in &controls[..i] {
+                        assert!(
+                            !bounds.intersects(rect),
+                            "{width}: {id} {bounds:?} overlaps {other} {rect:?}",
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn seam3_status_bar_renders_dimensions_zoom_progress_and_pdf_slot(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let zoom_out_hits = Rc::new(Cell::new(0usize));
@@ -351,11 +436,15 @@ mod tests {
         let zf = fit_hits.clone();
 
         let window_handle = cx.open_window(size(px(900.0), px(600.0)), |window, cx| {
-            let view = cx.new(|_| StatusBarHarness {
+            let view = cx.new(|cx| StatusBarHarness {
                 has_active_doc: true,
                 zoom: 1.25,
                 is_fitted: false,
-                with_pdf_nav: true,
+                pdf_nav: Some(cx.new(|cx| {
+                    let mut nav = PageNav::new(window, cx);
+                    nav.sync_state(1, 5, false, ThemeTokens::light(), window, cx);
+                    nav
+                })),
                 export_progress: Some("正在导出 2/5…".to_owned()),
                 zoom_out_hits: zo,
                 zoom_in_hits: zi,
@@ -371,7 +460,7 @@ mod tests {
             let bar = window.find(STATUS_BAR_CONTAINER_ID);
             assert_eq!(bar.bounds().size.height, px(STATUSBAR_HEIGHT));
             assert!(window.find(STATUS_DIMENSIONS_ID).visible());
-            assert!(window.find("test-pdf-page-nav").visible());
+            assert!(window.find(PAGE_NAV_CONTAINER_ID).visible());
             assert!(window.find(STATUS_EXPORT_PROGRESS_ID).visible());
 
             for id in [
@@ -398,13 +487,13 @@ mod tests {
 
             harness.update(cx, |this, cx| {
                 this.has_active_doc = false;
-                this.with_pdf_nav = false;
+                this.pdf_nav = None;
                 this.export_progress = None;
                 cx.notify();
             });
             window.render_frame(cx);
             assert!(window.try_find(STATUS_DIMENSIONS_ID).is_none());
-            assert!(window.try_find("test-pdf-page-nav").is_none());
+            assert!(window.try_find(PAGE_NAV_CONTAINER_ID).is_none());
             assert!(window.try_find(STATUS_EXPORT_PROGRESS_ID).is_none());
             assert!(window.try_find(STATUS_ZOOM_OUT_ID).is_none());
             assert!(window.try_find(STATUS_ZOOM_IN_ID).is_none());

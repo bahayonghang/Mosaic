@@ -310,6 +310,8 @@ impl Render for PageNav {
                 .aria_label("PDF 页面导航")
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .max_w_full()
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(SPACE_XS))
