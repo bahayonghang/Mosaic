@@ -374,6 +374,38 @@ mod tests {
     }
 
     #[test]
+    fn suffix_commit_keeps_live_preferences_and_rejects_invalid_replacements() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = super::SettingsStore::at(path.clone());
+        let mut live = AppSettings::default_for_os(Some(22621));
+        live.theme = ThemeMode::Black;
+        live.backdrop = BackdropPreference::Acrylic;
+        live.reduce_transparency = true;
+        live.extra.insert("future".into(), json!({"zoom": 2}));
+
+        fs::create_dir(&path).unwrap();
+        assert!(store.persist(&live).is_err());
+        fs::remove_dir(&path).unwrap();
+        store.save_suffix(&mut live, "  𠀀  ").unwrap();
+        assert_eq!(live.export_suffix, "𠀀");
+        assert_eq!(load_settings_from(&path, Some(22621)), live);
+
+        let mixed = "中A9𠀀".repeat(8);
+        store
+            .save_suffix(&mut live, &format!("  {mixed}  "))
+            .unwrap();
+        assert_eq!(live.export_suffix, mixed);
+        let saved = live.clone();
+        for invalid in ["　", "_副:本", "AB\n录", &format!("{mixed}X")] {
+            let err = store.save_suffix(&mut live, invalid).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(live, saved);
+            assert_eq!(load_settings_from(&path, Some(22621)), saved);
+        }
+    }
+
+    #[test]
     fn default_backdrop_matches_windows_build_capability() {
         assert_eq!(
             default_backdrop_for_os(Some(WIN11_MICA_MIN_BUILD)),

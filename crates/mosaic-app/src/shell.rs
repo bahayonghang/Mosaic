@@ -55,7 +55,8 @@ use mosaic_nsh::{
         FolderTreeSurfaceState,
     },
     settings_surface::{
-        MOSAIC_REPOSITORY_URL, SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT,
+        MOSAIC_REPOSITORY_URL, SETTINGS_ACTION_CHANNEL, SETTINGS_EXIT_REQUEST_EVENT,
+        SETTINGS_STATE_EVENT, SettingsExit, SettingsExitRequest, SettingsMessage,
         SettingsSurfaceAction, SettingsSurfaceState,
     },
 };
@@ -123,7 +124,7 @@ fn window_hwnd(_window: &Window) -> Option<isize> {
 enum NshShellEvent {
     EmptyState(EmptyStateAction),
     FolderTree(FolderTreeAction),
-    Settings(SettingsSurfaceAction),
+    Settings(SettingsMessage),
     ConfirmDialog(ConfirmDialogAction),
 }
 
@@ -745,7 +746,7 @@ impl MosaicShell {
                     view.host()
                         .handle(SETTINGS_ACTION_CHANNEL, move |mut call| {
                             if let Ok(action) =
-                                serde_json::from_value::<SettingsSurfaceAction>(call.take_data())
+                                serde_json::from_value::<SettingsMessage>(call.take_data())
                             {
                                 let _ = tx.try_send(NshShellEvent::Settings(action));
                             }
@@ -1495,7 +1496,50 @@ impl MosaicShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.overlay_guard.stack().confirm_dialog().is_some() {
+            return false;
+        }
+        if self.overlay_guard.stack().contains_settings() {
+            self.request_settings_exit(SettingsExit::Window, window, cx);
+            return false;
+        }
         self.finish_active_brush(window, cx);
+        self.can_close_workspace(window, cx)
+    }
+
+    /// The engine owns the raw draft. Its exit reply shares the FIFO with preference writes.
+    fn request_settings_exit(
+        &self,
+        intent: SettingsExit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::EntityInputHandler as _;
+
+        self.settings_view.update(cx, |view, cx| {
+            let composing = view.marked_text_range(window, cx).is_some();
+            if intent == SettingsExit::Workbench {
+                // NSH's native Escape drops text buffered during focus handoff. Forward
+                // field Escape through the engine instead. Leave IME and nested controls alone.
+                if composing || view.selected_text_range(false, window, cx).is_none() {
+                    return false;
+                }
+            } else if composing {
+                // Unmount drops marked text. Finish it into the draft, never into preferences.
+                view.unmark_text(window, cx);
+            }
+            let request = SettingsExitRequest {
+                session_id: self.settings_session_id,
+                intent,
+            };
+            let payload = serde_json::to_value(request).expect("serializable Settings exit");
+            view.host()
+                .send(SETTINGS_EXIT_REQUEST_EVENT, payload)
+                .is_ok()
+        })
+    }
+
+    fn can_close_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let allow = evaluate_window_close_guard(
             self.allow_confirmed_close,
             &self.workspace,
@@ -1507,7 +1551,7 @@ impl MosaicShell {
             self.confirm_dialog_view.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
-        allow
+        allow && !self.export_in_progress
     }
 
     fn set_export_lock(
@@ -1519,6 +1563,7 @@ impl MosaicShell {
         self.export_in_progress = in_progress;
         self.export_progress = progress;
         self.push_folder_tree_state(cx);
+        self.push_settings_surface_state(cx);
         cx.notify();
     }
 
@@ -2111,6 +2156,10 @@ impl MosaicShell {
     }
 
     fn push_settings_surface_state(&self, cx: &gpui_kit::App) {
+        self.send_settings_snapshot(false, cx);
+    }
+
+    fn send_settings_snapshot(&self, suffix_save_completed: bool, cx: &gpui_kit::App) {
         if !self.overlay_guard.stack().contains_settings() {
             return;
         }
@@ -2137,6 +2186,8 @@ impl MosaicShell {
         snapshot.session_id = self.settings_session_id;
         snapshot.write_failed = self.write_failed;
         snapshot.suffix_write_failed = self.suffix_write_failed;
+        snapshot.suffix_save_completed = suffix_save_completed;
+        snapshot.export_busy = self.export_in_progress;
         if let Ok(payload) = serde_json::to_value(snapshot) {
             let _ = self
                 .settings_view
@@ -2238,8 +2289,9 @@ impl MosaicShell {
         // Messages can be queued by the NSH engine before a different page takes focus.
         match (&event, self.overlay_guard.stack().top()) {
             (NshShellEvent::EmptyState(_) | NshShellEvent::FolderTree(_), None)
-            | (NshShellEvent::Settings(_), Some(OverlayLayer::Settings))
             | (NshShellEvent::ConfirmDialog(_), Some(OverlayLayer::ConfirmDialog(_))) => {}
+            (NshShellEvent::Settings(message), Some(OverlayLayer::Settings))
+                if message.session_id == self.settings_session_id => {}
             _ => return,
         }
         match event {
@@ -2323,7 +2375,7 @@ impl MosaicShell {
                     }
                 }
             },
-            NshShellEvent::Settings(action) => match action {
+            NshShellEvent::Settings(message) => match message.action {
                 SettingsSurfaceAction::SaveExportSuffix { export_suffix } => {
                     self.suffix_write_failed = self
                         .settings_store
@@ -2332,7 +2384,7 @@ impl MosaicShell {
                     if !self.suffix_write_failed {
                         self.write_failed = false;
                     }
-                    self.push_settings_surface_state(cx);
+                    self.send_settings_snapshot(true, cx);
                 }
                 SettingsSurfaceAction::SetTheme { theme } => {
                     self.settings.theme = theme;
@@ -2349,9 +2401,19 @@ impl MosaicShell {
                 }
                 SettingsSurfaceAction::Retry => self.persist_settings(cx),
                 SettingsSurfaceAction::OpenRepository => cx.open_url(MOSAIC_REPOSITORY_URL),
-                SettingsSurfaceAction::Close => {
-                    self.overlay_guard
-                        .close_settings_and_restore_focus(window, cx);
+                SettingsSurfaceAction::Exit { intent } => {
+                    self.suffix_write_failed = false;
+                    match intent {
+                        SettingsExit::Workbench => self
+                            .overlay_guard
+                            .close_settings_and_restore_focus(window, cx),
+                        SettingsExit::Window => {
+                            self.push_settings_surface_state(cx);
+                            if self.can_close_workspace(window, cx) {
+                                window.remove_window();
+                            }
+                        }
+                    }
                     cx.notify();
                 }
             },
@@ -2372,9 +2434,11 @@ impl MosaicShell {
                             self.viewport.set_document(0, 0, 0);
                         }
                         ConfirmDialogKind::CloseWindow { .. } => {
-                            self.allow_confirmed_close = true;
-                            window.remove_window();
-                            return;
+                            if !self.export_in_progress {
+                                self.allow_confirmed_close = true;
+                                window.remove_window();
+                                return;
+                            }
                         }
                     }
                 }
@@ -2401,6 +2465,14 @@ impl MosaicShell {
                 return;
             }
             OverlayKeyHandling::Suppressed => {
+                if !event.is_held
+                    && event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Default::default()
+                    && self.overlay_guard.stack().top() == Some(&OverlayLayer::Settings)
+                    && self.request_settings_exit(SettingsExit::Workbench, window, cx)
+                {
+                    cx.stop_propagation();
+                }
                 return;
             }
             OverlayKeyHandling::PassThrough => {}
@@ -3170,6 +3242,8 @@ mod tests {
 
     use super::ImageEditSession;
 
+    mod suffix_checks;
+
     // Embedded NSH commits from a separate engine thread. Synchronize on the
     // actual accessible surface, not an arbitrary number of GPUI frames.
     #[track_caller]
@@ -3399,7 +3473,11 @@ mod tests {
         let send = |vcx: &mut gpui_kit::VisualTestContext, action| {
             vcx.update(|window, cx| {
                 shell.update(cx, |s, cx| {
-                    s.handle_nsh_event(NshShellEvent::Settings(action), window, cx);
+                    let message = super::SettingsMessage {
+                        session_id: s.settings_session_id,
+                        action,
+                    };
+                    s.handle_nsh_event(NshShellEvent::Settings(message), window, cx);
                 });
             });
         };
@@ -3494,7 +3572,10 @@ mod tests {
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 s.handle_nsh_event(
-                    NshShellEvent::Settings(SettingsSurfaceAction::OpenRepository),
+                    NshShellEvent::Settings(super::SettingsMessage {
+                        session_id: s.settings_session_id,
+                        action: SettingsSurfaceAction::OpenRepository,
+                    }),
                     window,
                     cx,
                 );
@@ -4179,6 +4260,10 @@ mod tests {
         }
         check_settings_appearance(cx);
         check_settings_retry(cx);
+        suffix_checks::window_exit(cx);
+        suffix_checks::guard_and_refresh(cx);
+        suffix_checks::ime(cx);
+        suffix_checks::retry_exports(cx);
     }
 
     fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {

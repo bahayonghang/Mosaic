@@ -24,6 +24,9 @@ use crate::ui::{
 /// Host-to-NSH event carrying the authoritative settings snapshot.
 pub const SETTINGS_STATE_EVENT: &str = "settings_state";
 
+/// Enqueued behind input events, never inferred from a possibly stale host snapshot.
+pub const SETTINGS_EXIT_REQUEST_EVENT: &str = "settings_exit_request";
+
 /// NSH-to-host channel delivering user settings mutations and close requests.
 pub const SETTINGS_ACTION_CHANNEL: &str = "settings_action";
 
@@ -61,6 +64,9 @@ pub struct SettingsSurfaceState {
     pub font_diagnostics: String,
     pub write_failed: bool,
     pub suffix_write_failed: bool,
+    /// Only the reply to an explicit save acknowledges an outstanding request.
+    pub suffix_save_completed: bool,
+    pub export_busy: bool,
     pub session_id: u64,
 }
 
@@ -88,6 +94,8 @@ impl SettingsSurfaceState {
             font_diagnostics: "尚未检测".to_owned(),
             write_failed: false,
             suffix_write_failed: false,
+            suffix_save_completed: false,
+            export_busy: false,
             session_id: 0,
         }
     }
@@ -96,6 +104,26 @@ impl SettingsSurfaceState {
     pub fn available_backdrops(&self) -> &'static [BackdropPreference] {
         supported_backdrops(self.windows_build)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsExit {
+    Workbench,
+    Window,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SettingsExitRequest {
+    pub session_id: u64,
+    pub intent: SettingsExit,
+}
+
+/// Messages queued by a previous visit cannot affect a newly opened session.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SettingsMessage {
+    pub session_id: u64,
+    pub action: SettingsSurfaceAction,
 }
 
 /// Actions posted by [`SettingsSurface`] back to the GPUI Host Shell via `host_post`.
@@ -108,16 +136,22 @@ pub enum SettingsSurfaceAction {
     SetReduceTransparency { enabled: bool },
     Retry,
     OpenRepository,
-    Close,
+    Exit { intent: SettingsExit },
 }
 
-/// Pure controller state managing draft suffix editing, shared core validation, non-persisting
-/// reset-to-default, discard-on-close, and immediate theme/material updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuffixSave {
+    Idle,
+    Pending,
+    EditedWhileSaving,
+}
+
+/// The session owns the raw input, even while its category is unmounted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraftState {
     committed: SettingsSurfaceState,
     draft_suffix: String,
-    save_requested: bool,
+    save: SuffixSave,
 }
 
 impl SettingsDraftState {
@@ -126,22 +160,27 @@ impl SettingsDraftState {
         Self {
             committed: state,
             draft_suffix,
-            save_requested: false,
+            save: SuffixSave::Idle,
         }
     }
 
     /// Only the host can confirm a save. A refresh must not discard newer typing.
     pub fn apply_host_state(&mut self, state: SettingsSurfaceState) {
-        if self.committed.session_id != state.session_id
-            || self.draft_suffix == self.committed.export_suffix
-            || (self.save_requested
-                && !state.suffix_write_failed
-                && self.draft_suffix.trim() == state.export_suffix)
-        {
-            self.draft_suffix.clone_from(&state.export_suffix);
-            self.save_requested = false;
+        if self.committed.session_id != state.session_id {
+            *self = Self::from_surface_state(state);
+            return;
+        }
+        if state.suffix_save_completed {
+            if !state.suffix_write_failed && self.save != SuffixSave::EditedWhileSaving {
+                self.draft_suffix.clone_from(&state.export_suffix);
+            }
+            self.save = SuffixSave::Idle;
         }
         self.committed = state;
+    }
+
+    fn changed(&self) -> bool {
+        self.draft_suffix != self.committed.export_suffix
     }
 
     pub fn committed(&self) -> &SettingsSurfaceState {
@@ -154,7 +193,9 @@ impl SettingsDraftState {
 
     pub fn set_draft_suffix(&mut self, raw: String) {
         self.draft_suffix = raw;
-        self.save_requested = false;
+        if self.save == SuffixSave::Pending {
+            self.save = SuffixSave::EditedWhileSaving;
+        }
     }
 
     /// Live filename preview (`证书.jpg → 证书<suffix>.jpg`) computed via core formatter.
@@ -180,17 +221,14 @@ impl SettingsDraftState {
     /// Requests a save without committing locally; returns `None` on error,
     /// blocking both Save button presses and `Enter` submission.
     pub fn try_save_suffix(&mut self) -> Option<SettingsSurfaceAction> {
+        if self.save != SuffixSave::Idle {
+            return None;
+        }
         let normalized = validate_and_normalize_export_suffix(&self.draft_suffix).ok()?;
-        self.save_requested = true;
+        self.save = SuffixSave::Pending;
         Some(SettingsSurfaceAction::SaveExportSuffix {
             export_suffix: normalized,
         })
-    }
-
-    /// Discards any unsaved draft suffix edits and emits `Close` (for Close button or `Escape`).
-    pub fn discard_and_close(&mut self) -> SettingsSurfaceAction {
-        self.set_draft_suffix(self.committed.export_suffix.clone());
-        SettingsSurfaceAction::Close
     }
 
     /// Updates theme polarity immediately without restart.
@@ -218,8 +256,9 @@ impl SettingsDraftState {
     }
 }
 
-fn post_settings_action(action: &SettingsSurfaceAction) {
-    if let Ok(payload) = serde_json::to_value(action) {
+fn post_settings_action(draft: Signal<SettingsDraftState>, action: SettingsSurfaceAction) {
+    let session_id = draft.with_untracked(|s| s.committed.session_id);
+    if let Ok(payload) = serde_json::to_value(SettingsMessage { session_id, action }) {
         host_post(SETTINGS_ACTION_CHANNEL, payload);
     }
 }
@@ -282,7 +321,7 @@ fn about_section(draft: Signal<SettingsDraftState>) -> View {
                 .child(view().flex_row().child(ui_external_link(
                     "在浏览器中打开 Mosaic 项目",
                     Some(MOSAIC_REPOSITORY_URL.into()),
-                    |_| post_settings_action(&SettingsSurfaceAction::OpenRepository),
+                    move |_| post_settings_action(draft, SettingsSurfaceAction::OpenRepository),
                 ))),
         )
         .child(
@@ -309,36 +348,172 @@ fn about_section(draft: Signal<SettingsDraftState>) -> View {
         )
 }
 
+#[derive(Clone, Copy)]
+struct SettingsSession {
+    draft: Signal<SettingsDraftState>,
+    category: Signal<SettingsCategory>,
+    composing: Signal<bool>,
+    exit_queued: Signal<bool>,
+    leaving: Signal<Option<SettingsExit>>,
+}
+
+impl SettingsSession {
+    fn request_exit(self, intent: SettingsExit) {
+        if self.exit_queued.get_untracked() || self.leaving.get_untracked().is_some() {
+            return;
+        }
+        if self
+            .draft
+            .with_untracked(|s| s.changed() || s.save != SuffixSave::Idle)
+        {
+            self.leaving.set(Some(intent));
+        } else {
+            post_settings_action(self.draft, SettingsSurfaceAction::Exit { intent });
+        }
+    }
+
+    fn resume_exit(self) {
+        if let Some(intent) = self.leaving.get_untracked() {
+            self.leaving.set(None);
+            post_settings_action(self.draft, SettingsSurfaceAction::Exit { intent });
+        }
+    }
+
+    fn continue_editing(self) {
+        self.category.set(SettingsCategory::Export);
+        self.leaving.set(None);
+    }
+
+    fn save(self) {
+        let mut action = None;
+        self.draft.update(|s| action = s.try_save_suffix());
+        if let Some(action) = action {
+            post_settings_action(self.draft, action);
+        }
+    }
+
+    fn prompt(self) -> View {
+        let saving = move || self.draft.with(|s| s.save != SuffixSave::Idle);
+        view()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .child(
+                ui_card()
+                    .role(AccessibilityRole::AlertDialog)
+                    .label(SharedString::from("保存导出后缀？"))
+                    .w(px(420.0))
+                    .max_w_full()
+                    .gap(px(SPACE_MD))
+                    .child(ui_text("保存导出后缀？", UiTextRole::Title))
+                    .child(
+                        ui_text("放弃更改后，导出仍使用上次保存的后缀。", UiTextRole::Body)
+                            .w_full(),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(SPACE_SM))
+                            .child(ui_button(
+                                "继续编辑",
+                                UiButtonVariant::Secondary,
+                                UiButtonSize::Md,
+                                move || self.continue_editing(),
+                            ))
+                            .child(ui_action_button(
+                                "放弃更改",
+                                UiButtonVariant::Secondary,
+                                UiButtonSize::Md,
+                                saving,
+                                move || {
+                                    self.draft.update(|s| {
+                                        s.draft_suffix.clone_from(&s.committed.export_suffix);
+                                    });
+                                    self.resume_exit();
+                                },
+                            ))
+                            .child(ui_action_button(
+                                "保存后缀",
+                                UiButtonVariant::Primary,
+                                UiButtonSize::Md,
+                                saving,
+                                move || {
+                                    if self.draft.with_untracked(SettingsDraftState::can_save) {
+                                        self.save();
+                                    } else {
+                                        self.continue_editing();
+                                    }
+                                },
+                            )),
+                    ),
+            )
+    }
+}
+
 /// Pure-Rust Embedded NSH Settings surface rendered inside Mosaic's Host Shell.
 #[component]
 pub fn SettingsSurface() -> impl IntoElement {
-    let draft = signal(SettingsDraftState::from_surface_state(
-        SettingsSurfaceState::default(),
-    ));
-    let category = signal(SettingsCategory::Appearance);
+    let session = SettingsSession {
+        draft: signal(SettingsDraftState::from_surface_state(
+            SettingsSurfaceState::default(),
+        )),
+        category: signal(SettingsCategory::Appearance),
+        composing: signal(false),
+        exit_queued: signal(false),
+        leaving: signal(None),
+    };
     let appearance_tab = element_ref();
     let scroller = element_ref();
 
     on_host_event(SETTINGS_STATE_EVENT, move |payload| {
         if let Ok(incoming) = serde_json::from_value::<SettingsSurfaceState>(payload.clone()) {
-            let opened =
-                draft.with_untracked(|state| state.committed().session_id != incoming.session_id);
-            draft.update(|state| state.apply_host_state(incoming));
+            let opened = session
+                .draft
+                .with_untracked(|s| s.committed.session_id != incoming.session_id);
+            let completed = incoming.suffix_save_completed;
+            let failed = incoming.suffix_write_failed;
+            session.draft.update(|s| s.apply_host_state(incoming));
             if opened {
-                category.set(SettingsCategory::Appearance);
+                session.leaving.set(None);
+                session.category.set(SettingsCategory::Appearance);
                 scroller.scroll_to_offset(px(0.0), false);
                 appearance_tab.focus();
+            } else if completed && session.leaving.get_untracked().is_some() {
+                if failed {
+                    session.continue_editing();
+                } else if !session.draft.with_untracked(SettingsDraftState::changed) {
+                    session.resume_exit();
+                }
             }
         }
     });
 
-    let close_and_discard = move || {
-        let mut action = SettingsSurfaceAction::Close;
-        draft.update(|state| {
-            action = state.discard_and_close();
+    on_host_event(SETTINGS_EXIT_REQUEST_EVENT, move |payload| {
+        let Ok(request) = serde_json::from_value::<SettingsExitRequest>(payload.clone()) else {
+            return;
+        };
+        if request.session_id != session.draft.with_untracked(|s| s.committed.session_id)
+            || session.leaving.get_untracked().is_some()
+            || session.exit_queued.get_untracked()
+        {
+            return;
+        }
+        session.exit_queued.set(true);
+        // GPUI holds input typed immediately after Tab until the engine acknowledges
+        // Focus. The frame request follows that acknowledgement, so the resulting
+        // ChangeText and SubmitEditing reach this session before we decide to exit.
+        request_animation_frame(move |_| {
+            session.exit_queued.set(false);
+            if session.draft.with_untracked(|s| s.committed.session_id) == request.session_id {
+                session.request_exit(request.intent);
+            }
         });
-        post_settings_action(&action);
-    };
+    });
 
     on_key_with(
         "escape",
@@ -346,22 +521,54 @@ pub fn SettingsSurface() -> impl IntoElement {
             when: nsh_core::keymap::When::Always,
             ..Default::default()
         },
-        move |_| close_and_discard(),
+        move |_| {
+            if session.composing.get_untracked() {
+                return;
+            }
+            if session.leaving.get_untracked().is_some() {
+                session.continue_editing();
+            } else {
+                session.request_exit(SettingsExit::Workbench);
+            }
+        },
     );
 
-    let rail_width = move || px(settings_rail_width(window().width.0));
+    when(
+        move || session.leaving.get().is_some(),
+        move || {
+            when(
+                move || session.draft.with(|s| s.save == SuffixSave::Pending),
+                || {
+                    view()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_text("正在保存后缀…", UiTextRole::Body))
+                },
+            )
+            .otherwise(move || session.prompt())
+        },
+    )
+    .otherwise(move || settings_page(session, appearance_tab, scroller))
+}
 
-    let save_suffix = move || {
-        let mut emitted = None;
-        draft.update(|state| {
-            emitted = state.try_save_suffix();
-        });
-        if let Some(action) = emitted {
-            post_settings_action(&action);
-        }
-    };
+fn settings_page(
+    session: SettingsSession,
+    appearance_tab: ElementRef,
+    scroller: ElementRef,
+) -> View {
+    let draft = session.draft;
+    let category = session.category;
+    let focus_suffix = signal(category.get_untracked() == SettingsCategory::Export);
+    let rail_width = move || px(settings_rail_width(window().width.0));
+    let save_suffix = move || session.save();
 
     let build_export_section = move || {
+        let auto_focus = focus_suffix.get_untracked();
+        focus_suffix.set(false);
+        let focused = signal(false);
+        let composing = session.composing;
+        cleanup(move || composing.set(false));
         let invalid = computed(move || draft.with(SettingsDraftState::validation_error));
         let export_control = view()
             .flex_col()
@@ -374,8 +581,16 @@ pub fn SettingsSurface() -> impl IntoElement {
                     DEFAULT_EXPORT_SUFFIX.to_owned(),
                     move || invalid.get().is_some(),
                     move |text: &str| draft.update(|state| state.set_draft_suffix(text.to_owned())),
-                    move |_submitted: &str| save_suffix(),
+                    move |_submitted: &str| {
+                        if focused.get_untracked() && !composing.get_untracked() {
+                            save_suffix();
+                        }
+                    },
                 )
+                .on_focus(move || focused.set(true))
+                .on_blur(move || focused.set(false))
+                .on_composition_change(move |ime: &Composition| composing.set(ime.composing))
+                .auto_focus(auto_focus)
                 .w_full()
                 .label(SharedString::from("导出文件名后缀")),
             )
@@ -420,7 +635,11 @@ pub fn SettingsSurface() -> impl IntoElement {
                         "保存",
                         UiButtonVariant::Primary,
                         UiButtonSize::Sm,
-                        move || invalid.get().is_some(),
+                        move || {
+                            invalid.get().is_some()
+                                || composing.get()
+                                || draft.with(|s| s.save != SuffixSave::Idle)
+                        },
                         save_suffix,
                     )),
             );
@@ -451,7 +670,7 @@ pub fn SettingsSurface() -> impl IntoElement {
                     draft.update(|state| {
                         action = state.select_theme(mode);
                     });
-                    post_settings_action(&action);
+                    post_settings_action(draft, action);
                 },
             ));
         }
@@ -471,7 +690,7 @@ pub fn SettingsSurface() -> impl IntoElement {
                         let mut emitted = None;
                         draft.update(|state| emitted = state.select_backdrop(pref));
                         if let Some(action) = emitted {
-                            post_settings_action(&action);
+                            post_settings_action(draft, action);
                         }
                     },
                 ));
@@ -530,7 +749,7 @@ pub fn SettingsSurface() -> impl IntoElement {
                 draft.update(|state| {
                     action = state.set_reduce_transparency(enabled);
                 });
-                post_settings_action(&action);
+                post_settings_action(draft, action);
             },
         );
 
@@ -577,7 +796,9 @@ pub fn SettingsSurface() -> impl IntoElement {
         ));
     }
     let rail = ui_nav_rail(rail_width)
-        .child(ui_settings_back(close_and_discard))
+        .child(ui_settings_back(move || {
+            session.request_exit(SettingsExit::Workbench);
+        }))
         .child(ui_divider())
         .child(when(
             move || !should_collapse_settings_rail(window().width.0),
@@ -604,8 +825,12 @@ pub fn SettingsSurface() -> impl IntoElement {
                     UiTextRole::Display,
                 ))
                 .child(when(
+                    move || draft.with(|state| state.committed().export_busy),
+                    || ui_text("正在导出，请在导出完成后再关闭窗口。", UiTextRole::Body),
+                ))
+                .child(when(
                     move || draft.with(|state| state.committed().write_failed),
-                    || {
+                    move || {
                         ui_card()
                             .w_full()
                             .flex_row()
@@ -619,7 +844,7 @@ pub fn SettingsSurface() -> impl IntoElement {
                                 "重试",
                                 UiButtonVariant::Secondary,
                                 UiButtonSize::Md,
-                                || post_settings_action(&SettingsSurfaceAction::Retry),
+                                move || post_settings_action(draft, SettingsSurfaceAction::Retry),
                             ))
                     },
                 ))
@@ -659,8 +884,8 @@ mod tests {
     };
 
     use super::{
-        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsDraftState, SettingsSurface,
-        SettingsSurfaceAction, SettingsSurfaceState,
+        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsDraftState, SettingsExit,
+        SettingsMessage, SettingsSurface, SettingsSurfaceAction, SettingsSurfaceState,
     };
 
     fn mounted(width: f32) -> (Core<ApproxTextEngine>, MountBatch) {
@@ -686,7 +911,9 @@ mod tests {
                     panic!("expected post")
                 };
                 assert_eq!(name, SETTINGS_ACTION_CHANNEL);
-                serde_json::from_value(args).unwrap()
+                serde_json::from_value::<SettingsMessage>(args)
+                    .unwrap()
+                    .action
             })
             .collect()
     }
@@ -728,7 +955,12 @@ mod tests {
         );
         assert_eq!(posts(&mut app), [SettingsSurfaceAction::OpenRepository]);
         press(&mut app, control(&page, "返回工作台").unwrap());
-        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench
+            }]
+        );
     }
 
     #[test]
@@ -806,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_while_editing_consumes_the_key_without_saving_the_draft() {
+    fn escape_while_editing_offers_a_choice_and_escape_again_keeps_the_draft() {
         let (mut app, page) = mounted(900.0);
         press(&mut app, control(&page, "导出").unwrap());
         let export = app.commit().unwrap();
@@ -819,7 +1051,65 @@ mod tests {
         assert!(app.component_event(input, EventKind::ChangeText, &edit));
         assert!(text_contains(&app.commit().unwrap(), "证书_draft.jpg"));
         key_while(&mut app, &page, "escape", true);
-        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+        let prompt = app.commit().expect("offer Save, Discard and Continue");
+        for label in ["保存后缀", "放弃更改", "继续编辑"] {
+            assert!(control(&prompt, label).is_some(), "{label}");
+        }
+        assert!(posts(&mut app).is_empty());
+        key(&mut app, &page, "escape");
+        assert!(text_contains(&app.commit().unwrap(), "证书_draft.jpg"));
+        assert!(posts(&mut app).is_empty());
+    }
+
+    #[test]
+    fn only_a_focused_non_composing_submission_saves_the_suffix() {
+        use nsh_core::PayloadValue;
+
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "导出").unwrap());
+        let input = control(&app.commit().unwrap(), "导出文件名后缀").unwrap();
+        let edit = EventPayload::Text {
+            text: "  _证A9  ".into(),
+            count: 1,
+        };
+        app.component_event(input, EventKind::ChangeText, &edit);
+        app.component_event(input, EventKind::SubmitEditing, &edit);
+        assert!(posts(&mut app).is_empty(), "submit outside the field");
+        app.component_event(input, EventKind::Focus, &EventPayload::None);
+        let composing = |active| {
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(active)),
+                (
+                    "text",
+                    PayloadValue::Str(if active { "shu" } else { "" }.into()),
+                ),
+            ])
+        };
+        assert!(app.component_event(input, EventKind::CompositionChange, &composing(true)));
+        app.component_event(input, EventKind::SubmitEditing, &edit);
+        assert!(posts(&mut app).is_empty(), "IME confirmation");
+        key_while(&mut app, &page, "escape", true);
+        assert!(
+            app.commit()
+                .is_none_or(|batch| control(&batch, "放弃更改").is_none()),
+            "the Escape that cancels composition must not also request exit"
+        );
+        app.component_event(input, EventKind::CompositionChange, &composing(false));
+        let committed = EventPayload::Text {
+            text: "  _证A9书  ".into(),
+            count: 2,
+        };
+        app.component_event(input, EventKind::ChangeText, &committed);
+        app.component_event(input, EventKind::Blur, &EventPayload::None);
+        assert!(posts(&mut app).is_empty(), "blur after IME commit");
+        app.component_event(input, EventKind::Focus, &EventPayload::None);
+        app.component_event(input, EventKind::SubmitEditing, &committed);
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SaveExportSuffix {
+                export_suffix: "_证A9书".into()
+            }]
+        );
     }
 
     #[test]
@@ -831,6 +1121,7 @@ mod tests {
         key(&mut app, &focused, "down");
         let export = app.commit().unwrap();
         let input = control(&export, "导出文件名后缀").expect("export tab activated by Down");
+        assert!(app.component_event(input, EventKind::Focus, &EventPayload::None));
         let edit = EventPayload::Text {
             text: "  _副本  ".into(),
             count: 1,
@@ -844,6 +1135,7 @@ mod tests {
         assert_eq!(posts(&mut app).as_slice(), std::slice::from_ref(&save));
 
         let mut state = win11_state();
+        state.suffix_save_completed = true;
         state.suffix_write_failed = true;
         app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
         let failed = app.commit().expect("save failure rendered");
@@ -856,7 +1148,149 @@ mod tests {
         press(&mut app, control(&back, "保存").unwrap());
         assert_eq!(posts(&mut app), [save]);
         key(&mut app, &focused, "escape");
-        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+        assert!(posts(&mut app).is_empty());
+        state.suffix_write_failed = false;
+        state.export_suffix = "_副本".into();
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(state).unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_draft_survives_live_updates_and_back_from_another_category() {
+        let (mut app, page) = mounted(480.0);
+        let mut state = win11_state();
+        state.session_id = 7;
+        state.export_suffix = "_已保存".into();
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+        app.commit();
+        press(&mut app, control(&page, "导出").unwrap());
+        let export = app.commit().unwrap();
+        assert!(text_contains(&export, "证书_已保存.jpg"));
+        press(&mut app, control(&export, "恢复默认").unwrap());
+        assert!(text_contains(&app.commit().unwrap(), "证书_打码版.jpg"));
+        assert!(posts(&mut app).is_empty());
+        let input = control(&export, "导出文件名后缀").unwrap();
+        let invalid = EventPayload::Text {
+            text: "_审阅?9".into(),
+            count: 1,
+        };
+        app.component_event(input, EventKind::ChangeText, &invalid);
+        assert!(text_contains(&app.commit().unwrap(), "保留字符"));
+        press(&mut app, control(&page, "外观").unwrap());
+        let appearance = app.commit().unwrap();
+        press(&mut app, control(&appearance, "深色").unwrap());
+        press(&mut app, control(&appearance, "Mica Alt").unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [
+                SettingsSurfaceAction::SetTheme {
+                    theme: ThemeMode::Dark
+                },
+                SettingsSurfaceAction::SetBackdrop {
+                    backdrop: BackdropPreference::MicaAlt
+                }
+            ]
+        );
+        state.theme = ThemeMode::Dark;
+        state.backdrop = BackdropPreference::MicaAlt;
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+        app.commit();
+        press(&mut app, control(&page, "返回工作台").unwrap());
+        let prompt = app.commit().unwrap();
+        for label in ["保存后缀", "放弃更改", "继续编辑"] {
+            let button = app.measure(control(&prompt, label).unwrap()).unwrap();
+            assert!(button.page.x.0 >= 0.0);
+            assert!(button.page.x.0 + button.frame.size.width.0 <= 480.0);
+        }
+        press(&mut app, control(&prompt, "继续编辑").unwrap());
+        let restored = app.commit().unwrap();
+        assert!(text_contains(&restored, "证书_审阅?9.jpg"));
+        assert!(text_contains(&restored, "保留字符"));
+        assert!(posts(&mut app).is_empty());
+        press(&mut app, control(&restored, "返回工作台").unwrap());
+        let prompt = app.commit().unwrap();
+        press(&mut app, control(&prompt, "放弃更改").unwrap());
+        let page = app.commit().unwrap();
+        assert!(text_contains(&page, "证书_已保存.jpg"));
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench
+            }]
+        );
+    }
+
+    #[test]
+    fn clean_return_waits_for_an_explicit_save_without_offering_to_discard_it() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "导出").unwrap());
+        let export = app.commit().unwrap();
+        press(&mut app, control(&export, "保存").unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SaveExportSuffix {
+                export_suffix: DEFAULT_EXPORT_SUFFIX.into()
+            }]
+        );
+        key(&mut app, &page, "escape");
+        assert!(
+            app.commit()
+                .is_none_or(|batch| control(&batch, "放弃更改").is_none())
+        );
+        assert!(posts(&mut app).is_empty());
+        let mut saved = win11_state();
+        saved.suffix_save_completed = true;
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(saved).unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench
+            }]
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_does_not_replace_newer_input_or_resume_a_stale_exit() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "导出").unwrap());
+        let export = app.commit().unwrap();
+        let input = control(&export, "导出文件名后缀").unwrap();
+        let edit = |text: &str, count| EventPayload::Text {
+            text: text.into(),
+            count,
+        };
+        app.component_event(input, EventKind::ChangeText, &edit("_第一版", 1));
+        app.commit();
+        press(&mut app, control(&export, "保存").unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SaveExportSuffix {
+                export_suffix: "_第一版".into()
+            }]
+        );
+        // Reverting to the old saved text before the first save returns is itself a new edit.
+        app.component_event(
+            input,
+            EventKind::ChangeText,
+            &edit(DEFAULT_EXPORT_SUFFIX, 2),
+        );
+        key(&mut app, &page, "escape");
+        let prompt = app.commit().unwrap();
+        assert!(control(&prompt, "继续编辑").is_some());
+        let mut state = win11_state();
+        state.export_suffix = "_第一版".into();
+        state.suffix_save_completed = true;
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(state).unwrap());
+        assert!(posts(&mut app).is_empty());
+        key(&mut app, &page, "escape");
+        let restored = app.commit().unwrap();
+        assert!(text_contains(&restored, "证书_打码版.jpg"));
+        assert!(posts(&mut app).is_empty());
     }
 
     #[test]
@@ -1061,7 +1495,8 @@ mod tests {
         assert_eq!(ctrl.committed().theme, ThemeMode::Black);
         assert_eq!(ctrl.draft_suffix(), "  _已脱敏  ");
 
-        assert_eq!(ctrl.try_save_suffix(), action);
+        assert_eq!(ctrl.try_save_suffix(), None);
+        refresh.suffix_save_completed = true;
         refresh.export_suffix = "_已脱敏".to_owned();
         ctrl.apply_host_state(refresh);
         assert_eq!(ctrl.committed().export_suffix, "_已脱敏");
@@ -1093,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_default_is_non_persisting_and_close_discards_unsaved_edits() {
+    fn reset_default_is_non_persisting_until_saved() {
         let mut initial = win11_state();
         initial.export_suffix = "_custom".to_owned();
         let mut ctrl = SettingsDraftState::from_surface_state(initial);
@@ -1104,14 +1539,6 @@ mod tests {
         assert_eq!(ctrl.committed().export_suffix, "_custom");
         assert_eq!(ctrl.preview_filename(), "证书.jpg → 证书_打码版.jpg");
 
-        // Closing / Escape discards unsaved draft back to committed value
-        let action = ctrl.discard_and_close();
-        assert_eq!(action, SettingsSurfaceAction::Close);
-        assert_eq!(ctrl.draft_suffix(), "_custom");
-        assert_eq!(ctrl.committed().export_suffix, "_custom");
-
-        // Reset Default followed by explicit Save persists "_打码版"
-        ctrl.reset_suffix_to_default();
         assert_eq!(
             ctrl.try_save_suffix(),
             Some(SettingsSurfaceAction::SaveExportSuffix {
@@ -1119,15 +1546,11 @@ mod tests {
             })
         );
         assert_eq!(ctrl.committed().export_suffix, "_custom");
-        ctrl.apply_host_state(win11_state());
+        let mut saved = win11_state();
+        saved.suffix_save_completed = true;
+        ctrl.apply_host_state(saved);
         assert_eq!(ctrl.committed().export_suffix, DEFAULT_EXPORT_SUFFIX);
-
-        // Closing after typing an invalid suffix clears the validation error and restores committed value
-        ctrl.set_draft_suffix("bad:name".to_owned());
-        assert!(!ctrl.can_save());
-        assert_eq!(ctrl.discard_and_close(), SettingsSurfaceAction::Close);
-        assert!(ctrl.can_save());
-        assert_eq!(ctrl.draft_suffix(), DEFAULT_EXPORT_SUFFIX);
+        assert!(!ctrl.changed());
     }
 
     #[test]
@@ -1190,7 +1613,12 @@ mod tests {
             },
             SettingsSurfaceAction::Retry,
             SettingsSurfaceAction::OpenRepository,
-            SettingsSurfaceAction::Close,
+            SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Workbench,
+            },
+            SettingsSurfaceAction::Exit {
+                intent: SettingsExit::Window,
+            },
         ] {
             let encoded = serde_json::to_value(&action).expect("serialize action");
             let decoded: SettingsSurfaceAction =

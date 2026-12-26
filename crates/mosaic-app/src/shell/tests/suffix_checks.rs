@@ -1,0 +1,325 @@
+use std::{fs, path::Path};
+
+use gpui_kit::{
+    Entity, EntityInputHandler as _, TestAppContext, VisualTestContext, test::TestWindowExt as _,
+};
+use mosaic_core::{settings::load_settings_from, theme::ThemeMode};
+
+use crate::{shell::MosaicShell, toolbar::TOOLBAR_EXPORT_ID};
+
+use super::{wait_for_surface, workbench_window};
+
+fn keys(vcx: &mut VisualTestContext, keys: &[&str]) {
+    vcx.update(|window, cx| {
+        for key in keys {
+            window.press(key, cx);
+        }
+    });
+}
+
+fn open_export(vcx: &mut VisualTestContext, preview: &str) {
+    keys(vcx, &["ctrl-,"]);
+    wait_for_surface(vcx, &["跟随系统"], &["导出文件名后缀"]);
+    keys(vcx, &["down"]);
+    wait_for_surface(vcx, &[preview], &["跟随系统"]);
+    keys(vcx, &["tab"]);
+}
+
+fn replace(vcx: &mut VisualTestContext, text: &str) {
+    vcx.update(|window, cx| {
+        window.press("ctrl-a", cx);
+        window.input(text, cx);
+    });
+}
+
+#[track_caller]
+fn wait_for_prompt(vcx: &mut VisualTestContext) {
+    wait_for_surface(
+        vcx,
+        &["保存后缀", "放弃更改", "继续编辑"],
+        &["退出 Mosaic？", "返回工作台"],
+    );
+}
+
+fn edited_image(cx: &mut TestAppContext, dir: &Path) -> (Entity<MosaicShell>, VisualTestContext) {
+    let image = dir.join("证书.png");
+    image::RgbaImage::new(8, 5).save(&image).unwrap();
+    let (shell, mut vcx) = workbench_window(cx, dir.join("settings.json"), 900., 600.);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.import_paths_async(vec![image], window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| assert!(s.rotate_active_image(1, cx)));
+    });
+    (shell, vcx)
+}
+
+pub(super) fn window_exit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (shell, mut vcx) = edited_image(cx, dir.path());
+    open_export(&mut vcx, "证书_打码版.jpg");
+    replace(&mut vcx, "_bad/");
+    // No frame or engine roundtrip between the edit and the native close request.
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    assert!(!vcx.simulate_close());
+    keys(&mut vcx, &["shift-tab", "enter"]);
+    wait_for_surface(
+        &mut vcx,
+        &["证书_bad/.jpg", "保留字符"],
+        &["退出 Mosaic？", "放弃更改"],
+    );
+    assert!(!path.exists());
+    replace(&mut vcx, "  _隐A9  ");
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书_隐A9.jpg"], &["放弃更改"]);
+    replace(&mut vcx, "  _审阅A9  ");
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["shift-tab", "enter"]);
+    wait_for_surface(&mut vcx, &["退出 Mosaic？", "仍然退出"], &["放弃更改"]);
+    assert_eq!(load_settings_from(&path, None).export_suffix, "_审阅A9");
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书_审阅A9.jpg"], &["退出 Mosaic？"]);
+    assert!(!vcx.simulate_close());
+    wait_for_surface(&mut vcx, &["退出 Mosaic？"], &["保存后缀"]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书_审阅A9.jpg"], &["退出 Mosaic？"]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书.png"], &["保存后缀", "返回工作台"]);
+    // A queued Enter and close must neither reuse the last saved suffix nor prompt twice.
+    open_export(&mut vcx, "证书_审阅A9.jpg");
+    replace(&mut vcx, "  𠀀  ");
+    keys(&mut vcx, &["enter"]);
+    assert!(!vcx.simulate_close());
+    wait_for_surface(&mut vcx, &["退出 Mosaic？"], &["保存后缀"]);
+    assert_eq!(load_settings_from(&path, None).export_suffix, "𠀀");
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书𠀀.jpg"], &["退出 Mosaic？"]);
+    cx.update(|cx| assert_eq!(shell.read(cx).workspace.unexported_count(), 1));
+}
+
+pub(super) fn ime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
+    open_export(&mut vcx, "证书_打码版.jpg");
+    replace(&mut vcx, "_A");
+    wait_for_surface(&mut vcx, &["证书_A.jpg"], &[]);
+    let view = cx.update(|cx| shell.read(cx).settings_view.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(None, "shu", None, window, cx);
+            assert_eq!(view.marked_text_range(window, cx), Some(2..5));
+        });
+        window.press("enter", cx);
+        view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, "书", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+        });
+    });
+    wait_for_surface(&mut vcx, &["证书_A书.jpg"], &["保存后缀"]);
+    assert!(!path.exists(), "confirming the candidate is not Save");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_and_mark_text_in_range(None, "稿", None, window, cx);
+            assert!(view.marked_text_range(window, cx).is_some());
+        });
+    });
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书_A书稿.jpg"], &["放弃更改"]);
+    assert!(!path.exists());
+    keys(&mut vcx, &["enter", "escape"]);
+    wait_for_surface(&mut vcx, &["打开文件夹"], &["返回工作台", "保存后缀"]);
+    assert_eq!(load_settings_from(&path, None).export_suffix, "_A书稿");
+
+    open_export(&mut vcx, "证书_A书稿.jpg");
+    let handle = vcx.update(|window, cx| {
+        use crate::shell::NshShellEvent;
+        use mosaic_nsh::settings_surface::{SettingsMessage, SettingsSurfaceAction};
+
+        shell.update(cx, |s, cx| {
+            let stale = SettingsMessage {
+                session_id: s.settings_session_id - 1,
+                action: SettingsSurfaceAction::SaveExportSuffix {
+                    export_suffix: "_上次草稿".into(),
+                },
+            };
+            s.handle_nsh_event(NshShellEvent::Settings(stale), window, cx);
+        });
+        window.window_handle()
+    });
+    replace(&mut vcx, "_放弃");
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["tab", "tab", "enter"]);
+    // With no unexported documents, Discard must actually resume window close.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while cx.windows().contains(&handle) {
+        assert!(std::time::Instant::now() < deadline, "close did not resume");
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(load_settings_from(&path, None).export_suffix, "_A书稿");
+}
+
+pub(super) fn guard_and_refresh(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (shell, mut vcx) = edited_image(cx, dir.path());
+    open_export(&mut vcx, "证书_打码版.jpg");
+    replace(&mut vcx, "  ");
+    keys(&mut vcx, &["escape"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["导出后缀不能为空"], &["放弃更改"]);
+    let mixed = "中A9𠀀".repeat(8);
+    replace(&mut vcx, &format!("{mixed}Z"));
+    wait_for_surface(&mut vcx, &["当前 33 个字符"], &[]);
+    vcx.deactivate_window();
+    vcx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.refresh_os_and_sync(window, cx, false);
+            s.set_export_lock(true, Some("正在导出…".into()), cx);
+        });
+    });
+    wait_for_surface(&mut vcx, &["当前 33 个字符", "导出完成后再关闭窗口"], &[]);
+    // Back via the navigation rail, without saving on blur.
+    keys(&mut vcx, &["shift-tab", "shift-tab", "enter"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["tab", "enter"]);
+    wait_for_surface(&mut vcx, &["当前 33 个字符"], &["放弃更改"]);
+    assert!(!path.exists());
+    replace(&mut vcx, &mixed);
+    wait_for_surface(&mut vcx, &[&mixed], &["导出后缀过长"]);
+    assert!(!vcx.simulate_close());
+    wait_for_prompt(&mut vcx);
+    // The workspace changed while the decision was pending. Close must re-evaluate
+    // unexported edits, and must not remove the window while the export lock is held.
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.rotate_active_image(-1, cx));
+            assert_eq!(s.workspace.unexported_count(), 0);
+        });
+    });
+    keys(&mut vcx, &["tab", "tab", "enter"]);
+    wait_for_surface(
+        &mut vcx,
+        &["证书_打码版.jpg", "导出完成后再关闭窗口"],
+        &["退出 Mosaic？", "放弃更改"],
+    );
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            assert!(s.export_in_progress);
+            s.set_export_lock(false, None, cx);
+        });
+    });
+    wait_for_surface(&mut vcx, &["证书_打码版.jpg"], &["导出完成后再关闭窗口"]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书.png"], &["返回工作台", "保存后缀"]);
+    assert!(!path.exists());
+
+    open_export(&mut vcx, "证书_打码版.jpg");
+    replace(&mut vcx, &mixed);
+    wait_for_surface(&mut vcx, &[&mixed], &[]);
+    keys(&mut vcx, &["enter", "escape"]);
+    wait_for_surface(&mut vcx, &["证书.png"], &["返回工作台", "保存后缀"]);
+    assert_eq!(load_settings_from(&path, None).export_suffix, mixed);
+}
+
+fn export(vcx: &mut VisualTestContext, dir: &Path, name: &str, source: &[u8]) {
+    wait_for_surface(vcx, &["证书.png"], &["返回工作台", "保存后缀"]);
+    vcx.update(|window, cx| window.click(TOOLBAR_EXPORT_ID, cx));
+    vcx.run_until_parked();
+    assert_eq!(image::image_dimensions(dir.join(name)).unwrap(), (5, 8));
+    assert_eq!(fs::read(dir.join("证书.png")).unwrap(), source);
+}
+
+pub(super) fn retry_exports(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (shell, mut vcx) = edited_image(cx, dir.path());
+    let source = fs::read(dir.path().join("证书.png")).unwrap();
+    fs::create_dir(&path).unwrap();
+    open_export(&mut vcx, "证书_打码版.jpg");
+    replace(&mut vcx, "_待保存");
+    wait_for_surface(&mut vcx, &["证书_待保存.jpg"], &[]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["shift-tab", "enter"]);
+    wait_for_surface(
+        &mut vcx,
+        &["证书_待保存.jpg", "未能保存后缀"],
+        &["放弃更改"],
+    );
+    replace(&mut vcx, "_新草稿");
+    wait_for_surface(&mut vcx, &["证书_新草稿.jpg"], &[]);
+    keys(&mut vcx, &["shift-tab"]);
+    wait_for_surface(&mut vcx, &["证书_新草稿.jpg"], &[]);
+    keys(&mut vcx, &["up"]);
+    wait_for_surface(&mut vcx, &["跟随系统"], &["证书_新草稿.jpg"]);
+    // Change a live preference after the failed suffix save, then retry only that write.
+    keys(&mut vcx, &["shift-tab", "shift-tab", "space"]);
+    wait_for_surface(&mut vcx, &["未能保存到本机", "重试"], &[]);
+    fs::remove_dir(&path).unwrap();
+    keys(&mut vcx, &["tab", "tab", "tab", "enter"]);
+    wait_for_surface(&mut vcx, &["跟随系统"], &["重试", "未能保存到本机"]);
+    let live = load_settings_from(&path, None);
+    assert!(live.reduce_transparency);
+    assert_eq!(live.export_suffix, "_打码版");
+    keys(&mut vcx, &["escape"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["tab", "enter"]);
+    wait_for_surface(
+        &mut vcx,
+        &["证书_新草稿.jpg", "未能保存后缀"],
+        &["放弃更改"],
+    );
+    replace(&mut vcx, "_最终");
+    wait_for_surface(&mut vcx, &["证书_最终.jpg"], &[]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["tab", "tab", "enter"]);
+    export(&mut vcx, dir.path(), "证书_打码版.png", &source);
+
+    // A failed appearance write must not roll the live preference back when Save succeeds.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    keys(&mut vcx, &["ctrl-,"]);
+    wait_for_surface(&mut vcx, &["跟随系统"], &["导出文件名后缀"]);
+    vcx.update(|window, cx| {
+        window.press("tab", cx);
+        shell.update(cx, |s, cx| {
+            s.material.os.high_contrast = true;
+            s.sync_visual_state(window, cx);
+            s.push_settings_surface_state(cx);
+        });
+    });
+    wait_for_surface(&mut vcx, &["系统已开启高对比度模式"], &[]);
+    keys(&mut vcx, &["left"]);
+    wait_for_surface(&mut vcx, &["未能保存到本机"], &[]);
+    fs::remove_dir(&path).unwrap();
+    keys(&mut vcx, &["shift-tab", "shift-tab"]);
+    wait_for_surface(&mut vcx, &["跟随系统"], &[]);
+    keys(&mut vcx, &["down"]);
+    wait_for_surface(&mut vcx, &["证书_打码版.jpg"], &["证书_最终.jpg"]);
+    keys(&mut vcx, &["tab", "tab"]);
+    replace(&mut vcx, "  _最终  ");
+    wait_for_surface(&mut vcx, &["证书_最终.jpg"], &[]);
+    keys(&mut vcx, &["escape"]);
+    wait_for_prompt(&mut vcx);
+    keys(&mut vcx, &["shift-tab", "enter"]);
+    export(&mut vcx, dir.path(), "证书_最终.png", &source);
+    let reloaded = load_settings_from(&path, None);
+    assert_eq!(reloaded.theme, ThemeMode::Black);
+    assert!(reloaded.reduce_transparency);
+    assert_eq!(reloaded.export_suffix, "_最终");
+}

@@ -239,7 +239,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                 .test_support(),
         )
         .when(!props.overlay_active, |row| {
-            let shell = props.shell;
+            let shell = props.shell.clone();
             let button = Button::new(TITLEBAR_SETTINGS_TRIGGER_ID)
                 .ghost()
                 .with_size(px(22.0))
@@ -267,7 +267,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                     "最小化",
                     IconName::WindowMinimize,
                     WindowControlArea::Min,
-                    false,
+                    None,
                     &tokens,
                 ))
                 .child(render_caption_button(
@@ -283,7 +283,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                         IconName::WindowMaximize
                     },
                     WindowControlArea::Max,
-                    false,
+                    None,
                     &tokens,
                 ))
                 .child(render_caption_button(
@@ -291,7 +291,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                     "关闭",
                     IconName::WindowClose,
                     WindowControlArea::Close,
-                    true,
+                    Some(props.shell),
                     &tokens,
                 )),
         )
@@ -303,9 +303,10 @@ fn render_caption_button(
     label: &'static str,
     icon: IconName,
     area: WindowControlArea,
-    is_close: bool,
+    close_target: Option<WeakEntity<MosaicShell>>,
     tokens: &ThemeTokens,
 ) -> AnyElement {
+    let is_close = matches!(area, WindowControlArea::Close);
     let hover_bg = if is_close {
         to_gpui_hsla(tokens.danger)
     } else {
@@ -343,7 +344,14 @@ fn render_caption_button(
                 match area {
                     WindowControlArea::Min => window.minimize_window(),
                     WindowControlArea::Max => window.zoom_window(),
-                    WindowControlArea::Close => window.remove_window(),
+                    WindowControlArea::Close => {
+                        if let Some(shell) = &close_target
+                            && let Ok(true) =
+                                shell.update(cx, |s, cx| s.handle_window_should_close(window, cx))
+                        {
+                            window.remove_window();
+                        }
+                    }
                     WindowControlArea::Drag => {}
                 }
             })
