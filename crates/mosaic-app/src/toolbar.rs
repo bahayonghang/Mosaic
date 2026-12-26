@@ -26,8 +26,8 @@ use mosaic_core::{
         step_brush_radius,
     },
     theme::{
-        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, RADIUS_CARD, RADIUS_CONTROL, TOOLBAR_HEIGHT,
-        ThemeTokens,
+        BODY_LINE_HEIGHT, META_LINE_HEIGHT, META_REM, RADIUS_CARD, RADIUS_CONTROL, SPACE_MD,
+        SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 
@@ -67,6 +67,14 @@ pub enum ToolbarTier {
 }
 
 const STEPPER_WIDTH: f32 = 24.0;
+const ICON_BUTTON_WIDTH: f32 = 32.0;
+const DIVIDER_WIDTH: f32 = 1.0 + 2.0 * SPACE_XS;
+
+struct ToolbarLayout {
+    tier: ToolbarTier,
+    show_more_label: bool,
+    show_export_label: bool,
+}
 
 impl ToolbarTier {
     fn track_width(self) -> f32 {
@@ -85,10 +93,11 @@ fn select_toolbar_tier(
     props: &ToolbarProps<'_>,
     meta: f32,
     readouts: [f32; 2],
-) -> (ToolbarTier, bool) {
+) -> ToolbarLayout {
     let em = f32::from(window.rem_size());
-    let command =
-        |text, weight| 16.0 + 17.0 + (em / 2.0).ceil() + text_width(window, text, em, weight);
+    let command = |text, weight| {
+        2.0 * SPACE_SM + 17.0 + (em / 2.0).ceil() + text_width(window, text, em, weight)
+    };
     let normal = FontWeight::NORMAL;
     let sliders = match props.tool {
         MosaicTool::Rect => 1,
@@ -96,9 +105,13 @@ fn select_toolbar_tier(
         MosaicTool::Hand => 0,
     };
     // Outer padding, history divider, export + caret and eight gaps (including the spacer).
-    let base = 16.0 + 9.0 + command("导出", FontWeight::SEMIBOLD) + 32.0 + 8.0 * 4.0;
+    let base = 2.0 * SPACE_SM
+        + DIVIDER_WIDTH
+        + command("导出", FontWeight::SEMIBOLD)
+        + ICON_BUTTON_WIDTH
+        + 8.0 * SPACE_XS;
     let rotation = if props.can_rotate {
-        9.0 + 64.0 + 12.0
+        DIVIDER_WIDTH + 2.0 * ICON_BUTTON_WIDTH + 3.0 * SPACE_XS
     } else {
         0.0
     };
@@ -127,18 +140,24 @@ fn select_toolbar_tier(
     ] {
         let full = tier == ToolbarTier::FullLabels;
         let icons = tier == ToolbarTier::IconsOnly;
-        let mut width = base + rotation + if icons { 96.0 } else { labeled_tools };
+        let mut width = base
+            + rotation
+            + if icons {
+                3.0 * ICON_BUTTON_WIDTH
+            } else {
+                labeled_tools
+            };
         width += if full {
             command("撤销", normal) + command("重做", normal)
         } else {
-            64.0
+            2.0 * ICON_BUTTON_WIDTH
         };
         if sliders > 0 {
             // Divider, sizes, reset, and the gaps introduced by those three children.
-            width += 9.0
-                + 12.0
+            width += DIVIDER_WIDTH
+                + 3.0 * SPACE_XS
                 + if icons {
-                    32.0
+                    ICON_BUTTON_WIDTH
                 } else {
                     command(if full { "重置大小" } else { "重置" }, normal)
                 };
@@ -151,22 +170,31 @@ fn select_toolbar_tier(
                 width += text_width(window, names[i], meta, normal)
                     + readouts[i]
                     + 2.0 * STEPPER_WIDTH
-                    + 16.0
+                    + 4.0 * SPACE_XS
                     + tier.track_width();
             }
             if sliders == 2 {
-                width += 8.0;
+                width += SPACE_SM;
             }
         }
         if width <= props.available_width {
-            return (tier, false);
+            return ToolbarLayout {
+                tier,
+                show_more_label: false,
+                show_export_label: true,
+            };
         }
     }
-    let more = base + 96.0 + 64.0 + 9.0 + 8.0 + command("大小", normal);
-    (
-        ToolbarTier::OverflowMenu,
-        sliders > 0 && more <= props.available_width,
-    )
+    let mut width = base + 5.0 * ICON_BUTTON_WIDTH;
+    if sliders > 0 || props.can_rotate {
+        width += DIVIDER_WIDTH + 2.0 * SPACE_XS + ICON_BUTTON_WIDTH;
+    }
+    ToolbarLayout {
+        tier: ToolbarTier::OverflowMenu,
+        show_more_label: sliders > 0
+            && width - ICON_BUTTON_WIDTH + command("大小", normal) <= props.available_width,
+        show_export_label: width <= props.available_width,
+    }
 }
 
 /// Linearly maps a slider track local X coordinate into `[min, max]` with clean clamping.
@@ -261,6 +289,80 @@ impl ToolbarSessionCache {
     }
 }
 
+// Keep the same control identities in the strip and the popup, including when
+// neither copy is mounted because the popup is closed.
+struct OverflowFocus {
+    toggle: FocusHandle,
+    block_steps: [FocusHandle; 2],
+    brush_steps: [FocusHandle; 2],
+    reset: FocusHandle,
+    rotation: [FocusHandle; 2],
+    overflow: Cell<bool>,
+    restore: Cell<Option<usize>>,
+}
+
+impl OverflowFocus {
+    fn reflow(
+        &self,
+        overflow: bool,
+        props: &ToolbarProps<'_>,
+        cache: &ToolbarSessionCache,
+        window: &Window,
+    ) -> Option<FocusHandle> {
+        // Restore only while the trigger is holding focus for a hidden control.
+        // Opening the popup or tabbing elsewhere starts a new focus sequence.
+        if self.restore.get().is_some() && !self.toggle.is_focused(window) {
+            self.restore.set(None);
+        }
+        if self.overflow.replace(overflow) == overflow || !props.has_active_doc {
+            return None;
+        }
+
+        let sizes = props.tool != MosaicTool::Hand;
+        let brush = props.tool == MosaicTool::Brush;
+        let controls = [
+            (cache.block.focus_handle.as_ref(), sizes),
+            (
+                Some(&self.block_steps[0]),
+                sizes && props.block_size > BLOCK_SIZE_MIN,
+            ),
+            (
+                Some(&self.block_steps[1]),
+                sizes && props.block_size < BLOCK_SIZE_MAX,
+            ),
+            (cache.brush.focus_handle.as_ref(), brush),
+            (
+                Some(&self.brush_steps[0]),
+                brush && props.brush_radius > BRUSH_RADIUS_MIN,
+            ),
+            (
+                Some(&self.brush_steps[1]),
+                brush && props.brush_radius < BRUSH_RADIUS_MAX,
+            ),
+            (Some(&self.reset), sizes && !props.at_default_sizes),
+            (Some(&self.rotation[0]), props.can_rotate),
+            (Some(&self.rotation[1]), props.can_rotate),
+        ];
+        if overflow {
+            let index = controls
+                .iter()
+                .position(|(handle, _)| handle.is_some_and(|h| h.is_focused(window)));
+            self.restore.set(index);
+            index.map(|_| self.toggle.clone())
+        } else if self.toggle.is_focused(window) {
+            // Edits or a tool change may have disabled the original control.
+            let enabled = controls.map(|(handle, enabled)| handle.filter(|_| enabled));
+            self.restore
+                .take()
+                .and_then(|index| enabled[index])
+                .or_else(|| enabled.into_iter().flatten().next())
+                .cloned()
+        } else {
+            None
+        }
+    }
+}
+
 /// Callback closures for toolbar tools, sliders, history, transform, and export actions.
 #[derive(Default)]
 pub struct ToolbarCallbacks {
@@ -322,7 +424,7 @@ fn vertical_divider(tokens: &ThemeTokens) -> AnyElement {
     div()
         .w(px(1.0))
         .h(px(20.0))
-        .mx(px(4.0))
+        .mx(px(SPACE_XS))
         .flex_shrink_0()
         .bg(to_gpui_hsla(tokens.divider))
         .into_any_element()
@@ -348,6 +450,7 @@ struct SliderSpec<'a> {
 fn render_size_slider(
     spec: SliderSpec<'_>,
     cache: SliderInteractionCache,
+    steps: &[FocusHandle; 2],
     on_change: Option<SliderChangeCallback>,
 ) -> AnyElement {
     let tokens = *spec.tokens;
@@ -543,7 +646,7 @@ fn render_size_slider(
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(SPACE_XS))
         .child(
             div()
                 .flex_shrink_0()
@@ -554,19 +657,25 @@ fn render_size_slider(
                 .text_color(label_color)
                 .child(spec.label),
         )
-        .child(HintedButton::new(
-            spec.dec_id,
-            dec_btn,
-            format!("减小{}", spec.aria_name),
-            &tokens,
-        ))
+        .child(
+            HintedButton::new(
+                spec.dec_id,
+                dec_btn,
+                format!("减小{}", spec.aria_name),
+                &tokens,
+            )
+            .track_focus(&steps[0]),
+        )
         .child(track_el)
-        .child(HintedButton::new(
-            spec.inc_id,
-            inc_btn,
-            format!("增大{}", spec.aria_name),
-            &tokens,
-        ))
+        .child(
+            HintedButton::new(
+                spec.inc_id,
+                inc_btn,
+                format!("增大{}", spec.aria_name),
+                &tokens,
+            )
+            .track_focus(&steps[1]),
+        )
         .child(
             div()
                 .w(px(spec.value_width))
@@ -597,13 +706,13 @@ fn action_button(
     on_click: Option<ToolbarActionCallback>,
     em: f32,
     height: f32,
-) -> AnyElement {
+) -> HintedButton {
     let button = Button::new(spec.id)
         .with_size(px(22.0))
         .icon(Icon::new(spec.icon))
         .h(px(height))
-        .px(px(8.0))
-        .when(spec.label.is_none(), |b| b.w(px(32.0)).px_0())
+        .px(px(SPACE_SM))
+        .when(spec.label.is_none(), |b| b.w(px(ICON_BUTTON_WIDTH)).px_0())
         .when_some(spec.label, |b, text| b.child(label(text, em)))
         .when(spec.primary, |b| {
             b.primary().font_weight(FontWeight::SEMIBOLD)
@@ -616,19 +725,19 @@ fn action_button(
                 callback(window, cx);
             }
         });
-    HintedButton::new(spec.id, button, spec.tooltip, spec.tokens).into_any_element()
+    HintedButton::new(spec.id, button, spec.tooltip, spec.tokens)
 }
 
 fn popup(id: &'static str, width: f32, tokens: &ThemeTokens) -> Popover {
     Popover::new(id)
         .anchor(Anchor::TopRight)
-        .offset(px(4.0))
+        .offset(px(SPACE_XS))
         .shadow_none()
         .bg(to_gpui_hsla(tokens.flyout_bg))
         .border_1()
         .border_color(to_gpui_hsla(tokens.flyout_border))
         .rounded(px(RADIUS_CARD))
-        .p(px(8.0))
+        .p(px(SPACE_SM))
         .w(px(width))
 }
 
@@ -653,16 +762,16 @@ fn menu_row(
 }
 
 fn control_height(em: f32) -> f32 {
-    ((em * BODY_LINE_HEIGHT + 8.0) / 4.0).ceil().max(8.0) * 4.0
+    ICON_BUTTON_WIDTH.max(((em * BODY_LINE_HEIGHT + 2.0 * SPACE_XS) / SPACE_XS).ceil() * SPACE_XS)
 }
 
 fn row_height(control: f32) -> f32 {
-    TOOLBAR_HEIGHT.max(control + 12.0)
+    TOOLBAR_HEIGHT.max(control + SPACE_MD)
 }
 
 // Restoring focus to the launcher must not put its tooltip on top of Export.
 pub(crate) fn caption_hint_top(em: f32) -> f32 {
-    mosaic_core::theme::TITLEBAR_HEIGHT + row_height(control_height(em)) + 4.0
+    mosaic_core::theme::TITLEBAR_HEIGHT + row_height(control_height(em)) + SPACE_XS
 }
 
 fn export_menu(
@@ -679,18 +788,25 @@ fn export_menu(
     let trigger = Button::new(TOOLBAR_EXPORT_MENU_ID)
         .ghost()
         .with_size(px(22.0))
-        .w(px(32.0))
+        .w(px(ICON_BUTTON_WIDTH))
         .h(px(control_height(em)))
         .icon(Icon::new(IconName::ChevronDown))
         .accessibility_label("更多导出选项");
-    // Popover handles mouse-down on its outer container even with a disabled button.
-    if save_disabled && all_disabled {
-        return trigger.disabled(true).tab_stop(false).into_any_element();
-    }
+    // Keep the dismissed trigger's identity while Save As holds the lock. Releasing
+    // the lock must not focus it again if the user moved elsewhere in the meantime.
     let handles = window.use_keyed_state("export-focus", cx, |_, cx| {
         [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
     });
-    let [toggle, save, all] = handles.read(cx).clone();
+    let [toggle, save, all] = handles.read(cx);
+    // Popover handles mouse-down on its outer container even with a disabled button.
+    if save_disabled && all_disabled {
+        return trigger
+            .track_focus(toggle)
+            .disabled(true)
+            .tab_stop(false)
+            .into_any_element();
+    }
+    let (toggle, save, all) = (toggle.clone(), save.clone(), all.clone());
     let trigger = HintedButton::new(TOOLBAR_EXPORT_MENU_ID, trigger, "更多导出选项", &tokens)
         .track_focus(&toggle);
     popup(
@@ -713,7 +829,7 @@ fn export_menu(
         }
     })
     .content(move |_, _, cx| {
-        let mut menu = div().flex().flex_col().gap(px(4.0));
+        let mut menu = div().flex().flex_col().gap(px(SPACE_XS));
         for (id, icon, text, disabled, callback, focus) in [
             (
                 TOOLBAR_SAVE_AS_ID,
@@ -776,7 +892,11 @@ pub fn render_toolbar(
     let meta = em * META_REM;
     let height = control_height(em);
     let readouts = ["88", "888"].map(|text| text_width(window, text, meta, FontWeight::SEMIBOLD));
-    let (tier, show_more_label) = select_toolbar_tier(window, &props, meta, readouts);
+    let ToolbarLayout {
+        tier,
+        show_more_label,
+        show_export_label,
+    } = select_toolbar_tier(window, &props, meta, readouts);
     let disabled = !props.has_active_doc;
     let show_labels = matches!(tier, ToolbarTier::FullLabels | ToolbarTier::CompactLabels);
     let full = tier == ToolbarTier::FullLabels;
@@ -786,11 +906,11 @@ pub fn render_toolbar(
         .id(TOOLBAR_CONTENT_ID)
         .w_full()
         .h_full()
-        .px(px(8.0))
+        .px(px(SPACE_SM))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(SPACE_XS));
     for (id, icon, text, tooltip, tool) in [
         (
             TOOLBAR_TOOL_RECT_ID,
@@ -825,8 +945,8 @@ pub fn render_toolbar(
             .toggled(selected)
             .disabled(disabled)
             .tab_stop(!disabled)
-            .when(show_labels, |b| b.px(px(8.0)).child(label(text, em)))
-            .when(!show_labels, |b| b.w(px(32.0)))
+            .when(show_labels, |b| b.px(px(SPACE_SM)).child(label(text, em)))
+            .when(!show_labels, |b| b.w(px(ICON_BUTTON_WIDTH)))
             .when(selected, |b| {
                 b.bg(to_gpui_hsla(
                     tokens.selection.over(tokens.bar_bg.over(tokens.window_bg)),
@@ -859,42 +979,38 @@ pub fn render_toolbar(
                 }),
         );
     }
-    // A focused trigger disappears when the sizes return inline. Move focus
-    // with the controls so the next shortcut still reaches the shell.
-    let more_state = window.use_keyed_state("more-focus", cx, |_, cx| {
-        (cx.focus_handle(), Cell::new(overflow))
+    let more_state = window.use_keyed_state("more-focus", cx, |_, cx| OverflowFocus {
+        toggle: cx.focus_handle(),
+        block_steps: [cx.focus_handle(), cx.focus_handle()],
+        brush_steps: [cx.focus_handle(), cx.focus_handle()],
+        reset: cx.focus_handle(),
+        rotation: [cx.focus_handle(), cx.focus_handle()],
+        overflow: Cell::new(overflow),
+        restore: Cell::new(None),
     });
-    let (toggle, previous) = more_state.read(cx);
-    let toggle = toggle.clone();
-    let block_focus = callbacks.session_cache.block.focus_handle.as_ref();
-    if previous.replace(overflow) != overflow && show_sizes && !disabled {
-        let was_slider = [
-            block_focus,
-            callbacks.session_cache.brush.focus_handle.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|focus| focus.is_focused(window));
-        let target = if overflow && was_slider {
-            Some(&toggle)
-        } else if !overflow && toggle.is_focused(window) {
-            block_focus
-        } else {
-            None
-        };
-        if let Some(target) = target.cloned() {
-            target.focus(window, cx);
-        }
+    if let Some(target) =
+        more_state
+            .read(cx)
+            .reflow(overflow, &props, &callbacks.session_cache, window)
+    {
+        target.focus(window, cx);
     }
-    let overflow_focus = block_focus.filter(|_| show_sizes && !disabled).cloned();
-    let size_controls = move || {
+    let focus = more_state.read(cx);
+    let overflow_focus = callbacks
+        .session_cache
+        .block
+        .focus_handle
+        .as_ref()
+        .filter(|_| overflow && show_sizes && !disabled)
+        .cloned();
+    let size_controls = move |focus: &OverflowFocus| {
         let track_width = tier.track_width();
         let detailed = full || overflow;
         let mut sizes = div()
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(SPACE_SM))
             .when(overflow, |s| s.flex_col())
             .when(!overflow, |s| s.flex_row());
         let block = render_size_slider(
@@ -915,6 +1031,7 @@ pub fn render_toolbar(
                 tokens: &tokens,
             },
             callbacks.session_cache.block.clone(),
+            &focus.block_steps,
             callbacks.on_change_block_size.clone(),
         );
         sizes = sizes.child(block);
@@ -937,6 +1054,7 @@ pub fn render_toolbar(
                     tokens: &tokens,
                 },
                 callbacks.session_cache.brush.clone(),
+                &focus.brush_steps,
                 callbacks.on_change_brush_radius.clone(),
             ));
         }
@@ -946,22 +1064,32 @@ pub fn render_toolbar(
     if !overflow && show_sizes {
         content = content
             .child(vertical_divider(&tokens))
-            .child(size_controls())
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_RESET_SIZES_ID,
-                    icon: IconName::RefreshCw,
-                    label: show_labels.then_some(if full { "重置大小" } else { "重置" }),
-                    tooltip: "重置大小",
-                    disabled: reset_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_reset_sizes,
-                em,
-                height,
-            ));
+            .child(size_controls(focus))
+            .child(
+                action_button(
+                    ActionButtonSpec {
+                        id: TOOLBAR_RESET_SIZES_ID,
+                        icon: IconName::RefreshCw,
+                        label: show_labels.then_some(if full { "重置大小" } else { "重置" }),
+                        tooltip: "重置大小",
+                        disabled: reset_disabled,
+                        primary: false,
+                        tokens: &tokens,
+                    },
+                    callbacks.on_reset_sizes,
+                    em,
+                    height,
+                )
+                .track_focus(&focus.reset),
+            );
     } else if overflow && (show_sizes || props.can_rotate) {
+        let toggle = focus.toggle.clone();
+        let popup_state = more_state.clone();
+        let overflow_focus = if show_sizes {
+            overflow_focus.as_ref()
+        } else {
+            (!disabled).then_some(&focus.rotation[0])
+        };
         let reset = callbacks.on_reset_sizes;
         let ccw = callbacks.on_rotate_ccw.clone();
         let cw = callbacks.on_rotate_cw.clone();
@@ -971,18 +1099,16 @@ pub fn render_toolbar(
             .with_size(px(22.0))
             .icon(Icon::new(IconName::Ellipsis))
             .h(px(height))
-            .px(px(8.0))
+            .px(px(SPACE_SM))
             .when(show_more_label, |b| b.child(label("大小", em)))
-            .when(!show_more_label, |b| b.w(px(32.0)).px_0());
+            .when(!show_more_label, |b| b.w(px(ICON_BUTTON_WIDTH)).px_0());
         let more = popup(
             TOOLBAR_OVERFLOW_POPOVER_ID,
             (em * 7.0 + 192.0).max(300.0),
             &tokens,
         )
         .anchor(Anchor::TopLeft)
-        .when_some(overflow_focus.as_ref(), |popup, focus| {
-            popup.track_focus(focus)
-        })
+        .when_some(overflow_focus, |popup, focus| popup.track_focus(focus))
         .trigger(
             HintedButton::new(
                 TOOLBAR_OVERFLOW_TRIGGER_ID,
@@ -998,13 +1124,14 @@ pub fn render_toolbar(
             }
         })
         .content(move |_, _, cx| {
+            let focus = popup_state.read(cx);
             let mut panel = div()
                 .id(TOOLBAR_OVERFLOW_PANEL_ID)
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .when(show_sizes, |menu| menu.child(size_controls()));
-            for (id, icon, text, visible, disabled, cb) in [
+                .gap(px(SPACE_XS))
+                .when(show_sizes, |menu| menu.child(size_controls(focus)));
+            for (id, icon, text, visible, disabled, cb, handle) in [
                 (
                     TOOLBAR_RESET_SIZES_ID,
                     IconName::RefreshCw,
@@ -1012,6 +1139,7 @@ pub fn render_toolbar(
                     show_sizes,
                     reset_disabled,
                     reset.clone(),
+                    &focus.reset,
                 ),
                 (
                     TOOLBAR_ROTATE_CCW_ID,
@@ -1020,6 +1148,7 @@ pub fn render_toolbar(
                     can_rotate,
                     disabled,
                     ccw.clone(),
+                    &focus.rotation[0],
                 ),
                 (
                     TOOLBAR_ROTATE_CW_ID,
@@ -1028,20 +1157,23 @@ pub fn render_toolbar(
                     can_rotate,
                     disabled,
                     cw.clone(),
+                    &focus.rotation[1],
                 ),
             ] {
                 if !visible {
                     continue;
                 }
                 let popup = cx.entity();
-                panel = panel.child(menu_row(id, icon, text, em, disabled).on_click(
-                    move |_, window, cx| {
-                        popup.update(cx, |st, cx| st.dismiss(window, cx));
-                        if let Some(cb) = &cb {
-                            cb(window, cx);
-                        }
-                    },
-                ));
+                panel = panel.child(
+                    menu_row(id, icon, text, em, disabled)
+                        .track_focus(handle)
+                        .on_click(move |_, window, cx| {
+                            popup.update(cx, |st, cx| st.dismiss(window, cx));
+                            if let Some(cb) = &cb {
+                                cb(window, cx);
+                            }
+                        }),
+                );
             }
             finish_toolbar_element(panel)
         });
@@ -1083,34 +1215,39 @@ pub fn render_toolbar(
     }
     if !overflow && props.can_rotate {
         content = content.child(vertical_divider(&tokens));
-        for (id, icon, tooltip, callback) in [
+        for (id, icon, tooltip, callback, handle) in [
             (
                 TOOLBAR_ROTATE_CCW_ID,
                 IconName::Undo,
                 "向左旋转 90°",
                 callbacks.on_rotate_ccw,
+                &focus.rotation[0],
             ),
             (
                 TOOLBAR_ROTATE_CW_ID,
                 IconName::RotateCw,
                 "向右旋转 90°",
                 callbacks.on_rotate_cw,
+                &focus.rotation[1],
             ),
         ] {
-            content = content.child(action_button(
-                ActionButtonSpec {
-                    id,
-                    icon,
-                    label: None,
-                    tooltip,
-                    disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callback,
-                em,
-                height,
-            ));
+            content = content.child(
+                action_button(
+                    ActionButtonSpec {
+                        id,
+                        icon,
+                        label: None,
+                        tooltip,
+                        disabled,
+                        primary: false,
+                        tokens: &tokens,
+                    },
+                    callback,
+                    em,
+                    height,
+                )
+                .track_focus(handle),
+            );
         }
     }
     content = content
@@ -1119,7 +1256,7 @@ pub fn render_toolbar(
             ActionButtonSpec {
                 id: TOOLBAR_EXPORT_ID,
                 icon: IconName::ExternalLink,
-                label: Some("导出"),
+                label: show_export_label.then_some("导出"),
                 tooltip: "导出 (Ctrl+S)",
                 disabled: disabled || !props.can_export || props.export_in_progress,
                 primary: true,
@@ -1239,6 +1376,7 @@ mod tests {
             let rotate_ccw_hits = self.rotate_ccw_hits.clone();
             let export_hits = self.export_hits.clone();
             let save_as_hits = self.save_as_hits.clone();
+            let dialog = cx.weak_entity();
             let export_all_hits = self.export_all_hits.clone();
 
             let callbacks = ToolbarCallbacks {
@@ -1273,8 +1411,14 @@ mod tests {
                 on_export: Some(Rc::new(move |_, _| {
                     export_hits.set(export_hits.get() + 1);
                 })),
-                on_save_as: Some(Rc::new(move |_, _| {
+                on_save_as: Some(Rc::new(move |_, cx| {
                     save_as_hits.set(save_as_hits.get() + 1);
+                    dialog
+                        .update(cx, |this, cx| {
+                            this.export_in_progress = true;
+                            cx.notify();
+                        })
+                        .unwrap();
                 })),
                 on_export_all: Some(Rc::new(move |_, _| {
                     export_all_hits.set(export_all_hits.get() + 1);
@@ -1325,8 +1469,8 @@ mod tests {
                                 can_undo: true,
                                 can_redo: true,
                                 can_rotate: true,
-                                can_export: true,
-                                can_export_all: true,
+                                can_export: !self.export_in_progress,
+                                can_export_all: !self.export_in_progress,
                                 export_in_progress: self.export_in_progress,
                                 tokens: &tokens,
                             },
@@ -1343,10 +1487,14 @@ mod tests {
         win_w: f32,
         win_h: f32,
         sidebar_w: f32,
+        em: f32,
     ) {
         let pane_w = win_w - sidebar_w - if sidebar_w > 0.0 { 4.0 } else { 0.0 };
 
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(em));
+        });
         let reset_hits = Rc::new(Cell::new(0usize));
         let undo_hits = Rc::new(Cell::new(0usize));
         let rotate_ccw_hits = Rc::new(Cell::new(0usize));
@@ -1361,6 +1509,7 @@ mod tests {
         let s_hits = save_as_hits.clone();
         let ea_hits = export_all_hits.clone();
 
+        let mut harness = None;
         let window_handle = cx.open_window(size(px(win_w), px(win_h)), |window, cx| {
             let view = cx.new(|cx| ToolbarHarness {
                 sidebar_width: sidebar_w,
@@ -1379,8 +1528,10 @@ mod tests {
                 save_as_hits: s_hits,
                 export_all_hits: ea_hits,
             });
+            harness = Some(view.clone());
             Root::new(view, window, cx)
         });
+        let harness = harness.unwrap();
 
         cx.update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1388,7 +1539,16 @@ mod tests {
             let bar_bounds = window.find(TOOLBAR_CONTAINER_ID).bounds();
             let content_bounds = window.find(TOOLBAR_CONTENT_ID).bounds();
 
-            assert_eq!(bar_bounds.size.height, px(48.0));
+            assert_eq!(window.rem_size(), px(em));
+            assert_eq!(
+                window.find(TOOLBAR_EXPORT_ID).label(),
+                Some("导出 (Ctrl+S)")
+            );
+            if em > 15. {
+                assert!(bar_bounds.size.height > px(48.));
+            } else {
+                assert_eq!(bar_bounds.size.height, px(48.0));
+            }
             assert_eq!(bar_bounds.size.width, px(pane_w));
             assert!(
                 content_bounds.right() <= pane_bounds.right() + px(0.5),
@@ -1433,8 +1593,24 @@ mod tests {
             window.press("escape", cx);
             assert_eq!(window.find(menu).focused(), Some(true));
             window.press("enter", cx);
+            assert_eq!(window.find(TOOLBAR_SAVE_AS_ID).focused(), Some(true));
             window.press("enter", cx);
-            assert_eq!((save_as_hits.get(), export_all_hits.get()), (1, 0));
+            window.render_frame(cx);
+            assert_eq!(window.find(menu).disabled(), Some(true));
+            assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+            window.press("space", cx);
+            assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+            assert_eq!(
+                (export_hits.get(), save_as_hits.get(), export_all_hits.get()),
+                (1, 1, 0)
+            );
+
+            // Cancelling the native Save As dialog only releases the shell lock.
+            harness.update(cx, |this, cx| {
+                this.export_in_progress = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
             assert_eq!(window.find(menu).focused(), Some(true));
             window.press("space", cx);
             window.press("down", cx);
@@ -1445,6 +1621,24 @@ mod tests {
                 (1, 1, 1)
             );
             assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+
+            window.press("enter", cx);
+            window.press("enter", cx);
+            assert_eq!(window.find(menu).disabled(), Some(true));
+            window.focus_next(cx);
+            window.render_frame(cx);
+            assert_ne!(window.find(menu).focused(), Some(true));
+            let moved = window.focused(cx).unwrap();
+            harness.update(cx, |this, cx| {
+                this.export_in_progress = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(moved.is_focused(window));
+            assert_eq!(
+                (export_hits.get(), save_as_hits.get(), export_all_hits.get()),
+                (1, 2, 1)
+            );
             if window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some() {
                 window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
                 assert!(window.find(TOOLBAR_OVERFLOW_PANEL_ID).visible());
@@ -1479,23 +1673,27 @@ mod tests {
     fn seam3_toolbar_zero_overflow_at_1280x800_and_900x600_brush_mode(cx: &mut TestAppContext) {
         for (width, height) in [(900., 600.), (1280., 800.)] {
             for sidebar in [0., SIDEBAR_DEFAULT_WIDTH, 420.] {
-                assert_toolbar_layout_for_scenario(cx, width, height, sidebar);
+                assert_toolbar_layout_for_scenario(cx, width, height, sidebar, 15.);
             }
         }
+        assert_toolbar_layout_for_scenario(cx, 800., 540., 420., 45.);
     }
 
     #[gpui_kit::test]
     fn seam3_toolbar_sliders_and_brush_only_visibility(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let mut harness_entity = None;
-        let window_handle = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
-            let view = cx.new(|_| ToolbarHarness {
+        let window_handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let view = cx.new(|cx| ToolbarHarness {
                 sidebar_width: 0.0,
                 tool: MosaicTool::Brush,
                 block_size: 20,
                 brush_radius: 60,
                 export_in_progress: false,
-                session_cache: ToolbarSessionCache::new(),
+                session_cache: ToolbarSessionCache::with_focus_handles(
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                ),
                 reset_hits: Rc::new(Cell::new(0)),
                 undo_hits: Rc::new(Cell::new(0)),
                 rotate_ccw_hits: Rc::new(Cell::new(0)),
@@ -1512,6 +1710,57 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find(TOOLBAR_BRUSH_TRACK_ID).visible());
 
+            let resize = |width, window: &mut Window, cx: &mut gpui_kit::App| {
+                harness.update(cx, |this, cx| {
+                    this.sidebar_width = width;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            };
+            for (id, expected_block, expected_brush) in [
+                (TOOLBAR_BLOCK_DEC_ID, 19, 60),
+                (TOOLBAR_BLOCK_TRACK_ID, 20, 60),
+                (TOOLBAR_BLOCK_INC_ID, 21, 60),
+                (super::TOOLBAR_BRUSH_DEC_ID, 21, 54),
+                (TOOLBAR_BRUSH_TRACK_ID, 21, 59),
+                (super::TOOLBAR_BRUSH_INC_ID, 21, 65),
+                (TOOLBAR_RESET_SIZES_ID, 21, 65),
+                (TOOLBAR_ROTATE_CCW_ID, 21, 65),
+                (TOOLBAR_ROTATE_CW_ID, 21, 65),
+            ] {
+                for _ in 0..20 {
+                    window.focus_next(cx);
+                    window.render_frame(cx);
+                    if window.find(id).focused() == Some(true) {
+                        break;
+                    }
+                }
+                assert_eq!(window.find(id).focused(), Some(true), "Tab to {id}");
+                for (width, target) in [(420., TOOLBAR_OVERFLOW_TRIGGER_ID), (0., id)] {
+                    resize(width, window, cx);
+                    assert_eq!(
+                        window.find(target).focused(),
+                        Some(true),
+                        "{id} with {width}px sidebar"
+                    );
+                }
+                window.press("space", cx);
+                let state = harness.read(cx);
+                assert_eq!(state.block_size, expected_block, "{id}");
+                assert_eq!(state.brush_radius, expected_brush, "{id}");
+            }
+            assert_eq!(harness.read(cx).reset_hits.get(), 1);
+            assert_eq!(harness.read(cx).rotate_ccw_hits.get(), 1);
+
+            // Using the popup ends the return trip to the previously focused control.
+            resize(420., window, cx);
+            window.press("enter", cx);
+            assert_eq!(window.find(TOOLBAR_BLOCK_TRACK_ID).focused(), Some(true));
+            window.press("escape", cx);
+            resize(0., window, cx);
+            assert_eq!(window.find(TOOLBAR_BLOCK_TRACK_ID).focused(), Some(true));
+
+            window.click(TOOLBAR_BLOCK_DEC_ID, cx);
             window.click(TOOLBAR_BLOCK_INC_ID, cx);
             assert_eq!(harness.read(cx).block_size, 21);
             window.click(TOOLBAR_BLOCK_DEC_ID, cx);

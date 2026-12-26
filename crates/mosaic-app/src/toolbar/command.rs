@@ -10,7 +10,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, relative,
 };
-use mosaic_core::theme::{BODY_LINE_HEIGHT, RADIUS_CONTROL, ThemeTokens};
+use mosaic_core::theme::{
+    BODY_LINE_HEIGHT, RADIUS_CONTROL, SPACE_LG, SPACE_SM, SPACE_XS, ThemeTokens,
+};
 
 /// Shape through the current root (including tnum and verified fallbacks).
 /// DirectWrite's line box only reports the requested face, not taller fallback runs.
@@ -114,7 +116,12 @@ impl Selectable for HintedButton {
 
 impl RenderOnce for HintedButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id, cx, |_, cx| (cx.focus_handle(), false));
+        let state = window.use_keyed_state(self.id, cx, |_, cx| {
+            (
+                self.focus.clone().unwrap_or_else(|| cx.focus_handle()),
+                false,
+            )
+        });
         let (handle, hovered) = state.read(cx);
         let focus = self.focus.as_ref().unwrap_or(handle);
         let show = !self.button.is_open() && (*hovered || focus.is_focused(window));
@@ -140,14 +147,14 @@ impl RenderOnce for HintedButton {
                     .id((self.id, 1usize))
                     .role(Role::Tooltip)
                     .aria_label(self.hint.clone())
-                    .max_w(window.viewport_size().width - px(32.0))
+                    .max_w(window.viewport_size().width - px(2.0 * SPACE_LG))
                     .bg(to_gpui_hsla(tokens.flyout_bg))
                     .shadow_none()
                     .border_1()
                     .border_color(to_gpui_hsla(tokens.flyout_border))
                     .rounded(px(RADIUS_CONTROL))
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(SPACE_SM))
+                    .py(px(SPACE_XS))
                     .text_color(to_gpui_hsla(tokens.ink))
                     .text_size(window.rem_size())
                     .line_height(relative(BODY_LINE_HEIGHT))
