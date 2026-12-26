@@ -3327,7 +3327,10 @@ mod tests {
         },
     };
 
-    use super::ImageEditSession;
+    use super::{
+        ImageEditSession,
+        glyphs::{AtlasProbe, Glyphs, label},
+    };
 
     mod suffix_checks;
 
@@ -3421,7 +3424,10 @@ mod tests {
         };
         let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
         vcx.update(|window, _| assert_eq!(window.rem_size(), px(20. * scale)));
-        glyphs.assert_painted_in("打开文件夹", 20. * scale, Some("Arial"));
+        glyphs.surface(
+            &mut vcx,
+            &[label("打开文件夹", 20. * scale).family("Arial")],
+        );
         // Re-enter at the lower boundary. Tab must skip Decrease.
         for (start, steps) in [
             (20, [19, 18, 17, 16, 15, 14]),
@@ -3439,7 +3445,10 @@ mod tests {
             }
             keys(&mut vcx, &["escape"]);
             wait_for_surface(&mut vcx, &["打开文件夹"], &["返回工作台"]);
-            glyphs.assert_painted("打开文件夹", f32::from(steps[5]) * scale);
+            glyphs.surface(
+                &mut vcx,
+                &[label("打开文件夹", f32::from(steps[5]) * scale).family("Arial")],
+            );
         }
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| s.refresh_os_and_sync(window, cx, false));
@@ -3457,9 +3466,14 @@ mod tests {
             &["PDF 第 3 页，共 12 页", "报告_Q2_2026.pdf"],
             &[],
         );
-        glyphs.assert_painted("字体与大小", 48.);
-        glyphs.assert_painted_in("PDF 第 3 页，共 12 页", 30., Some("Arial"));
-        glyphs.assert_painted_in("报告_Q2_2026.pdf", 28., Some("Arial"));
+        glyphs.surface(
+            &mut vcx,
+            &[
+                label("字体与大小", 48.),
+                label("PDF 第 3 页，共 12 页", 30.).family("Arial"),
+                label("报告_Q2_2026.pdf", 28.).family("Arial"),
+            ],
+        );
         // At the upper boundary the second Tab must skip Increase and reach the picker.
         keys(&mut vcx, &["tab", "tab", "space"]);
         wait_for_surface(&mut vcx, &["搜索本机字体", "Arial", "Consolas"], &[]);
@@ -3490,7 +3504,10 @@ mod tests {
         vcx.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
         let (_, mut restarted) = workbench_window(cx, path.clone(), 900., 600.);
         restarted.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
-        glyphs.assert_painted_in("打开文件夹", 15. * scale, Some("Segoe UI"));
+        glyphs.surface(
+            &mut restarted,
+            &[label("打开文件夹", 15. * scale).family("Segoe UI")],
+        );
         open(&mut restarted, 15);
         wait_for_surface(&mut restarted, &["系统默认"], &["Arial"]);
 
@@ -3500,7 +3517,10 @@ mod tests {
         )
         .unwrap();
         let (_, mut missing) = workbench_window(cx, path.clone(), 900., 600.);
-        glyphs.assert_painted_in("打开文件夹", 17. * scale, Some("Segoe UI"));
+        glyphs.surface(
+            &mut missing,
+            &[label("打开文件夹", 17. * scale).family("Segoe UI")],
+        );
         open(&mut missing, 17);
         keys(&mut missing, &["down", "down"]);
         wait_for_surface(
@@ -4021,11 +4041,12 @@ mod tests {
             shell: &Entity<MosaicShell>,
             window: &mut Window,
             cx: &mut App,
-            width: f32,
+            glyphs: &Glyphs,
             sidebar: f32,
-            em: f32,
+            (em, meta, family): (f32, f32, &str),
             pdf: bool,
         ) {
+            let width = f32::from(window.viewport_size().width);
             let pane = window.find(TOOLBAR_CONTAINER_ID).bounds();
             let status = window.find(STATUS_BAR_CONTAINER_ID).bounds();
             assert_eq!(
@@ -4093,8 +4114,56 @@ mod tests {
             }
             let tool = shell.read(cx).active_tool;
             let overflow = window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some();
+            if tool == MosaicTool::Brush {
+                let settings = label("设置", em).at("titlebar-settings-trigger");
+                let mut commands = smallvec::SmallVec::<[_; 6]>::from_iter([
+                    label("导出", em).at(TOOLBAR_EXPORT_ID).family(family),
+                    label("适应", em).at(STATUS_ZOOM_FIT_ID).family(family),
+                    if em >= 20. {
+                        settings.hidden()
+                    } else {
+                        settings
+                    },
+                    label("800%", meta)
+                        .at(crate::status_bar::STATUS_ZOOM_PERCENT_ID)
+                        .family(family)
+                        .readout(gpui_kit::FontWeight::NORMAL),
+                ]);
+                if pdf {
+                    commands.extend([
+                        label("本页已打码", meta).at(PAGE_NAV_REDACTED_BADGE_ID),
+                        label("2", meta).at(crate::page_nav::PAGE_NAV_INPUT_ID),
+                    ]);
+                }
+                glyphs.check(window, cx, &commands);
+            }
             if overflow {
                 window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
+            }
+            if tool == MosaicTool::Brush {
+                let sizes = if overflow {
+                    crate::toolbar::TOOLBAR_OVERFLOW_PANEL_ID
+                } else {
+                    TOOLBAR_CONTAINER_ID
+                };
+                let mut controls = smallvec::SmallVec::<[_; 4]>::from_iter([
+                    label("400", meta)
+                        .at(sizes)
+                        .family(family)
+                        .readout(gpui_kit::FontWeight::SEMIBOLD),
+                    label("96", meta).at(sizes).family(family),
+                ]);
+                let reset = |text| label(text, em).at(crate::toolbar::TOOLBAR_RESET_SIZES_ID);
+                if overflow {
+                    controls.push(reset("重置大小"));
+                } else if width == 1280. && em == 15. && !pdf {
+                    match sidebar {
+                        240. => controls.extend([reset("重置"), reset("重置大小").hidden()]),
+                        0. => controls.extend([reset("重置大小"), reset("重置").hidden()]),
+                        _ => {}
+                    }
+                }
+                glyphs.check(window, cx, &controls);
             }
             for (slider, increase, expected) in [
                 (
@@ -4189,6 +4258,7 @@ mod tests {
         fn check_settings_over_pdf(
             vcx: &mut VisualTestContext,
             shell: &Entity<MosaicShell>,
+            glyphs: &Glyphs,
             drop_path: std::path::PathBuf,
         ) {
             use gpui_kit::{ExternalPaths, FileDropEvent, Focusable as _, InputEvent as _, point};
@@ -4271,8 +4341,21 @@ mod tests {
             wait_for_surface(vcx, &["跟随系统"], &["本页已打码"]);
             keys(vcx, &["down", "down"]);
             wait_for_surface(vcx, &["导出文件名后缀"], &["跟随系统"]);
+            glyphs.surface(
+                vcx,
+                &[
+                    label("导出", 48.).family("Consolas"),
+                    label("_打码版", 30.).family("Consolas"),
+                ],
+            );
             assert!(!vcx.simulate_close());
             wait_for_surface(vcx, &["退出 Mosaic？", "取消", "仍然退出"], &["返回工作台"]);
+            glyphs.surface(
+                vcx,
+                &[label("仍然退出", 30.)
+                    .at("mosaic-confirm-frame")
+                    .family("Consolas")],
+            );
             vcx.update(|window, cx| {
                 let frame = window.find("mosaic-confirm-frame").bounds();
                 assert_eq!(
@@ -4412,6 +4495,7 @@ mod tests {
             gpui_kit::init(cx);
             gpui_kit::base::set_popups_beyond_window(false, cx);
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
+            Root::register_plugin::<AtlasProbe>(cx, |_, _| AtlasProbe);
         });
         check_family_reflow(cx);
         check_typography_restart(cx, &glyphs);
@@ -4437,8 +4521,14 @@ mod tests {
                 window.render_frame(cx);
                 assert_eq!(window.rem_size(), px(15.));
                 assert!(window.find("titlebar-settings-trigger").visible());
-                glyphs.assert_painted("设置", 15.);
-                glyphs.assert_painted("打开文件夹", 15.);
+                glyphs.check(
+                    window,
+                    cx,
+                    &[
+                        label("设置", 15.).at("titlebar-settings-trigger"),
+                        label("打开文件夹", 15.),
+                    ],
+                );
                 assert!(window.try_find(TOOLBAR_CONTAINER_ID).is_none());
                 assert!(window.try_find(STATUS_ZOOM_FIT_ID).is_none());
                 let long_name = seed_documents(&shell, cx);
@@ -4491,6 +4581,18 @@ mod tests {
                                 em,
                                 pdf.then_some(long_name.as_str()),
                             );
+                            if pdf && sidebar == 420. && em >= 20. {
+                                // The title always measures 设置. The focused icon's
+                                // hint paints it too, but not inside the launcher.
+                                glyphs.check(
+                                    window,
+                                    cx,
+                                    &[
+                                        label("设置", em),
+                                        label("设置", em).at("titlebar-settings-trigger").hidden(),
+                                    ],
+                                );
+                            }
                             for (id, tool) in [
                                 (crate::toolbar::TOOLBAR_TOOL_RECT_ID, MosaicTool::Rect),
                                 (crate::toolbar::TOOLBAR_TOOL_HAND_ID, MosaicTool::Hand),
@@ -4498,33 +4600,34 @@ mod tests {
                             ] {
                                 window.click(id, cx);
                                 assert_eq!(shell.read(cx).active_tool, tool);
-                                check_chrome(&shell, window, cx, width, sidebar, em, pdf);
+                                check_chrome(
+                                    &shell,
+                                    window,
+                                    cx,
+                                    &glyphs,
+                                    sidebar,
+                                    (em, meta, "Segoe UI"),
+                                    pdf,
+                                );
                             }
-                            glyphs.assert_painted("导出", em);
-                            glyphs.assert_painted("适应", em);
-                            glyphs.assert_painted("400", meta);
-                            glyphs.assert_painted("96", meta);
-                            glyphs.assert_painted("800%", meta);
-                            if width == 1280. && em == 15. && !pdf {
-                                match sidebar {
-                                    240. => glyphs.assert_painted("重置", 15.),
-                                    0. => glyphs.assert_painted("重置大小", 15.),
-                                    _ => {}
-                                }
-                            }
-                            if pdf {
-                                glyphs.assert_painted("本页已打码", meta);
-                                glyphs.assert_painted("2", meta);
-                            } else if sidebar == 420. {
+                            if !pdf && sidebar == 420. {
+                                use crate::toolbar::{TOOLBAR_EXPORT_ALL_ID, TOOLBAR_SAVE_AS_ID};
                                 window.click(TOOLBAR_EXPORT_MENU_ID, cx);
-                                for (id, text) in [
-                                    (crate::toolbar::TOOLBAR_SAVE_AS_ID, "另存为…"),
-                                    (crate::toolbar::TOOLBAR_EXPORT_ALL_ID, "全部导出"),
-                                ] {
-                                    assert!(window.find(id).visible());
-                                    glyphs.assert_painted(text, em);
-                                }
+                                assert!(window.find(TOOLBAR_SAVE_AS_ID).visible());
+                                assert!(window.find(TOOLBAR_EXPORT_ALL_ID).visible());
+                                glyphs.check(
+                                    window,
+                                    cx,
+                                    &[
+                                        label("另存为…", em).at(TOOLBAR_SAVE_AS_ID),
+                                        label("全部导出", em).at(TOOLBAR_EXPORT_ALL_ID),
+                                        label("全部导出", em).at(TOOLBAR_SAVE_AS_ID).hidden(),
+                                    ],
+                                );
                                 window.press("escape", cx);
+                                assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+                                // The measured menu labels and their cached tiles survive dismissal.
+                                glyphs.check(window, cx, &[label("另存为…", em).hidden()]);
                             }
                         }
                     }
@@ -4547,8 +4650,16 @@ mod tests {
                     assert!(toast.left() >= px(0.) && toast.right() <= px(width));
                     assert!(toast.bottom() <= window.find(STATUS_BAR_CONTAINER_ID).bounds().top());
                     assert!(reveal.size.height >= px(em * 1.5));
-                    glyphs.assert_painted("打开文件夹", em);
-                    glyphs.assert_painted("已导出：合成示例.jpg", em);
+                    glyphs.check(
+                        window,
+                        cx,
+                        &[
+                            label("打开文件夹", em)
+                                .at(crate::export_actions::EXPORT_TOAST_OPEN_FOLDER_ID),
+                            label("已导出：合成示例.jpg", em)
+                                .at(crate::export_actions::EXPORT_TOAST_ID),
+                        ],
+                    );
                     window.click(crate::export_actions::EXPORT_TOAST_DISMISS_ID, cx);
                     assert!(
                         window
@@ -4563,21 +4674,21 @@ mod tests {
             }
             let drop_path = dir.path().join("dropped.png");
             image::RgbaImage::new(1, 1).save(&drop_path).unwrap();
-            check_settings_over_pdf(&mut vcx, &shell, drop_path);
-            glyphs.assert_painted_in("仍然退出", 30., Some("Consolas"));
-            glyphs.assert_painted_in("导出", 48., Some("Consolas"));
-            glyphs.assert_painted_in("_打码版", 30., Some("Consolas"));
-            glyphs.assert_painted_in("导出", 30., Some("Consolas"));
+            check_settings_over_pdf(&mut vcx, &shell, &glyphs, drop_path);
             vcx.update(|window, cx| {
                 check_title(&shell, window, cx, 420., 30., Some(&long_name));
-                check_chrome(&shell, window, cx, width, 420., 30., true);
+                check_chrome(
+                    &shell,
+                    window,
+                    cx,
+                    &glyphs,
+                    420.,
+                    (30., 28., "Consolas"),
+                    true,
+                );
             });
-            for family in ["Segoe UI", "Consolas"] {
-                glyphs.assert_readout_font("800%", family, gpui_kit::FontWeight::NORMAL);
-                glyphs.assert_readout_font("400", family, gpui_kit::FontWeight::SEMIBOLD);
-            }
             check_tree_roundtrip(&mut vcx, &shell);
-            glyphs.assert_painted_in("文件", 34., Some("Consolas"));
+            glyphs.surface(&mut vcx, &[label("文件", 34.).family("Consolas")]);
             check_batch_only_export(&mut vcx, &shell);
             check_interrupted_brush(&mut vcx, &shell);
         }
@@ -4588,7 +4699,7 @@ mod tests {
         suffix_checks::ime(cx);
         suffix_checks::retry_exports(cx);
         suffix_checks::typography_retry(cx);
-        suffix_checks::typography_and_export(cx);
+        suffix_checks::typography_and_export(cx, &glyphs);
     }
 
     fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {

@@ -7,7 +7,7 @@ use mosaic_core::{settings::load_settings_from, theme::ThemeMode, windows_os::qu
 
 use crate::{shell::MosaicShell, toolbar::TOOLBAR_EXPORT_ID};
 
-use super::{keys, wait_for_surface, workbench_window};
+use super::{Glyphs, keys, label, wait_for_surface, workbench_window};
 
 fn open_export(vcx: &mut VisualTestContext, preview: &str) {
     keys(vcx, &["ctrl-,"]);
@@ -251,7 +251,7 @@ fn export(vcx: &mut VisualTestContext, dir: &Path, name: &str, source: &[u8]) {
     assert_eq!(fs::read(dir.join("证书.png")).unwrap(), source);
 }
 
-pub(super) fn typography_and_export(cx: &mut TestAppContext) {
+pub(super) fn typography_and_export(cx: &mut TestAppContext, glyphs: &Glyphs) {
     let dir = tempfile::tempdir().unwrap();
     let (shell, mut vcx) = edited_image(cx, dir.path());
     let source = fs::read(dir.path().join("证书.png")).unwrap();
@@ -268,7 +268,17 @@ pub(super) fn typography_and_export(cx: &mut TestAppContext) {
     keys(&mut vcx, &["down"]);
     wait_for_surface(&mut vcx, &["15 px"], &[]);
     keys(&mut vcx, &["tab", "tab"]);
+    let preview = "PDF 第 3 页，共 12 页";
+    let em = 15. * query_text_scale();
+    glyphs.surface(&mut vcx, &[label(preview, em).family("Segoe UI")]);
     choose_font(&mut vcx, "aRi", "Arial");
+    glyphs.surface(
+        &mut vcx,
+        &[
+            label(preview, em).family("Arial"),
+            label(preview, em).family("Segoe UI").hidden(),
+        ],
+    );
     keys(&mut vcx, &["shift-tab"]);
     for size in 16..=20 {
         keys(&mut vcx, &["enter"]);
@@ -280,6 +290,12 @@ pub(super) fn typography_and_export(cx: &mut TestAppContext) {
     keys(&mut vcx, &["escape"]);
     wait_for_surface(&mut vcx, &["证书.png"], &["返回工作台"]);
     assert_eq!(cx.update(transform), original);
+    glyphs.surface(
+        &mut vcx,
+        &[label("导出", 20. * query_text_scale())
+            .at(TOOLBAR_EXPORT_ID)
+            .family("Arial")],
+    );
     export(&mut vcx, dir.path(), "证书_打码版_2.png", &source);
     let after = image::open(dir.path().join("证书_打码版_2.png")).unwrap();
     assert_eq!(after.as_bytes(), before.as_bytes());
