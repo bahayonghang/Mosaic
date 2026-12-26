@@ -112,6 +112,12 @@ pub fn apply_to_gpui_theme(
         sem.shadow.lg.clear();
 
         theme.apply_semantic_tokens(&sem);
+        // GPUI Kit paints Button::primary from distinct variant fields. Theme::update
+        // reconciles these into the fill tokens after the closure returns.
+        theme.colors.button_primary = sem.colors.primary;
+        theme.colors.button_primary_foreground = sem.colors.primary_foreground;
+        theme.colors.button_primary_hover = to_gpui_hsla(t.accent_text);
+        theme.colors.button_primary_active = sem.colors.primary;
         theme.shadow = false;
         // `apply_semantic_tokens` does not copy `colors.selection` into `theme.colors.selection`.
         theme.colors.selection = to_gpui_hsla(t.selection);

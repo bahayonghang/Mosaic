@@ -3724,6 +3724,16 @@ mod tests {
                     assert_eq!(status.size.height, px(32.));
                 }
                 assert_ne!(window.find(TOOLBAR_EXPORT_MENU_ID).disabled(), Some(true));
+                let center = export.center().scale(window.scale_factor());
+                let fill = super::to_gpui_hsla(shell.read(cx).resolved.tokens.accent);
+                assert!(
+                    window.painted_quads().iter().any(|quad| {
+                        quad.bounds.contains(&center)
+                            && quad.content_mask.bounds.contains(&center)
+                            && quad.background == fill.into()
+                    }),
+                    "the enabled Export button must paint the same primary as Settings"
+                );
             }
             let overflow = window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some();
             if overflow {
