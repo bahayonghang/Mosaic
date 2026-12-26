@@ -603,7 +603,7 @@ pub struct MosaicShell {
     active_tool: MosaicTool,
     viewport: ViewportState,
     viewport_cache: ViewportSessionCache,
-    last_editor_layout: Option<(Size<Pixels>, Pixels)>,
+    last_editor_layout: Option<(Size<Pixels>, Pixels, gpui_kit::SharedString)>,
     toolbar_cache: ToolbarSessionCache,
     render_gen: RenderGeneration,
     space_pan: SpacePanState,
@@ -3022,13 +3022,17 @@ impl Render for MosaicShell {
                     .child(div().flex_1().min_h_0())
                     .into_any_element()
             } else {
-                // Settings temporarily unmounts the editor. A new text size can change the
-                // canvas height on return, but only a real resize should trigger auto-fit.
-                let layout = (window.viewport_size(), window.rem_size());
+                // A family or size change can wrap the status row on return from Settings.
+                // Only an actual window resize should refit the document in that case.
+                let size = window.viewport_size();
+                let rem = window.rem_size();
+                let family = &gpui_kit::component::Theme::global(cx).font_family;
                 let text_reflow = self
                     .last_editor_layout
-                    .replace(layout)
-                    .is_some_and(|(size, rem)| size == layout.0 && rem != layout.1);
+                    .replace((size, rem, family.clone()))
+                    .is_some_and(|(old_size, old_rem, old_family)| {
+                        old_size == size && (old_rem != rem || old_family != *family)
+                    });
                 let sw_resize = shell_weak.clone();
                 let sw_wheel = shell_weak.clone();
                 let sw_pan = shell_weak.clone();
@@ -3881,6 +3885,49 @@ mod tests {
             long_name
         }
 
+        fn check_family_reflow(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let (shell, mut vcx) =
+                workbench_window(cx, dir.path().join("settings.json"), 900., 600.);
+            vcx.update(|window, cx| {
+                seed_documents(&shell, cx);
+                shell.update(cx, |s, cx| {
+                    let id = s.workspace.documents()[1].id.clone();
+                    s.workspace.select_document(&id);
+                    s.viewport = ViewportState::new(6144, 8192);
+                    s.sync_page_nav(window, cx);
+                    s.set_export_lock(true, Some("iii ".repeat(36)), cx);
+                    s.sync_typography(1., window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            });
+            vcx.run_until_parked();
+            let before = vcx.update(|_, cx| shell.read(cx).viewport.clone());
+            assert!(before.is_fitted);
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.fonts.set_families(vec!["Consolas".into()]);
+                    s.set_font_family(Some("Consolas".into()), window, cx);
+                    s.sync_typography(1., window, cx);
+                });
+                window.render_frame(cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let after = &shell.read(cx).viewport;
+                assert_ne!(
+                    before.viewport_height, after.viewport_height,
+                    "progress must wrap"
+                );
+                assert!(after.is_fitted);
+                assert_eq!(
+                    (before.zoom, before.pan_x, before.pan_y),
+                    (after.zoom, after.pan_x, after.pan_y)
+                );
+            });
+        }
+
         fn check_title(
             shell: &Entity<MosaicShell>,
             window: &mut Window,
@@ -4343,6 +4390,7 @@ mod tests {
             gpui_kit::base::set_popups_beyond_window(false, cx);
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
         });
+        check_family_reflow(cx);
         check_typography_restart(cx, &glyphs);
         for (width, height) in [(900., 600.), (1280., 800.)] {
             let dir = tempfile::tempdir().unwrap();
