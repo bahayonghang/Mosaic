@@ -1,29 +1,38 @@
-//! Primary GPUI Kit Host Shell mounting the uncached `32px` custom title bar, opaque workspace
-//! stage hosting pure-Rust Embedded NSH Surfaces (`EmptyState`, `FolderTree`, `Settings`, `About`,
-//! `ConfirmDialog`), native drag-and-drop, persisted JSON settings, and `28px` status bar.
+//! Primary GPUI Kit Host Shell mounting the uncached `32px` custom title bar, adaptive `40px`
+//! editing toolbar (collapsed in Empty State), opaque workspace stage hosting pure-Rust Embedded
+//! NSH Surfaces (`EmptyState`, `FolderTree`, `Settings`, `About`, `ConfirmDialog`) + native GPUI
+//! redaction viewport, native drag-and-drop, persisted JSON settings, and `28px` status bar.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, WindowAppearance, WindowBackgroundAppearance, div,
-    prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowAppearance,
+    WindowBackgroundAppearance, div, prelude::FluentBuilder as _, px,
 };
 use mosaic_core::{
+    image_loader::{SourceImage, load_image_from_path},
     import_scanner::ImportScanFilter,
     material::{
         BackdropPreference, EffectiveBackdrop, MaterialInput, ResolvedMaterial, resolve_material,
     },
+    mosaic::{MosaicSurfaceBuffer, PageRedactionState, RenderGeneration},
+    mosaic_types::{
+        BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, DirtyRect, MosaicOp,
+        MosaicSizes, MosaicTool, SourcePoint, default_mosaic_sizes, step_brush_radius,
+    },
     overlay::ConfirmDialogKind,
     settings::{AppSettings, load_settings, save_settings, validate_and_normalize_export_suffix},
-    theme::{BODY_PX, META_PX, RADIUS_CARD, SPACE_SM, STATUSBAR_HEIGHT, TITLE_PX, ThemeMode},
+    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeMode},
     windows_os::{
         query_os_capabilities, restore_dwm_default_corners, sync_dwm_dark_mode, verify_dwm_backdrop,
     },
-    workspace::{RemovalOutcome, ResetOutcome, Workspace},
+    workspace::{DocumentKind, RemovalOutcome, ResetOutcome, Workspace},
 };
 use mosaic_nsh::{
     AboutSurface, ConfirmDialogSurface, EmptyStateSurface, FolderTreeSurface, SettingsSurface,
@@ -53,8 +62,14 @@ use crate::{
     overlay_guard::{OverlayInputGuard, OverlayKeyHandling},
     root_plugin::ActiveMaterialGlobal,
     sidebar_host::{SidebarHostState, render_sidebar_container, render_sidebar_resize_handle},
+    status_bar::{StatusBarCallbacks, StatusBarProps, render_status_bar},
     theme_bridge::{apply_to_gpui_theme, to_gpui_hsla, to_nsh_appearance, to_nsh_theme},
     title_bar::{TitleBarProps, render_title_bar},
+    toolbar::{ToolbarCallbacks, ToolbarProps, ToolbarSessionCache, render_toolbar},
+    viewport::{
+        ViewportCallbacks, ViewportRenderProps, ViewportSessionCache, ViewportState,
+        build_gpui_render_image_rotated, render_viewport, should_start_pan,
+    },
 };
 
 /// Maps Mosaic's resolved R1 backdrop to GPUI's platform `WindowBackgroundAppearance`.
@@ -96,6 +111,53 @@ enum NshShellEvent {
     ConfirmDialog(ConfirmDialogAction),
 }
 
+struct ImageEditSession {
+    surface: MosaicSurfaceBuffer,
+    redaction: PageRedactionState,
+    sizes: MosaicSizes,
+    default_sizes: MosaicSizes,
+    render_image: Option<Arc<RenderImage>>,
+}
+
+impl ImageEditSession {
+    fn from_source(source: Arc<SourceImage>, rotation_quarter_turns: u8) -> Self {
+        let default_sizes = default_mosaic_sizes(source.width, source.height);
+        let surface = MosaicSurfaceBuffer::new(source);
+        let render_image = build_gpui_render_image_rotated(
+            surface.width(),
+            surface.height(),
+            surface.composite_rgba(),
+            rotation_quarter_turns,
+        );
+        Self {
+            surface,
+            redaction: PageRedactionState::new(),
+            sizes: default_sizes,
+            default_sizes,
+            render_image,
+        }
+    }
+
+    fn rebuild_render_image(&mut self, rotation_quarter_turns: u8) {
+        self.render_image = build_gpui_render_image_rotated(
+            self.surface.width(),
+            self.surface.height(),
+            self.surface.composite_rgba(),
+            rotation_quarter_turns,
+        );
+    }
+
+    fn is_at_default_sizes(&self) -> bool {
+        self.sizes == self.default_sizes
+    }
+}
+
+enum DocLoadState {
+    Loading,
+    Ready(ImageEditSession),
+    Error(String),
+}
+
 fn spawn_nsh_surface(
     root: NshRoot,
     initial_appearance: nsh_platform_gpui::Appearance,
@@ -131,6 +193,18 @@ pub struct MosaicShell {
     mono_font: String,
     font_probe_summary: String,
     workspace: Workspace,
+    doc_sessions: HashMap<String, DocLoadState>,
+    active_tool: MosaicTool,
+    viewport: ViewportState,
+    viewport_cache: ViewportSessionCache,
+    toolbar_cache: ToolbarSessionCache,
+    render_gen: RenderGeneration,
+    space_pressed: bool,
+    is_panning: bool,
+    pointer_vp: Option<(f32, f32)>,
+    rect_drag_start_vp: Option<(f32, f32)>,
+    rect_preview: Option<DirtyRect>,
+    active_brush_stroke: Option<Vec<SourcePoint>>,
     overlay_guard: OverlayInputGuard,
     sidebar: SidebarHostState,
     resizing_sidebar: bool,
@@ -316,6 +390,9 @@ impl MosaicShell {
             this.refresh_os_and_sync(window, cx, true);
         });
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.reset_transient_interaction();
+            }
             this.refresh_os_and_sync(window, cx, false);
         });
 
@@ -329,6 +406,18 @@ impl MosaicShell {
             mono_font,
             font_probe_summary,
             workspace: Workspace::new(),
+            doc_sessions: HashMap::new(),
+            active_tool: MosaicTool::Rect,
+            viewport: ViewportState::default(),
+            viewport_cache: ViewportSessionCache::new(),
+            toolbar_cache: ToolbarSessionCache::new(),
+            render_gen: RenderGeneration::new(),
+            space_pressed: false,
+            is_panning: false,
+            pointer_vp: None,
+            rect_drag_start_vp: None,
+            rect_preview: None,
+            active_brush_stroke: None,
             overlay_guard,
             sidebar: SidebarHostState::new(),
             resizing_sidebar: false,
@@ -347,6 +436,15 @@ impl MosaicShell {
         shell.sync_visual_state(window, cx);
         shell.push_all_surface_states(cx);
         shell
+    }
+
+    fn reset_transient_interaction(&mut self) {
+        self.space_pressed = false;
+        self.is_panning = false;
+        self.rect_drag_start_vp = None;
+        self.rect_preview = None;
+        self.active_brush_stroke = None;
+        self.viewport_cache.reset_pan();
     }
 
     fn persist_settings(&self) {
@@ -395,12 +493,14 @@ impl MosaicShell {
     }
 
     pub fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_transient_interaction();
         self.overlay_guard.open_settings();
         self.push_settings_surface_state(cx);
         cx.notify();
     }
 
     pub fn open_about(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_transient_interaction();
         self.overlay_guard.open_about();
         self.push_about_surface_state(cx);
         cx.notify();
@@ -409,6 +509,325 @@ impl MosaicShell {
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar.toggle();
         cx.notify();
+    }
+
+    fn active_doc_id_owned(&self) -> Option<String> {
+        self.workspace.active_document_id().map(str::to_owned)
+    }
+
+    fn active_session(&self) -> Option<&ImageEditSession> {
+        let id = self.workspace.active_document_id()?;
+        match self.doc_sessions.get(id) {
+            Some(DocLoadState::Ready(session)) => Some(session),
+            _ => None,
+        }
+    }
+
+    fn active_sizes(&self) -> MosaicSizes {
+        self.active_session()
+            .map(|s| s.sizes)
+            .unwrap_or_else(|| MosaicSizes::clamped(16, 32))
+    }
+
+    fn ensure_active_document_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_transient_interaction();
+        let Some(doc) = self.workspace.active_document() else {
+            self.viewport.set_document(0, 0, 0);
+            return;
+        };
+        let doc_id = doc.id.clone();
+        let source_path = doc.source_path.clone();
+        let doc_kind = doc.kind;
+        let rotation = doc.rotation_quarter_turns;
+
+        match self.doc_sessions.get(&doc_id) {
+            Some(DocLoadState::Ready(session)) => {
+                self.viewport.set_document(
+                    session.surface.width(),
+                    session.surface.height(),
+                    rotation,
+                );
+                return;
+            }
+            Some(DocLoadState::Loading) => return,
+            Some(DocLoadState::Error(_)) => {
+                self.viewport.set_document(0, 0, 0);
+                return;
+            }
+            None => {}
+        }
+
+        if doc_kind != DocumentKind::Image {
+            self.doc_sessions.insert(
+                doc_id,
+                DocLoadState::Error("PDF 渲染引擎将在工单 #8 接入".to_owned()),
+            );
+            self.viewport.set_document(0, 0, 0);
+            return;
+        }
+
+        self.doc_sessions
+            .insert(doc_id.clone(), DocLoadState::Loading);
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { load_image_from_path(&source_path) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = load_task.await;
+            let _ = weak.update_in(cx, |shell, _window, cx| {
+                // Only populate if the document still exists in the Workspace.
+                let Some(doc) = shell.workspace.document(&doc_id) else {
+                    shell.doc_sessions.remove(&doc_id);
+                    return;
+                };
+                let rot = doc.rotation_quarter_turns;
+                match result {
+                    Ok(source) => {
+                        let w = source.width;
+                        let h = source.height;
+                        let session = ImageEditSession::from_source(source, rot);
+                        shell
+                            .doc_sessions
+                            .insert(doc_id.clone(), DocLoadState::Ready(session));
+                        if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                            shell.viewport.set_document(w, h, rot);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        shell
+                            .doc_sessions
+                            .insert(doc_id.clone(), DocLoadState::Error(msg.clone()));
+                        shell.toast = Some(ImportToast::error(msg));
+                        if shell.workspace.active_document_id() == Some(doc_id.as_str()) {
+                            shell.viewport.set_document(0, 0, 0);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_active_tool(&mut self, tool: MosaicTool, cx: &mut Context<Self>) {
+        self.active_tool = tool;
+        self.rect_drag_start_vp = None;
+        self.rect_preview = None;
+        self.active_brush_stroke = None;
+        cx.notify();
+    }
+
+    fn set_block_size(&mut self, value: u32, cx: &mut Context<Self>) {
+        let clamped = value.clamp(BLOCK_SIZE_MIN, BLOCK_SIZE_MAX);
+        if let Some(id) = self.active_doc_id_owned()
+            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
+        {
+            session.sizes.block_size = clamped;
+            self.render_gen.cancel_all();
+            cx.notify();
+        }
+    }
+
+    fn set_brush_radius(&mut self, value: u32, cx: &mut Context<Self>) {
+        let clamped = value.clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX);
+        if let Some(id) = self.active_doc_id_owned()
+            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
+        {
+            session.sizes.brush_radius = clamped;
+            cx.notify();
+        }
+    }
+
+    fn reset_active_sizes(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_doc_id_owned()
+            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
+        {
+            session.sizes = session.default_sizes;
+            cx.notify();
+        }
+    }
+
+    fn step_active_brush_radius(&mut self, increase: bool, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_doc_id_owned()
+            && let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&id)
+        {
+            session.sizes.brush_radius = step_brush_radius(session.sizes.brush_radius, increase);
+            cx.notify();
+        }
+    }
+
+    fn handle_viewport_pointer_down(
+        &mut self,
+        button: MouseButton,
+        pos_vp: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_guard.is_overlay_active() {
+            return;
+        }
+        self.pointer_vp = Some(pos_vp);
+
+        if should_start_pan(button, self.active_tool, self.space_pressed) {
+            self.is_panning = true;
+            cx.notify();
+            return;
+        }
+        if button != MouseButton::Left {
+            return;
+        }
+
+        match self.active_tool {
+            MosaicTool::Rect => {
+                self.rect_drag_start_vp = Some(pos_vp);
+                self.rect_preview = None;
+                cx.notify();
+            }
+            MosaicTool::Brush => {
+                let pt = self.viewport.viewport_to_source(pos_vp.0, pos_vp.1);
+                let Some(doc_id) = self.active_doc_id_owned() else {
+                    return;
+                };
+                let rotation = self
+                    .workspace
+                    .document(&doc_id)
+                    .map(|d| d.rotation_quarter_turns)
+                    .unwrap_or(0);
+                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
+                    let radius = session.sizes.brush_radius as f32;
+                    let block_size = session.sizes.block_size;
+                    if session
+                        .surface
+                        .apply_brush_segment(pt, pt, radius, block_size, None)
+                        .is_some()
+                    {
+                        session.rebuild_render_image(rotation);
+                    }
+                    self.active_brush_stroke = Some(vec![pt]);
+                    cx.notify();
+                }
+            }
+            MosaicTool::Hand => {}
+        }
+    }
+
+    fn handle_viewport_pointer_move(&mut self, pos_vp: (f32, f32), cx: &mut Context<Self>) {
+        if self.overlay_guard.is_overlay_active() {
+            return;
+        }
+        self.pointer_vp = Some(pos_vp);
+
+        if self.is_panning {
+            return;
+        }
+
+        if let Some(start_vp) = self.rect_drag_start_vp {
+            let block_size = self.active_sizes().block_size;
+            self.rect_preview = self
+                .viewport
+                .rect_preview_source(start_vp, pos_vp, block_size);
+            cx.notify();
+            return;
+        }
+
+        if let Some(points) = self.active_brush_stroke.as_mut() {
+            let pt = self.viewport.viewport_to_source(pos_vp.0, pos_vp.1);
+            let prev = points.last().copied().unwrap_or(pt);
+            points.push(pt);
+
+            if let Some(doc_id) = self.active_doc_id_owned() {
+                let rotation = self
+                    .workspace
+                    .document(&doc_id)
+                    .map(|d| d.rotation_quarter_turns)
+                    .unwrap_or(0);
+                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
+                    let radius = session.sizes.brush_radius as f32;
+                    let block_size = session.sizes.block_size;
+                    if session
+                        .surface
+                        .apply_brush_segment(prev, pt, radius, block_size, None)
+                        .is_some()
+                    {
+                        session.rebuild_render_image(rotation);
+                    }
+                }
+            }
+            cx.notify();
+        } else if self.active_tool == MosaicTool::Brush {
+            cx.notify();
+        }
+    }
+
+    fn handle_viewport_pointer_up(
+        &mut self,
+        _button: MouseButton,
+        pos_vp: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.pointer_vp = Some(pos_vp);
+        if self.is_panning {
+            self.is_panning = false;
+            cx.notify();
+            return;
+        }
+
+        if let Some(start_vp) = self.rect_drag_start_vp.take() {
+            let block_size = self.active_sizes().block_size;
+            let snapped = self
+                .viewport
+                .rect_preview_source(start_vp, pos_vp, block_size);
+            self.rect_preview = None;
+
+            if let Some(dirty) = snapped
+                && let Some(doc_id) = self.active_doc_id_owned()
+            {
+                let rotation = self
+                    .workspace
+                    .document(&doc_id)
+                    .map(|d| d.rotation_quarter_turns)
+                    .unwrap_or(0);
+                let op = MosaicOp::Rect {
+                    x: dirty.x as f32,
+                    y: dirty.y as f32,
+                    width: dirty.width as f32,
+                    height: dirty.height as f32,
+                    block_size,
+                };
+                if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id)
+                    && session.surface.apply_op(&op, None).is_some()
+                {
+                    session.redaction.push_op(op);
+                    session.rebuild_render_image(rotation);
+                    if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                        doc.record_edit();
+                    }
+                    self.push_folder_tree_state(cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(points) = self.active_brush_stroke.take()
+            && !points.is_empty()
+            && let Some(doc_id) = self.active_doc_id_owned()
+        {
+            // Brush segments were already composited incrementally during pointer move —
+            // commit the recorded Stroke op WITHOUT replaying the full page (`#5` AC3).
+            if let Some(DocLoadState::Ready(session)) = self.doc_sessions.get_mut(&doc_id) {
+                let op = MosaicOp::Stroke {
+                    points,
+                    radius: session.sizes.brush_radius as f32,
+                    block_size: session.sizes.block_size,
+                };
+                session.redaction.push_op(op);
+                if let Some(doc) = self.workspace.document_mut(&doc_id) {
+                    doc.record_edit();
+                }
+                self.push_folder_tree_state(cx);
+            }
+            cx.notify();
+        }
     }
 
     fn push_all_surface_states(&self, cx: &gpui_kit::App) {
@@ -515,9 +934,10 @@ impl MosaicShell {
         let scan_task = spawn_import_scan(paths, ImportScanFilter::ImagesOnly, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let scan_result = scan_task.await;
-            let _ = weak.update_in(cx, |shell, _window, cx| {
+            let _ = weak.update_in(cx, |shell, window, cx| {
                 let batch_outcome = shell.workspace.import_batch(scan_result.documents.clone());
                 shell.toast = Some(ImportToast::from_import(&batch_outcome, &scan_result));
+                shell.ensure_active_document_loaded(window, cx);
                 shell.push_folder_tree_state(cx);
                 cx.notify();
             });
@@ -539,6 +959,7 @@ impl MosaicShell {
             NshShellEvent::FolderTree(action) => match action {
                 FolderTreeAction::SelectDocument { doc_id } => {
                     self.workspace.select_document(&doc_id);
+                    self.ensure_active_document_loaded(window, cx);
                     self.push_folder_tree_state(cx);
                     cx.notify();
                 }
@@ -559,10 +980,13 @@ impl MosaicShell {
                 }
                 FolderTreeAction::RequestRemoveDocument { doc_id } => {
                     match self.workspace.request_remove_document(&doc_id) {
-                        RemovalOutcome::Removed { .. } | RemovalOutcome::NotFound => {
+                        RemovalOutcome::Removed { .. } => {
+                            self.doc_sessions.remove(&doc_id);
+                            self.ensure_active_document_loaded(window, cx);
                             self.push_folder_tree_state(cx);
                             cx.notify();
                         }
+                        RemovalOutcome::NotFound => {}
                         RemovalOutcome::NeedsConfirm { doc_id, file_name } => {
                             self.overlay_guard
                                 .open_confirm(ConfirmDialogKind::RemoveDocument {
@@ -576,7 +1000,10 @@ impl MosaicShell {
                 }
                 FolderTreeAction::RequestResetWorkspace => {
                     match self.workspace.request_reset_workspace() {
-                        ResetOutcome::AlreadyEmpty | ResetOutcome::Cleared { .. } => {
+                        ResetOutcome::AlreadyEmpty => {}
+                        ResetOutcome::Cleared { .. } => {
+                            self.doc_sessions.clear();
+                            self.viewport.set_document(0, 0, 0);
                             self.push_folder_tree_state(cx);
                             cx.notify();
                         }
@@ -644,9 +1071,13 @@ impl MosaicShell {
                     match kind {
                         ConfirmDialogKind::RemoveDocument { doc_id, .. } => {
                             self.workspace.confirm_remove_document(&doc_id);
+                            self.doc_sessions.remove(&doc_id);
+                            self.ensure_active_document_loaded(window, cx);
                         }
                         ConfirmDialogKind::ResetWorkspace { .. } => {
                             self.workspace.confirm_reset_workspace();
+                            self.doc_sessions.clear();
+                            self.viewport.set_document(0, 0, 0);
                         }
                         ConfirmDialogKind::CloseWindow { .. } => {
                             window.remove_window();
@@ -691,13 +1122,63 @@ impl MosaicShell {
 
         let ks = &event.keystroke;
         if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
-            if ks.key.eq_ignore_ascii_case("o") {
-                cx.stop_propagation();
-                self.trigger_open_files(window, cx);
-            } else if ks.key == "," {
-                cx.stop_propagation();
-                self.open_settings(window, cx);
+            match ks.key.as_str() {
+                "o" | "O" => {
+                    cx.stop_propagation();
+                    self.trigger_open_files(window, cx);
+                }
+                "," => {
+                    cx.stop_propagation();
+                    self.open_settings(window, cx);
+                }
+                "+" | "=" if !self.workspace.is_empty() => {
+                    cx.stop_propagation();
+                    self.viewport.zoom_in_step();
+                    cx.notify();
+                }
+                "-" if !self.workspace.is_empty() => {
+                    cx.stop_propagation();
+                    self.viewport.zoom_out_step();
+                    cx.notify();
+                }
+                "0" if !self.workspace.is_empty() => {
+                    cx.stop_propagation();
+                    let (w, h) = (self.viewport.viewport_width, self.viewport.viewport_height);
+                    self.viewport.fit_to_viewport(w, h);
+                    cx.notify();
+                }
+                _ => {}
             }
+            return;
+        }
+
+        if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            if ks.key == "space" && !self.workspace.is_empty() {
+                if !self.space_pressed {
+                    self.space_pressed = true;
+                    cx.notify();
+                }
+                return;
+            }
+            if !self.workspace.is_empty() {
+                match ks.key.as_str() {
+                    "r" | "R" => self.set_active_tool(MosaicTool::Rect, cx),
+                    "b" | "B" => self.set_active_tool(MosaicTool::Brush, cx),
+                    "h" | "H" => self.set_active_tool(MosaicTool::Hand, cx),
+                    "[" => self.step_active_brush_radius(false, cx),
+                    "]" => self.step_active_brush_radius(true, cx),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" && self.space_pressed {
+            self.space_pressed = false;
+            self.is_panning = false;
+            self.viewport_cache.reset_pan();
+            cx.notify();
         }
     }
 
@@ -802,12 +1283,15 @@ impl Render for MosaicShell {
         let shell_weak = cx.weak_entity();
         let has_open_documents = !self.workspace.is_empty();
         let active_doc = self.workspace.active_document();
+        let active_doc_name = active_doc.map(|doc| doc.display_name.clone());
         let active_doc_title =
             active_doc.map(|doc| (doc.display_name.as_str(), doc.is_unexported()));
+        let window_width = f32::from(window.viewport_size().width);
+        let editor_pane_width = (window_width - self.sidebar.effective_width()).max(320.0);
 
         let title_bar = render_title_bar(
             TitleBarProps {
-                shell: shell_weak,
+                shell: shell_weak.clone(),
                 material: &self.material,
                 resolved: &self.resolved,
                 font_probe_summary: &self.font_probe_summary,
@@ -828,21 +1312,53 @@ impl Render for MosaicShell {
         } else {
             "标准动效"
         };
-        let status_left = match active_doc {
-            Some(doc) => format!(
-                "{} · 共 {} 个文档 · {os_summary}",
-                doc.display_name,
-                self.workspace.len()
-            ),
-            None => format!("就绪 · 无打开文档 · {os_summary} · {motion_summary}"),
-        };
 
         let overlays_snapshot = self.overlay_guard.stack().clone();
         let overlays_for_drop = overlays_snapshot.clone();
         let top_overlay = overlays_snapshot.top().cloned();
+        let overlay_active = overlays_snapshot.is_active();
         let show_settings = overlays_snapshot.contains_settings();
         let show_about = overlays_snapshot.contains_about();
         let show_confirm = overlays_snapshot.confirm_dialog().is_some();
+
+        let (active_sizes, at_default_sizes, can_undo, can_redo, active_render_image, load_status) =
+            match self
+                .workspace
+                .active_document_id()
+                .and_then(|id| self.doc_sessions.get(id))
+            {
+                Some(DocLoadState::Ready(session)) => (
+                    session.sizes,
+                    session.is_at_default_sizes(),
+                    !session.redaction.ops.is_empty(),
+                    !session.redaction.redo_stack.is_empty(),
+                    session.render_image.clone(),
+                    None,
+                ),
+                Some(DocLoadState::Loading) => (
+                    MosaicSizes::clamped(16, 32),
+                    true,
+                    false,
+                    false,
+                    None,
+                    Some("正在解码图片…".to_owned()),
+                ),
+                Some(DocLoadState::Error(msg)) => (
+                    MosaicSizes::clamped(16, 32),
+                    true,
+                    false,
+                    false,
+                    None,
+                    Some(msg.clone()),
+                ),
+                None => (MosaicSizes::clamped(16, 32), true, false, false, None, None),
+            };
+
+        let display_dims = if active_render_image.is_some() {
+            Some(self.viewport.display_dimensions())
+        } else {
+            None
+        };
 
         let main_stage = if !has_open_documents {
             // Empty State: 40px editing toolbar remains collapsed out of view (`#4` AC1)
@@ -859,15 +1375,131 @@ impl Render for MosaicShell {
                 &tokens,
                 self.folder_tree_view.clone().into_any_element(),
             );
-            let active_summary = active_doc
-                .map(|doc| {
-                    format!(
-                        "{}（{}）",
-                        doc.display_name,
-                        doc.source_path.to_string_lossy()
+
+            let sw_tool = shell_weak.clone();
+            let sw_block = shell_weak.clone();
+            let sw_brush = shell_weak.clone();
+            let sw_reset = shell_weak.clone();
+            let toolbar = render_toolbar(
+                ToolbarProps {
+                    available_width: editor_pane_width,
+                    tool: self.active_tool,
+                    block_size: active_sizes.block_size,
+                    brush_radius: active_sizes.brush_radius,
+                    at_default_sizes,
+                    has_active_doc: active_render_image.is_some(),
+                    can_undo,
+                    can_redo,
+                    can_rotate: active_render_image.is_some(),
+                    can_export: active_doc.is_some_and(|d| d.has_effective_edits()),
+                    can_export_all: self.workspace.has_unexported(),
+                    tokens: &tokens,
+                },
+                ToolbarCallbacks {
+                    session_cache: self.toolbar_cache.clone(),
+                    on_select_tool: Some(Rc::new(move |tool, _, cx| {
+                        let _ = sw_tool.update(cx, |s, cx| s.set_active_tool(tool, cx));
+                    })),
+                    on_change_block_size: Some(Rc::new(move |val, _, cx| {
+                        let _ = sw_block.update(cx, |s, cx| s.set_block_size(val, cx));
+                    })),
+                    on_change_brush_radius: Some(Rc::new(move |val, _, cx| {
+                        let _ = sw_brush.update(cx, |s, cx| s.set_brush_radius(val, cx));
+                    })),
+                    on_reset_sizes: Some(Rc::new(move |_, cx| {
+                        let _ = sw_reset.update(cx, |s, cx| s.reset_active_sizes(cx));
+                    })),
+                    ..ToolbarCallbacks::default()
+                },
+            );
+
+            let editor_body = if let Some(msg) = load_status {
+                div()
+                    .id("mosaic-doc-load-status")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(SPACE_SM))
+                    .p_6()
+                    .bg(to_gpui_hsla(tokens.canvas_bg))
+                    .child(
+                        div()
+                            .text_size(px(TITLE_PX))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_hsla(tokens.ink))
+                            .child(active_doc_name.clone().unwrap_or_else(|| "文档".to_owned())),
                     )
-                })
-                .unwrap_or_else(|| "未选中文档".to_owned());
+                    .child(
+                        div()
+                            .text_size(px(BODY_PX))
+                            .text_color(to_gpui_hsla(tokens.muted))
+                            .child(msg),
+                    )
+                    .into_any_element()
+            } else {
+                let sw_resize = shell_weak.clone();
+                let sw_wheel = shell_weak.clone();
+                let sw_pan = shell_weak.clone();
+                let sw_down = shell_weak.clone();
+                let sw_move = shell_weak.clone();
+                let sw_up = shell_weak.clone();
+                render_viewport(
+                    ViewportRenderProps {
+                        state: &self.viewport,
+                        image: active_render_image.clone(),
+                        tool: self.active_tool,
+                        block_size: active_sizes.block_size,
+                        brush_radius: active_sizes.brush_radius,
+                        space_pressed: self.space_pressed,
+                        is_panning: self.is_panning,
+                        pointer_vp: self.pointer_vp,
+                        rect_preview: self.rect_preview,
+                        tokens: &tokens,
+                        overlay_active,
+                    },
+                    ViewportCallbacks {
+                        session_cache: self.viewport_cache.clone(),
+                        on_resize: Some(Rc::new(move |w, h, _, cx| {
+                            let _ = sw_resize.update(cx, |s, cx| {
+                                s.viewport.on_viewport_resize(w, h);
+                                cx.notify();
+                            });
+                        })),
+                        on_wheel_zoom: Some(Rc::new(move |factor, vx, vy, _, cx| {
+                            let _ = sw_wheel.update(cx, |s, cx| {
+                                let target = s.viewport.zoom * factor;
+                                s.viewport.zoom_at_cursor(target, vx, vy);
+                                cx.notify();
+                            });
+                        })),
+                        on_pan_delta: Some(Rc::new(move |dx, dy, _, cx| {
+                            let _ = sw_pan.update(cx, |s, cx| {
+                                s.viewport.pan_by(dx, dy);
+                                cx.notify();
+                            });
+                        })),
+                        on_pointer_down: Some(Rc::new(move |btn, pos, _, _, cx| {
+                            let _ = sw_down.update(cx, |s, cx| {
+                                s.handle_viewport_pointer_down(btn, pos, cx);
+                            });
+                        })),
+                        on_pointer_move: Some(Rc::new(move |pos, _, _, _, cx| {
+                            let _ = sw_move.update(cx, |s, cx| {
+                                s.handle_viewport_pointer_move(pos, cx);
+                            });
+                        })),
+                        on_pointer_up: Some(Rc::new(move |btn, pos, _, cx| {
+                            let _ = sw_up.update(cx, |s, cx| {
+                                s.handle_viewport_pointer_up(btn, pos, cx);
+                            });
+                        })),
+                    },
+                )
+            };
 
             div()
                 .id("mosaic-workspace-split")
@@ -896,33 +1528,58 @@ impl Render for MosaicShell {
                 })
                 .child(
                     div()
-                        .id("mosaic-active-doc-stage")
+                        .id("mosaic-editor-column")
                         .flex_1()
                         .min_w_0()
                         .h_full()
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(SPACE_SM))
-                        .p_6()
                         .bg(to_gpui_hsla(tokens.canvas_bg))
-                        .child(
-                            div()
-                                .text_size(px(TITLE_PX))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_hsla(tokens.ink))
-                                .child("已载入文档"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(BODY_PX))
-                                .text_color(to_gpui_hsla(tokens.muted))
-                                .child(active_summary),
-                        ),
+                        .child(toolbar)
+                        .child(editor_body),
                 )
                 .into_any_element()
         };
+
+        let sw_zout = shell_weak.clone();
+        let sw_zin = shell_weak.clone();
+        let sw_zfit = shell_weak;
+        let status_bar = render_status_bar(
+            StatusBarProps {
+                active_doc_name: active_doc_name.as_deref(),
+                doc_count: self.workspace.len(),
+                display_dimensions: display_dims,
+                zoom: self.viewport.zoom,
+                is_fitted: self.viewport.is_fitted,
+                has_active_doc: active_render_image.is_some(),
+                os_summary: &os_summary,
+                motion_summary,
+                font_probe_summary: &self.font_probe_summary,
+                pdf_page_nav: None,
+            },
+            &tokens,
+            StatusBarCallbacks {
+                on_zoom_out: Some(Rc::new(move |_, cx| {
+                    let _ = sw_zout.update(cx, |s, cx| {
+                        s.viewport.zoom_out_step();
+                        cx.notify();
+                    });
+                })),
+                on_zoom_in: Some(Rc::new(move |_, cx| {
+                    let _ = sw_zin.update(cx, |s, cx| {
+                        s.viewport.zoom_in_step();
+                        cx.notify();
+                    });
+                })),
+                on_fit: Some(Rc::new(move |_, cx| {
+                    let _ = sw_zfit.update(cx, |s, cx| {
+                        let (w, h) = (s.viewport.viewport_width, s.viewport.viewport_height);
+                        s.viewport.fit_to_viewport(w, h);
+                        cx.notify();
+                    });
+                })),
+            },
+        );
 
         div()
             .id("mosaic-host-shell")
@@ -933,6 +1590,7 @@ impl Render for MosaicShell {
             .flex_col()
             .text_color(to_gpui_hsla(tokens.ink))
             .capture_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 if this.resizing_sidebar {
                     let delta = f32::from(event.position.x) - this.resize_origin_x;
@@ -960,7 +1618,6 @@ impl Render for MosaicShell {
             }))
             .child(title_bar)
             .child(
-                // Opaque workspace surface separating canvas/content from Mica window chrome
                 div()
                     .id("mosaic-workspace-stage")
                     .relative()
@@ -1036,24 +1693,6 @@ impl Render for MosaicShell {
                         )
                     }),
             )
-            .child(
-                // 28px status bar (`DESIGN.md` & `ADR-0001`)
-                div()
-                    .id("mosaic-status-bar")
-                    .w_full()
-                    .h(px(STATUSBAR_HEIGHT))
-                    .px_3()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .bg(to_gpui_hsla(tokens.bar_bg))
-                    .border_t_1()
-                    .border_color(to_gpui_hsla(tokens.divider))
-                    .text_size(px(META_PX))
-                    .text_color(to_gpui_hsla(tokens.muted))
-                    .child(status_left)
-                    .child(format!("{} · 100%", self.font_probe_summary)),
-            )
+            .child(status_bar)
     }
 }
