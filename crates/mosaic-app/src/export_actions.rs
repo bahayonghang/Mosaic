@@ -2,8 +2,6 @@
 //! completion toast with clickable `"打开文件夹"` action, progress formatter, and Window Close
 //! Guard helper (`#7`).
 
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 

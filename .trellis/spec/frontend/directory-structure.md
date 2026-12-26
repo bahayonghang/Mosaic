@@ -48,6 +48,6 @@ crates/mosaic-app/
 ## Dependency & Boundary Rules
 
 - **`mosaic-nsh` stays platform-agnostic**: `crates/mosaic-nsh` depends on `mosaic-core`, `nsh-core`, and `nsh-base` only—never `gpui-kit`, `nsh-platform-gpui`, `rfd`, or `windows-sys`.
-- **Single narrow UI wrapper**: Embedded NSH feature surfaces (`empty_state.rs`, `settings_surface.rs`, `about_surface.rs`, `confirm_dialog.rs`) consume `crate::ui::*` instead of styling raw `nsh_base` controls directly; `folder_tree.rs` only uses `nsh_base::{button, theme}` for its specialized compact tree row geometry alongside `crate::ui::*`.
+- **Single narrow UI wrapper**: All Embedded NSH feature surfaces (`empty_state.rs`, `folder_tree.rs`, `settings_surface.rs`, `about_surface.rs`, `confirm_dialog.rs`) consume `crate::ui::*` exclusively—zero direct `nsh_base` imports or raw `nsh_base` styling outside `crates/mosaic-nsh/src/ui.rs` (enforced by `crates/mosaic-app/tests/style_guard.rs`).
 - **Single `gpui-fast` version**: `gpui-kit` and `nsh-platform-gpui` must unify onto one `gpui-fast` instance (`just tree-gpui`).
 - **Co-located Seam 3 tests**: Headless `#[gpui_kit::test]` regression suites live inside `#[cfg(test)] mod tests` of the module they verify (`overlay_guard.rs`, `sidebar_host.rs`, `toolbar.rs`, `status_bar.rs`, `viewport.rs`, `shortcuts.rs`, `import_actions.rs`, `export_actions.rs`, `page_nav.rs`, `shell.rs`).

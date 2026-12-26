@@ -1,11 +1,8 @@
 //! Folder Tree sidebar host sizing, `0px` collapse/restore, always-reachable chrome toggle, and
 //! Seam 3 headless GPUI regression tests (`#4`).
 
-#![allow(dead_code)]
-
 use gpui_kit::{
-    AnyElement, App, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-    ParentElement as _, Styled as _, Window,
+    AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
     assets::IconName as LucideIcon,
     component::{
         Icon, Sizable as _,
@@ -15,6 +12,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+#[cfg(test)]
+use gpui_kit::{KeyDownEvent, Keystroke};
 use mosaic_core::theme::{
     SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ThemeTokens,
 };
@@ -77,6 +76,7 @@ impl SidebarHostState {
     }
 
     /// Adjusts the expanded sidebar width by `delta_px`, clamped to `180px..=420px`.
+    #[cfg(test)]
     pub fn resize_by(&mut self, delta_px: f32) {
         if delta_px.is_finite() {
             self.set_width(self.expanded_width + delta_px);
@@ -84,11 +84,13 @@ impl SidebarHostState {
     }
 
     /// Collapses the sidebar to `0px` while preserving `expanded_width`.
+    #[cfg(test)]
     pub fn collapse(&mut self) {
         self.collapsed = true;
     }
 
     /// Restores the sidebar to its prior `expanded_width`.
+    #[cfg(test)]
     pub fn restore(&mut self) {
         self.collapsed = false;
     }
@@ -99,6 +101,7 @@ impl SidebarHostState {
     }
 
     /// Matches the `Ctrl+B` sidebar toggle shortcut (no Alt/Shift).
+    #[cfg(test)]
     pub fn is_toggle_shortcut(keystroke: &Keystroke) -> bool {
         keystroke.modifiers.control
             && !keystroke.modifiers.alt
@@ -107,6 +110,7 @@ impl SidebarHostState {
     }
 
     /// Handles `Ctrl+B` when no overlay (`Settings` / `About` / `ConfirmDialog`) is active.
+    #[cfg(test)]
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, overlay_active: bool) -> bool {
         if overlay_active || !Self::is_toggle_shortcut(&event.keystroke) {
             return false;

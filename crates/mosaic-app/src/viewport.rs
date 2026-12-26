@@ -6,8 +6,6 @@
 //! and resize while fitted, block-grid-snapped dashed Rect preview, and a dual-contrast circular
 //! Brush cursor (`2 × radius × zoom`).
 
-#![allow(dead_code)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -246,6 +244,7 @@ impl ViewportState {
     }
 
     /// Returns `true` when zoomed to `>= 100%` so mosaic blocks stay razor-sharp.
+    #[cfg(test)]
     pub fn should_use_nearest_neighbor(&self) -> bool {
         self.zoom >= 1.0
     }
@@ -381,7 +380,6 @@ pub struct ViewportRenderProps<'a> {
     pub state: &'a ViewportState,
     pub image: Option<Arc<RenderImage>>,
     pub tool: MosaicTool,
-    pub block_size: u32,
     pub brush_radius: u32,
     pub space_pressed: bool,
     pub is_panning: bool,
@@ -415,20 +413,6 @@ impl ViewportSessionCache {
             ))),
             pan_last_pos: Rc::new(Cell::new(None)),
         }
-    }
-
-    /// Returns the most recently painted viewport bounds in window coordinates.
-    pub fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds.get()
-    }
-
-    /// Converts a window-space pointer position into viewport-local `(x, y)` coordinates.
-    pub fn to_viewport_local(&self, window_pos: gpui_kit::Point<Pixels>) -> (f32, f32) {
-        let origin = self.bounds.get().origin;
-        (
-            f32::from(window_pos.x - origin.x),
-            f32::from(window_pos.y - origin.y),
-        )
     }
 
     /// Resets any active drag-pan anchor (e.g. when switching documents or opening an overlay).
@@ -1038,7 +1022,6 @@ mod tests {
                         state: &self.state,
                         image: self.image.clone(),
                         tool: self.tool,
-                        block_size: 16,
                         brush_radius: self.brush_radius,
                         space_pressed: false,
                         is_panning: false,

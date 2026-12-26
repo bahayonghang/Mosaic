@@ -13,6 +13,11 @@ use mosaic_core::theme::{
 use nsh_base::{LinkOpenWith, button, input, link, switch, theme};
 use nsh_core::prelude::*;
 
+/// Returns the NSH UI registries required by Mosaic's pure-Rust embedded surfaces.
+pub fn ui_sets() -> Vec<nsh_core::element::Registry> {
+    vec![nsh_base::registry()]
+}
+
 /// Semantic button emphasis tier (`F4`: at most one `Primary` filled action per view).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiButtonVariant {
@@ -140,32 +145,27 @@ where
     ui_button_with_state(label, variant, size, UiControlState::default(), on_press)
 }
 
-/// App-owned narrow button wrapping `nsh_base::button()` with explicit semantic `variant`, `size`,
-/// and `UiControlState` (`disabled`/`selected`/`busy`/`expanded`).
-///
-/// Follows desktop anti-Web-inertia (`DA15`): default arrow cursor on in-app command buttons,
-/// instant high-contrast `focus_visible` border (`theme().foreground` on `Primary` so the ring
-/// never blends into the terracotta fill, `theme().ring` on `Secondary`/`Ghost`), and zero
-/// `.style_when(..., PointerEvents::None)`.
-pub fn ui_button_with_state<F>(
-    label: impl Into<SharedString>,
+fn styled_button_core<F>(
+    label: SharedString,
     variant: UiButtonVariant,
     size: UiButtonSize,
+    disabled: impl IntoReactive<bool>,
     state: UiControlState,
+    with_selected_style: bool,
     on_press: F,
 ) -> impl IntoElement
 where
     F: Fn() + 'static,
 {
-    let label = label.into();
+    let disabled = disabled.into_reactive();
     let (pad_x, pad_y) = match size {
         UiButtonSize::Sm => (px(SPACE_MD), px(SPACE_XS)),
         UiButtonSize::Md => (px(SPACE_LG), px(SPACE_SM)),
     };
 
-    button()
+    let base = button()
         .accessibility_label(Some(label.clone()))
-        .disabled(state.disabled || state.busy)
+        .disabled(move || disabled.get())
         .selected(state.selected)
         .busy(state.busy)
         .expanded(state.expanded)
@@ -186,10 +186,6 @@ where
             UiButtonVariant::Primary => theme().primary,
             UiButtonVariant::Secondary => theme().input,
             UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
-        })
-        .selected_style(move |s| {
-            s.bg(move || theme().sidebar_accent)
-                .border_color(move || theme().ring)
         })
         .hover(move |s| match variant {
             UiButtonVariant::Primary => s.opacity(0.92),
@@ -217,7 +213,45 @@ where
                     UiButtonVariant::Secondary => theme().secondary_foreground,
                     UiButtonVariant::Ghost => theme().foreground,
                 }),
-        )
+        );
+
+    if with_selected_style {
+        base.selected_style(move |s| {
+            s.bg(move || theme().sidebar_accent)
+                .border_color(move || theme().ring)
+        })
+        .into_element()
+    } else {
+        base.into_element()
+    }
+}
+
+/// App-owned narrow button wrapping `nsh_base::button()` with explicit semantic `variant`, `size`,
+/// and `UiControlState` (`disabled`/`selected`/`busy`/`expanded`).
+///
+/// Follows desktop anti-Web-inertia (`DA15`): default arrow cursor on in-app command buttons,
+/// instant high-contrast `focus_visible` border (`theme().foreground` on `Primary` so the ring
+/// never blends into the terracotta fill, `theme().ring` on `Secondary`/`Ghost`), and zero
+/// `.style_when(..., PointerEvents::None)`.
+pub fn ui_button_with_state<F>(
+    label: impl Into<SharedString>,
+    variant: UiButtonVariant,
+    size: UiButtonSize,
+    state: UiControlState,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
+    styled_button_core(
+        label.into(),
+        variant,
+        size,
+        state.disabled || state.busy,
+        state,
+        true,
+        on_press,
+    )
 }
 
 /// Reactive action button whose `disabled` state tracks live validation signals without re-creating
@@ -232,59 +266,15 @@ pub fn ui_action_button<F>(
 where
     F: Fn() + 'static,
 {
-    let label = label.into();
-    let disabled = disabled.into_reactive();
-    let (pad_x, pad_y) = match size {
-        UiButtonSize::Sm => (px(SPACE_MD), px(SPACE_XS)),
-        UiButtonSize::Md => (px(SPACE_LG), px(SPACE_SM)),
-    };
-
-    button()
-        .accessibility_label(Some(label.clone()))
-        .disabled(move || disabled.get())
-        .on_press(on_press)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .px(pad_x)
-        .py(pad_y)
-        .rounded(px(RADIUS_CONTROL))
-        .border_1()
-        .bg(move || match variant {
-            UiButtonVariant::Primary => theme().primary,
-            UiButtonVariant::Secondary => theme().secondary,
-            UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
-        })
-        .border_color(move || match variant {
-            UiButtonVariant::Primary => theme().primary,
-            UiButtonVariant::Secondary => theme().input,
-            UiButtonVariant::Ghost => AdaptiveColor::TRANSPARENT,
-        })
-        .hover(move |s| match variant {
-            UiButtonVariant::Primary => s.opacity(0.92),
-            UiButtonVariant::Secondary | UiButtonVariant::Ghost => s.bg(move || theme().accent),
-        })
-        .active(move |s| s.opacity(0.84))
-        .focus_visible(move |s| match variant {
-            UiButtonVariant::Primary => s.border_2().border_color(move || theme().foreground),
-            UiButtonVariant::Secondary | UiButtonVariant::Ghost => {
-                s.border_2().border_color(move || theme().ring)
-            }
-        })
-        .disabled_style(move |s| s.opacity(0.45))
-        .child(
-            text(label)
-                .text_size(px(BODY_PX))
-                .font_weight(match variant {
-                    UiButtonVariant::Primary => FontWeight::SEMIBOLD,
-                    UiButtonVariant::Secondary | UiButtonVariant::Ghost => FontWeight::NORMAL,
-                })
-                .text_color(move || match variant {
-                    UiButtonVariant::Primary => theme().primary_foreground,
-                    UiButtonVariant::Secondary => theme().secondary_foreground,
-                    UiButtonVariant::Ghost => theme().foreground,
-                }),
-        )
+    styled_button_core(
+        label.into(),
+        variant,
+        size,
+        disabled,
+        UiControlState::default(),
+        false,
+        on_press,
+    )
 }
 
 /// Reactive segmented choice button for Settings pickers (Theme mode, Windows Material Tier).
@@ -652,6 +642,322 @@ pub fn ui_pixel_mark_lg() -> View {
         grid = grid.child(row);
     }
     grid
+}
+
+/// Sidebar container pane binding `theme().sidebar` and `1px` right divider (`FolderTreeSurface`).
+pub fn ui_sidebar_container() -> View {
+    view()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .flex_col()
+        .bg(move || theme().sidebar)
+        .border_r_1()
+        .border_color(move || theme().sidebar_border)
+}
+
+/// `36px` sidebar header bar with `1px` bottom hairline bound to `theme().sidebar_border`.
+pub fn ui_sidebar_header() -> View {
+    view()
+        .w_full()
+        .h(px(36.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(SPACE_SM))
+        .border_b_1()
+        .border_color(move || theme().sidebar_border)
+}
+
+/// Muted `tabular-nums` metadata counter text (e.g. sidebar totals, recursive folder counts).
+pub fn ui_tabular_meta_text(content: impl IntoReactive<SharedString>) -> Text {
+    text(content)
+        .tabular_nums()
+        .text_size(px(META_PX))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(move || theme().muted_foreground)
+}
+
+/// Vertical `1px` tree indent guides (`theme().sidebar_border`) per nesting level.
+pub fn ui_tree_indent_guides(depth: usize) -> View {
+    let mut guides = view().flex_row().h_full().flex_shrink_0();
+    for _ in 0..depth {
+        guides = guides.child(
+            view()
+                .w(px(16.0))
+                .h_full()
+                .flex_shrink_0()
+                .pl(px(7.0))
+                .child(
+                    view()
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(move || theme().sidebar_border),
+                ),
+        );
+    }
+    guides
+}
+
+/// Fixed-width `10px` slot displaying Mosaic's `6px` orange **Unexported State** dot (`theme().primary`).
+pub fn ui_unexported_dot(visible: bool) -> View {
+    let slot = view()
+        .w(px(10.0))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center();
+    if visible {
+        slot.child(
+            view()
+                .label(SharedString::from("已编辑未导出"))
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(move || theme().primary),
+        )
+    } else {
+        slot
+    }
+}
+
+/// Compact `22×22` tree-row icon button (e.g. document remove trigger) over `nsh_base::button()`.
+pub fn ui_tree_icon_button<F>(
+    glyph: impl Into<SharedString>,
+    accessibility_label: impl Into<SharedString>,
+    disabled: bool,
+    on_press: F,
+) -> impl IntoElement
+where
+    F: Fn() + 'static,
+{
+    button()
+        .accessibility_label(Some(accessibility_label.into()))
+        .disabled(disabled)
+        .disabled_style(move |s| s.opacity(0.45))
+        .on_press(on_press)
+        .w(px(22.0))
+        .h(px(22.0))
+        .mr(px(SPACE_XS))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_CHECK))
+        .bg(AdaptiveColor::TRANSPARENT)
+        .hover(move |s| s.bg(move || theme().accent))
+        .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(glyph.into())
+                .text_size(px(BODY_PX))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// Compact `30px` collapsible folder row with aligned icon rail, `1px` vertical guides,
+/// unexported ancestor dot, and right-aligned `tabular-nums` recursive file count.
+pub fn ui_tree_folder_row<F>(
+    label: impl Into<SharedString>,
+    depth: usize,
+    is_expanded: bool,
+    file_count: usize,
+    shows_unexported_dot: bool,
+    on_toggle: F,
+) -> AnyElement
+where
+    F: Fn() + 'static,
+{
+    let label = label.into();
+    let chevron = if is_expanded { "▾" } else { "▸" };
+    let count_text = SharedString::from(file_count.to_string());
+    let a11y_label = SharedString::from(format!("文件夹 {label}，包含 {file_count} 个文件"));
+
+    view()
+        .w_full()
+        .h(px(30.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(RADIUS_CONTROL))
+        .child(
+            // Matching 3px leading rail spacer so folder icons align identically with
+            // document icons beneath the 3px terracotta selection pill column.
+            view().w(px(3.0)).flex_shrink_0(),
+        )
+        .child(ui_tree_indent_guides(depth))
+        .child(
+            button()
+                .accessibility_label(Some(a11y_label))
+                .expanded(Some(is_expanded))
+                .on_press(on_toggle)
+                .flex_1()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .px(px(SPACE_XS))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(AdaptiveColor::TRANSPARENT)
+                .hover(move |s| s.bg(move || theme().accent))
+                .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    // Unified left icon alignment rail (18px fixed width)
+                    view()
+                        .w(px(18.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(chevron)
+                                .text_size(px(META_PX))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    text(label)
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(BODY_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().sidebar_foreground),
+                )
+                .child(ui_unexported_dot(shows_unexported_dot))
+                .child(
+                    // Right-aligned tabular-nums recursive count visually decoupled from dot
+                    view()
+                        .w(px(28.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .justify_end()
+                        .child(ui_tabular_meta_text(count_text).text_right()),
+                ),
+        )
+        .into_element()
+}
+
+/// Visual properties for a document row in `FolderTreeSurface`.
+pub struct UiTreeDocumentRowProps {
+    pub label: SharedString,
+    pub kind_glyph: SharedString,
+    pub depth: usize,
+    pub is_active: bool,
+    pub shows_unexported_dot: bool,
+    pub remove_disabled: bool,
+}
+
+/// Compact `30px` document row with `3px` terracotta left-edge selection pill, `1px` vertical
+/// guides, aligned kind icon rail, unexported dot, and trailing remove icon button.
+pub fn ui_tree_document_row<FSelect, FRemove>(
+    props: UiTreeDocumentRowProps,
+    on_select: FSelect,
+    on_remove: FRemove,
+) -> AnyElement
+where
+    FSelect: Fn() + 'static,
+    FRemove: Fn() + 'static,
+{
+    let UiTreeDocumentRowProps {
+        label,
+        kind_glyph,
+        depth,
+        is_active,
+        shows_unexported_dot,
+        remove_disabled,
+    } = props;
+    let remove_label = SharedString::from(format!("移除 {label}"));
+
+    view()
+        .w_full()
+        .h(px(30.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(RADIUS_CONTROL))
+        .bg(move || {
+            if is_active {
+                theme().sidebar_accent
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .hover(move |s| {
+            if is_active {
+                s.bg(move || theme().sidebar_accent)
+            } else {
+                s.bg(move || theme().accent)
+            }
+        })
+        .child(
+            // 3px left-edge terracotta accent selection pill (`DESIGN.md` & `#4` AC3)
+            view()
+                .w(px(3.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(move || {
+                    if is_active {
+                        theme().sidebar_primary
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                }),
+        )
+        .child(ui_tree_indent_guides(depth))
+        .child(
+            button()
+                .accessibility_label(Some(label.clone()))
+                .selected(is_active)
+                .on_press(on_select)
+                .flex_1()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .px(px(SPACE_XS))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(AdaptiveColor::TRANSPARENT)
+                .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    // Unified left icon alignment rail matching folder rows
+                    view()
+                        .w(px(18.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(kind_glyph)
+                                .text_size(px(META_PX))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(move || {
+                                    if is_active {
+                                        theme().sidebar_primary
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    text(label)
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(BODY_PX))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(move || theme().sidebar_foreground),
+                )
+                .child(ui_unexported_dot(shows_unexported_dot)),
+        )
+        .child(ui_tree_icon_button(
+            "×",
+            remove_label,
+            remove_disabled,
+            on_remove,
+        ))
+        .into_element()
 }
 
 /// Returns `true` when the Settings viewport width is at or below the `760px` rail collapse threshold.

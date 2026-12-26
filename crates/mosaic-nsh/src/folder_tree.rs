@@ -10,15 +10,16 @@
 //! - Per-item remove buttons and a Reset Workspace trigger
 
 use mosaic_core::{
-    theme::{BODY_PX, META_PX, RADIUS_CHECK, RADIUS_CONTROL, SPACE_SM, SPACE_XS},
+    theme::SPACE_XS,
     workspace::{DocumentKind, FolderTreeNode, FolderTreeView, Workspace},
 };
-use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ui::{
-    UiButtonSize, UiButtonVariant, UiControlState, UiTextRole, ui_button_with_state, ui_text,
+    UiButtonSize, UiButtonVariant, UiControlState, UiTextRole, UiTreeDocumentRowProps,
+    ui_button_with_state, ui_sidebar_container, ui_sidebar_header, ui_tabular_meta_text, ui_text,
+    ui_tree_document_row, ui_tree_folder_row,
 };
 
 /// Host event carrying serialized `FolderTreeSurfaceState` snapshots into `FolderTreeSurface`.
@@ -180,47 +181,6 @@ fn post_tree_action(action: &FolderTreeAction) {
     host_post(FOLDER_TREE_ACTION_CHANNEL, payload);
 }
 
-fn render_indent_guides(depth: usize) -> View {
-    let mut guides = view().flex_row().h_full().flex_shrink_0();
-    for _ in 0..depth {
-        guides = guides.child(
-            view()
-                .w(px(16.0))
-                .h_full()
-                .flex_shrink_0()
-                .pl(px(7.0))
-                .child(
-                    view()
-                        .w(px(1.0))
-                        .h_full()
-                        .bg(move || theme().sidebar_border),
-                ),
-        );
-    }
-    guides
-}
-
-fn render_unexported_dot(visible: bool) -> View {
-    let slot = view()
-        .w(px(10.0))
-        .h_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center();
-    if visible {
-        slot.child(
-            view()
-                .label(SharedString::from("已编辑未导出"))
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .bg(move || theme().primary),
-        )
-    } else {
-        slot
-    }
-}
-
 fn render_tree_row(row: FolderTreeRow, export_busy: bool) -> AnyElement {
     let shows_dot = row.shows_unexported_dot();
 
@@ -231,86 +191,19 @@ fn render_tree_row(row: FolderTreeRow, export_busy: bool) -> AnyElement {
             file_count,
             ..
         } => {
-            let toggle_key = folder_key.clone();
-            let chevron = if is_expanded { "▾" } else { "▸" };
-            let count_text = SharedString::from(file_count.to_string());
-            let label_text = SharedString::from(row.label.clone());
-
-            view()
-                .w_full()
-                .h(px(30.0))
-                .flex_row()
-                .items_center()
-                .rounded(px(RADIUS_CONTROL))
-                .child(
-                    // Matching 3px leading rail spacer so folder icons align identically with
-                    // document icons beneath the 3px terracotta selection pill column.
-                    view().w(px(3.0)).flex_shrink_0(),
-                )
-                .child(render_indent_guides(row.depth))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from(format!(
-                            "文件夹 {}，包含 {} 个文件",
-                            row.label, file_count
-                        ))))
-                        .expanded(Some(is_expanded))
-                        .on_press(move || {
-                            post_tree_action(&FolderTreeAction::ToggleFolder {
-                                folder_key: toggle_key.clone(),
-                            });
-                        })
-                        .flex_1()
-                        .h_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .px(px(SPACE_XS))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(AdaptiveColor::TRANSPARENT)
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
-                        .child(
-                            // Unified left icon alignment rail (18px fixed width)
-                            view()
-                                .w(px(18.0))
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    text(chevron)
-                                        .text_size(px(META_PX))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            text(label_text)
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(BODY_PX))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().sidebar_foreground),
-                        )
-                        .child(render_unexported_dot(shows_dot))
-                        .child(
-                            // Right-aligned tabular-nums recursive count visually decoupled from dot
-                            view()
-                                .w(px(28.0))
-                                .flex_shrink_0()
-                                .flex_row()
-                                .justify_end()
-                                .child(
-                                    text(count_text)
-                                        .tabular_nums()
-                                        .text_right()
-                                        .text_size(px(META_PX))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                )
-                .into_element()
+            let toggle_key = folder_key;
+            ui_tree_folder_row(
+                row.label,
+                row.depth,
+                is_expanded,
+                file_count,
+                shows_dot,
+                move || {
+                    post_tree_action(&FolderTreeAction::ToggleFolder {
+                        folder_key: toggle_key.clone(),
+                    });
+                },
+            )
         }
         FolderTreeRowKind::Document {
             doc_id,
@@ -320,129 +213,30 @@ fn render_tree_row(row: FolderTreeRow, export_busy: bool) -> AnyElement {
         } => {
             let select_id = doc_id.clone();
             let remove_id = doc_id;
-            let label_text = SharedString::from(row.label.clone());
-            let remove_label = SharedString::from(format!("移除 {}", row.label));
             let kind_glyph = match doc_kind {
                 DocumentKind::Image => "▢",
                 DocumentKind::Pdf => "≡",
             };
-
-            view()
-                .w_full()
-                .h(px(30.0))
-                .flex_row()
-                .items_center()
-                .rounded(px(RADIUS_CONTROL))
-                .bg(move || {
-                    if is_active {
-                        theme().sidebar_accent
-                    } else {
-                        AdaptiveColor::TRANSPARENT
-                    }
-                })
-                .hover(move |s| {
-                    if is_active {
-                        s.bg(move || theme().sidebar_accent)
-                    } else {
-                        s.bg(move || theme().accent)
-                    }
-                })
-                .child(
-                    // 3px left-edge terracotta accent selection pill (`DESIGN.md` & `#4` AC3)
-                    view()
-                        .w(px(3.0))
-                        .h(px(16.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(move || {
-                            if is_active {
-                                theme().sidebar_primary
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        }),
-                )
-                .child(render_indent_guides(row.depth))
-                .child(
-                    button()
-                        .accessibility_label(Some(label_text.clone()))
-                        .selected(is_active)
-                        .on_press(move || {
-                            post_tree_action(&FolderTreeAction::SelectDocument {
-                                doc_id: select_id.clone(),
-                            });
-                        })
-                        .flex_1()
-                        .h_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .px(px(SPACE_XS))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(AdaptiveColor::TRANSPARENT)
-                        .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
-                        .child(
-                            // Unified left icon alignment rail matching folder rows
-                            view()
-                                .w(px(18.0))
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    text(kind_glyph)
-                                        .text_size(px(META_PX))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(move || {
-                                            if is_active {
-                                                theme().sidebar_primary
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            text(label_text)
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(BODY_PX))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(move || theme().sidebar_foreground),
-                        )
-                        .child(render_unexported_dot(shows_dot)),
-                )
-                .child(
-                    button()
-                        .accessibility_label(Some(remove_label))
-                        .disabled(export_busy)
-                        .disabled_style(move |s| s.opacity(0.45))
-                        .on_press(move || {
-                            post_tree_action(&FolderTreeAction::RequestRemoveDocument {
-                                doc_id: remove_id.clone(),
-                            });
-                        })
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .mr(px(SPACE_XS))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS_CHECK))
-                        .bg(AdaptiveColor::TRANSPARENT)
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .focus_visible(move |s| s.border_2().border_color(move || theme().ring))
-                        .child(
-                            text("×")
-                                .text_size(px(BODY_PX))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .into_element()
+            ui_tree_document_row(
+                UiTreeDocumentRowProps {
+                    label: SharedString::from(row.label),
+                    kind_glyph: SharedString::from(kind_glyph),
+                    depth: row.depth,
+                    is_active,
+                    shows_unexported_dot: shows_dot,
+                    remove_disabled: export_busy,
+                },
+                move || {
+                    post_tree_action(&FolderTreeAction::SelectDocument {
+                        doc_id: select_id.clone(),
+                    });
+                },
+                move || {
+                    post_tree_action(&FolderTreeAction::RequestRemoveDocument {
+                        doc_id: remove_id.clone(),
+                    });
+                },
+            )
         }
     }
 }
@@ -461,41 +255,19 @@ pub fn FolderTreeSurface() -> impl IntoElement {
 
     let rows = computed(move || state.get().flatten_visible_rows());
 
-    view()
-        .flex_1()
-        .w_full()
-        .h_full()
-        .flex_col()
-        .bg(move || theme().sidebar)
-        .border_r_1()
-        .border_color(move || theme().sidebar_border)
+    ui_sidebar_container()
         .child(
             // Sidebar header with tabular-nums document count, contextual folder controls, and Reset
-            view()
-                .w_full()
-                .h(px(36.0))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(SPACE_SM))
-                .border_b_1()
-                .border_color(move || theme().sidebar_border)
+            ui_sidebar_header()
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(ui_text("文件", UiTextRole::Body).font_weight(FontWeight::SEMIBOLD))
-                        .child(
-                            text(move || {
-                                SharedString::from(state.get().tree.total_documents.to_string())
-                            })
-                            .tabular_nums()
-                            .text_size(px(META_PX))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                        .child(ui_tabular_meta_text(move || {
+                            SharedString::from(state.get().tree.total_documents.to_string())
+                        })),
                 )
                 .child(dynamic(move || {
                     let snapshot = state.get();

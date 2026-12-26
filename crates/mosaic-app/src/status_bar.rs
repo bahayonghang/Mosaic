@@ -1,8 +1,6 @@
 //! `28px` status bar with `tabular-nums` dimensions, truncated document info, optional PDF page
 //! navigation slot, and accessible zoom controls (`#5` AC5).
 
-#![allow(dead_code)]
-
 use std::rc::Rc;
 
 use gpui_kit::{

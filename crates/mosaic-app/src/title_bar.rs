@@ -177,10 +177,10 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyEle
                 }),
         )
         .child(
-            // Persistent always-reachable Settings & About trigger with tracked focus handle
+            // Persistent always-reachable Settings & About trigger (focus handle bound directly
+            // onto `Button("titlebar-settings-trigger")` so Enter/Space activates immediately)
             div()
                 .id("titlebar-settings-trigger-slot")
-                .track_focus(&props.settings_trigger_focus)
                 .h_full()
                 .px_1()
                 .flex()
@@ -191,6 +191,7 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyEle
                     props.material,
                     props.resolved,
                     props.font_probe_summary,
+                    &props.settings_trigger_focus,
                 )),
         )
         .child(

@@ -195,7 +195,9 @@ impl PageNav {
         self.current_page = clamped;
         self.sync_input_to_current_page(window, cx);
         if changed && let Some(cb) = self.on_navigate.clone() {
-            cb(clamped, window, cx);
+            window.defer(cx, move |window, cx| {
+                cb(clamped, window, cx);
+            });
         }
         cx.notify();
     }
@@ -589,6 +591,11 @@ mod tests {
             assert_eq!(nav.read(cx).input_value(cx), "999");
             window.press("enter", cx);
             window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let nav = harness.read(cx).nav.clone();
+            let input_focus = nav.read(cx).input_state().read(cx).focus_handle(cx);
             assert_eq!(nav.read(cx).current_page(), 5);
             assert_eq!(nav.read(cx).input_value(cx), "5");
             assert_eq!(*jumps.borrow(), vec![5]);
@@ -615,6 +622,11 @@ mod tests {
             window.blur(cx);
             window.render_frame(cx);
             window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let nav = harness.read(cx).nav.clone();
+            let input_focus = nav.read(cx).input_state().read(cx).focus_handle(cx);
             assert!(
                 !input_focus.is_focused(window),
                 "jump input must lose focus after window.blur"
@@ -635,6 +647,10 @@ mod tests {
             window.input("abc", cx);
             window.blur(cx);
             window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let nav = harness.read(cx).nav.clone();
             assert_eq!(nav.read(cx).current_page(), 1);
             assert_eq!(nav.read(cx).input_value(cx), "1");
             assert_eq!(*jumps.borrow(), vec![5, 1]);
@@ -642,12 +658,20 @@ mod tests {
             // --- 3. Prev / Next click navigation ---
             window.click(PAGE_NAV_NEXT_ID, cx);
             window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let nav = harness.read(cx).nav.clone();
             assert_eq!(nav.read(cx).current_page(), 2);
             assert_eq!(nav.read(cx).input_value(cx), "2");
             assert_eq!(*jumps.borrow(), vec![5, 1, 2]);
 
             window.click(PAGE_NAV_PREV_ID, cx);
             window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let nav = harness.read(cx).nav.clone();
             assert_eq!(nav.read(cx).current_page(), 1);
             assert_eq!(*jumps.borrow(), vec![5, 1, 2, 1]);
 
@@ -665,6 +689,107 @@ mod tests {
                 n.sync_state(1, 5, false, ThemeTokens::light(), window, cx);
             });
             window.render_frame(cx);
+            assert!(window.try_find(PAGE_NAV_REDACTED_BADGE_ID).is_none());
+        });
+    }
+
+    /// Seam 3 Regression Test (`#8` AC3):
+    /// Proves that when `on_navigate` re-enters `Entity<PageNav>` via `nav.update(cx, |n, cx| n.sync_state(...))`
+    /// (the exact `MosaicShell::go_to_active_pdf_page -> sync_page_nav` path), clicking Prev/Next,
+    /// pressing Enter, and blur-committing NEVER panic with `double_lease_panic`.
+    #[gpui_kit::test]
+    fn seam3_page_nav_reentrant_sync_state_in_on_navigate_never_panics(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let jumps = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let mut harness_entity = None;
+
+        let jumps_init = jumps.clone();
+        let window_handle = cx.open_window(size(px(960.0), px(600.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                let harness = PageNavHarness::new(2, 5, false, jumps_init.clone(), window, cx);
+                let weak_nav = harness.nav.downgrade();
+                let jumps_cb = jumps_init;
+                harness.nav.update(cx, |nav, _| {
+                    nav.set_on_navigate(Rc::new(move |page_1based, window, cx| {
+                        jumps_cb.borrow_mut().push(page_1based);
+                        // Mirrors MosaicShell::go_to_active_pdf_page -> sync_page_nav -> page_nav.update(...)
+                        let _ = weak_nav.update(cx, |n, cx| {
+                            n.sync_state(
+                                page_1based,
+                                5,
+                                page_1based % 2 == 1,
+                                ThemeTokens::light(),
+                                window,
+                                cx,
+                            );
+                        });
+                    }));
+                });
+                harness
+            });
+            harness_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let harness = harness_entity.expect("re-entrant PageNav harness mounted");
+        let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+        vcx.update(|window, _cx| window.activate_window());
+        vcx.run_until_parked();
+
+        // 1. Click Next -> must NOT double-lease panic; sync_state runs and shows badge for page 3
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(PAGE_NAV_NEXT_ID, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let nav = harness.read(cx).nav.clone();
+            assert_eq!(nav.read(cx).current_page(), 3);
+            assert_eq!(*jumps.borrow(), vec![3]);
+            assert!(window.find(PAGE_NAV_REDACTED_BADGE_ID).visible());
+
+            // 2. Click Prev -> page 2, badge hides via re-entrant sync_state
+            window.click(PAGE_NAV_PREV_ID, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let nav = harness.read(cx).nav.clone();
+            assert_eq!(nav.read(cx).current_page(), 2);
+            assert_eq!(*jumps.borrow(), vec![3, 2]);
+            assert!(window.try_find(PAGE_NAV_REDACTED_BADGE_ID).is_none());
+
+            // 3. Press Enter inside jump input -> jump to page 5 without panic
+            let input_focus = nav.read(cx).input_state().read(cx).focus_handle(cx);
+            input_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            window.input("5", cx);
+            window.press("enter", cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let nav = harness.read(cx).nav.clone();
+            assert_eq!(nav.read(cx).current_page(), 5);
+            assert_eq!(*jumps.borrow(), vec![3, 2, 5]);
+            assert!(window.find(PAGE_NAV_REDACTED_BADGE_ID).visible());
+
+            // 4. Blur-commit inside jump input -> jump to page 4 without panic
+            let input_focus = nav.read(cx).input_state().read(cx).focus_handle(cx);
+            input_focus.focus(window, cx);
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            window.input("4", cx);
+            window.blur(cx);
+            window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let nav = harness.read(cx).nav.clone();
+            assert_eq!(nav.read(cx).current_page(), 4);
+            assert_eq!(*jumps.borrow(), vec![3, 2, 5, 4]);
             assert!(window.try_find(PAGE_NAV_REDACTED_BADGE_ID).is_none());
         });
     }

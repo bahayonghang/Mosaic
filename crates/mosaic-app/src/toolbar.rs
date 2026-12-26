@@ -2,8 +2,6 @@
 //! high-contrast sliders, flat opaque overflow `Popover`, and Seam 3 layout regression tests
 //! (`#5` AC4, AC5).
 
-#![allow(dead_code)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -160,6 +158,7 @@ pub struct ToolbarSessionCache {
 }
 
 impl ToolbarSessionCache {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -178,12 +177,9 @@ impl ToolbarSessionCache {
         }
     }
 
+    #[cfg(test)]
     pub fn block_slider_focus(&self) -> Option<&FocusHandle> {
         self.block.focus_handle.as_ref()
-    }
-
-    pub fn brush_slider_focus(&self) -> Option<&FocusHandle> {
-        self.brush.focus_handle.as_ref()
     }
 }
 

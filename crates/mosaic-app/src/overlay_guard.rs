@@ -9,12 +9,12 @@
 //!   (`titlebar-settings-trigger`) when Settings (or standalone About) closes in both empty and
 //!   non-empty Workspace states.
 
-// Public API items in this module are wired into `MosaicShell` after parallel Wave 2 merge.
-#![allow(dead_code)]
-
+#[cfg(test)]
 use std::any::Any;
 
-use gpui_kit::{App, ExternalPaths, FocusHandle, KeyDownEvent, Window};
+#[cfg(test)]
+use gpui_kit::ExternalPaths;
+use gpui_kit::{App, FocusHandle, KeyDownEvent, Window};
 use mosaic_core::overlay::{ConfirmDialogKind, OverlayDismissOutcome, OverlayLayer, OverlayStack};
 
 /// Canonical element ID of `#2`'s persistent `32px` title-bar Settings & About trigger.
@@ -64,18 +64,15 @@ impl OverlayInputGuard {
     }
 
     /// Returns `true` only when no overlay is open and workspace shortcuts may execute.
+    #[cfg(test)]
     pub fn allows_workspace_shortcuts(&self) -> bool {
         !self.stack.should_suppress_workspace_shortcuts()
     }
 
     /// Returns `true` only when no overlay is open and window file drops may be accepted.
+    #[cfg(test)]
     pub fn allows_file_drops(&self) -> bool {
         !self.stack.should_suppress_file_drops()
-    }
-
-    /// Drop gate suitable for GPUI `.can_drop(...)` closures.
-    pub fn can_accept_external_paths(&self, dragged: &dyn Any) -> bool {
-        can_accept_file_drop(&self.stack, dragged)
     }
 
     pub fn open_settings(&mut self) {
@@ -148,6 +145,7 @@ pub fn is_escape_key(event: &KeyDownEvent) -> bool {
 
 /// Shared GPUI `.can_drop(...)` predicate rejecting external file drops whenever any overlay
 /// (`Settings`, `About`, or `ConfirmDialog`) is open.
+#[cfg(test)]
 pub fn can_accept_file_drop(stack: &OverlayStack, dragged: &dyn Any) -> bool {
     !stack.should_suppress_file_drops() && dragged.is::<ExternalPaths>()
 }
@@ -176,15 +174,21 @@ mod tests {
     use gpui_kit::{
         App, AppContext as _, Context, Entity, ExternalPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-        Render, Role, StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div,
-        point, px, size,
+        Render, StatefulInteractiveElement as _, Styled as _, TestAppContext, Window,
+        base::Root,
+        component::popover::Popover,
+        div, point, px, size,
         test::{TestSupportExt as _, TestWindowExt as _},
     };
     use mosaic_core::overlay::{ConfirmDialogKind, OverlayLayer};
 
+    use crate::settings_popover::settings_trigger_button;
+
     use super::{
         OverlayInputGuard, OverlayKeyHandling, TITLEBAR_SETTINGS_TRIGGER_ID, can_accept_file_drop,
     };
+
+    const HARNESS_POPOVER_CONTENT_ID: &str = "harness-settings-popover-content";
 
     struct OverlayGuardHarness {
         doc_count: usize,
@@ -245,7 +249,8 @@ mod tests {
                         cx.notify();
                     }
                 }))
-                // Persistent 32px titlebar trigger present in BOTH empty and non-empty states (`#2`)
+                // Persistent 32px titlebar trigger using the real production Popover + Button
+                // with `settings_trigger_focus` attached directly onto `titlebar-settings-trigger`.
                 .child(
                     div()
                         .id("harness-titlebar")
@@ -254,15 +259,17 @@ mod tests {
                         .flex()
                         .items_center()
                         .child(
-                            div()
-                                .id(TITLEBAR_SETTINGS_TRIGGER_ID)
-                                .role(Role::Button)
-                                .aria_label("外观、材质与关于 Mosaic")
-                                .test_support()
-                                .track_focus(self.guard.settings_trigger_focus())
-                                .w(px(120.0))
-                                .h(px(28.0))
-                                .child("外观与关于"),
+                            Popover::new("harness-settings-popover")
+                                .shadow_none()
+                                .trigger(settings_trigger_button(
+                                    self.guard.settings_trigger_focus(),
+                                ))
+                                .content(|_state, _window, _cx| {
+                                    div()
+                                        .id(HARNESS_POPOVER_CONTENT_ID)
+                                        .test_support()
+                                        .child("打开完整设置")
+                                }),
                         ),
                 )
                 // Workspace drop target gated by shared overlay guard
@@ -329,16 +336,15 @@ mod tests {
     fn open_harness(
         cx: &mut TestAppContext,
         doc_count: usize,
-    ) -> (
-        gpui_kit::WindowHandle<OverlayGuardHarness>,
-        Entity<OverlayGuardHarness>,
-    ) {
+    ) -> (gpui_kit::WindowHandle<Root>, Entity<OverlayGuardHarness>) {
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(900.0), px(600.0)), |_window, cx| {
-            OverlayGuardHarness::new(doc_count, cx)
+        let mut harness_entity = None;
+        let handle = cx.open_window(size(px(900.0), px(600.0)), |window, cx| {
+            let view = cx.new(|cx| OverlayGuardHarness::new(doc_count, cx));
+            harness_entity = Some(view.clone());
+            Root::new(view, window, cx)
         });
-        let view = handle.root(cx).expect("harness root entity");
-        (handle, view)
+        (handle, harness_entity.expect("harness root entity"))
     }
 
     fn assert_layered_escape_and_focus_restore(cx: &mut TestAppContext, doc_count: usize) {
@@ -416,19 +422,46 @@ mod tests {
             dispatch_external_drop(window, cx, "blocked2.png");
             assert_eq!(view.read(cx).dropped_batches.len(), 1);
 
-            // Second Escape: MUST dismiss Settings and restore keyboard focus to titlebar-settings-trigger
+            // Second Escape: MUST dismiss Settings and restore keyboard focus directly to
+            // interactive Button("titlebar-settings-trigger") so Enter and Space open the Popover!
             window.press("escape", cx);
+            window.render_frame(cx);
             assert!(!view.read(cx).guard.is_overlay_active());
             assert_eq!(
                 window.focused(cx),
-                Some(trigger_focus),
+                Some(trigger_focus.clone()),
                 "dismissing Settings must restore keyboard focus to titlebar-settings-trigger (doc_count={doc_count})"
             );
             assert_eq!(
                 window.find(TITLEBAR_SETTINGS_TRIGGER_ID).focused(),
                 Some(true),
-                "titlebar-settings-trigger element snapshot must report focused=true"
+                "titlebar-settings-trigger Button must report focused=true"
             );
+
+            // Pressing Enter immediately activates the restored trigger Button and opens Popover!
+            assert!(window.try_find(HARNESS_POPOVER_CONTENT_ID).is_none());
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(
+                window.find(HARNESS_POPOVER_CONTENT_ID).visible(),
+                "Enter on restored titlebar-settings-trigger MUST immediately open Popover (doc_count={doc_count})"
+            );
+
+            // Escape closes Popover and returns focus to trigger Button; Space opens it again!
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(HARNESS_POPOVER_CONTENT_ID).is_none());
+            assert_eq!(window.focused(cx), Some(trigger_focus));
+
+            window.press("space", cx);
+            window.render_frame(cx);
+            assert!(
+                window.find(HARNESS_POPOVER_CONTENT_ID).visible(),
+                "Space on restored titlebar-settings-trigger MUST immediately open Popover (doc_count={doc_count})"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(HARNESS_POPOVER_CONTENT_ID).is_none());
 
             // Workspace shortcuts & drops resume once all overlays are closed
             ws_focus.focus(window, cx);

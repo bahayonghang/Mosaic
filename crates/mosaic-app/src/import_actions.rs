@@ -1,14 +1,13 @@
 //! Native `rfd::AsyncFileDialog` file/folder pickers, async scan helper, window drag-and-drop
 //! overlay guard, opaque drop overlay banner, and import toast notification model (`#4`).
 
-#![allow(dead_code)]
-
 use std::any::Any;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyElement, App, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, Task, div, px,
+    AnyElement, App, Div, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Task, div,
+    px,
 };
 use mosaic_core::{
     import_scanner::{
@@ -16,7 +15,7 @@ use mosaic_core::{
         PDF_EXTENSIONS, format_import_toast, scan_import_paths,
     },
     overlay::OverlayStack,
-    theme::{BODY_PX, META_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeTokens},
+    theme::{META_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeTokens},
     workspace::ImportBatchOutcome,
 };
 
@@ -31,8 +30,16 @@ pub const DOCUMENT_PICKER_EXTENSIONS: &[&str] = ALL_SUPPORTED_EXTENSIONS;
 /// Element ID for the window drag-and-drop overlay banner shown when documents are open.
 pub const DROP_OVERLAY_BANNER_ID: &str = "mosaic-drop-overlay-banner";
 
-/// Element ID for the opaque import summary toast notification.
-pub const IMPORT_TOAST_ID: &str = "mosaic-import-toast";
+#[cfg(test)]
+fn finish_import_element(el: Stateful<Div>) -> AnyElement {
+    use gpui_kit::test::TestSupportExt as _;
+    el.test_support().into_any_element()
+}
+
+#[cfg(not(test))]
+fn finish_import_element(el: Stateful<Div>) -> AnyElement {
+    el.into_any_element()
+}
 
 /// Builds a configured `rfd::AsyncFileDialog` for picking one or more supported images or PDFs.
 pub fn build_image_file_dialog(initial_dir: Option<&Path>) -> rfd::AsyncFileDialog {
@@ -126,7 +133,7 @@ pub fn render_drop_overlay_banner(
         return None;
     }
 
-    Some(
+    Some(finish_import_element(
         div()
             .id(DROP_OVERLAY_BANNER_ID)
             .role(Role::Status)
@@ -156,9 +163,8 @@ pub fn render_drop_overlay_banner(
                     .font_weight(FontWeight::NORMAL)
                     .text_color(to_gpui_hsla(tokens.muted))
                     .child("支持 JPG、PNG、WebP、BMP、PDF"),
-            )
-            .into_any_element(),
-    )
+            ),
+    ))
 }
 
 /// Visual severity tone of an import summary toast.
@@ -171,13 +177,19 @@ pub enum ImportToastTone {
 }
 
 /// Structured toast notification model summarizing an **Import Batch** outcome.
+///
+/// Rendered through `export_actions::render_shell_toast` via `ShellToast::from(ImportToast)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportToast {
     pub tone: ImportToastTone,
     pub message: String,
+    #[cfg(test)]
     pub added_count: usize,
+    #[cfg(test)]
     pub existing_count: usize,
+    #[cfg(test)]
     pub ignored_count: usize,
+    #[cfg(test)]
     pub skipped_count: usize,
 }
 
@@ -194,13 +206,18 @@ impl ImportToast {
         Self {
             tone,
             message: format_import_toast(batch, scan),
+            #[cfg(test)]
             added_count: batch.added_count,
+            #[cfg(test)]
             existing_count: batch.existing_count,
+            #[cfg(test)]
             ignored_count: scan.ignored_count,
+            #[cfg(test)]
             skipped_count: scan.skipped_count,
         }
     }
 
+    #[cfg(test)]
     pub fn error(message: impl Into<String>) -> Self {
         Self {
             tone: ImportToastTone::Error,
@@ -213,53 +230,17 @@ impl ImportToast {
     }
 }
 
-/// Renders a strictly opaque `.shadow_none()` toast notification bar for import feedback.
-pub fn render_import_toast(toast: &ImportToast, tokens: &ThemeTokens) -> AnyElement {
-    let indicator_color = match toast.tone {
-        ImportToastTone::Success | ImportToastTone::Warning => to_gpui_hsla(tokens.accent),
-        ImportToastTone::Info => to_gpui_hsla(tokens.muted),
-        ImportToastTone::Error => to_gpui_hsla(tokens.danger),
-    };
-
-    div()
-        .id(IMPORT_TOAST_ID)
-        .role(Role::Status)
-        .aria_label(toast.message.clone())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(SPACE_SM))
-        .px_3()
-        .py_2()
-        .rounded(px(RADIUS_CARD))
-        .shadow_none()
-        .bg(to_gpui_hsla(tokens.flyout_bg))
-        .border_1()
-        .border_color(to_gpui_hsla(tokens.flyout_border))
-        .child(
-            div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(indicator_color),
-        )
-        .child(
-            div()
-                .text_size(px(BODY_PX))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(to_gpui_hsla(tokens.ink))
-                .child(toast.message.clone()),
-        )
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use gpui_kit::{ExternalPaths, TestAppContext};
+    use gpui_kit::{
+        AppContext as _, Context, ExternalPaths, FileDropEvent, InputEvent as _,
+        InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, div, point, prelude::FluentBuilder as _, px, size,
+        test::TestWindowExt as _,
+    };
     use mosaic_core::{
         import_scanner::{ImportScanFilter, ImportScanResult},
         overlay::{ConfirmDialogKind, OverlayStack},
@@ -267,9 +248,12 @@ mod tests {
         workspace::{DocumentKind, ImportBatchOutcome, ImportDocumentInput},
     };
 
+    use crate::export_actions::{ShellToast, render_shell_toast};
+
     use super::{
-        ImportToast, ImportToastTone, accept_drop_paths, can_accept_external_paths,
-        render_drop_overlay_banner, render_import_toast, should_accept_drop, spawn_import_scan,
+        DROP_OVERLAY_BANNER_ID, ImportToast, ImportToastTone, accept_drop_paths,
+        can_accept_external_paths, render_drop_overlay_banner, should_accept_drop,
+        spawn_import_scan,
     };
 
     #[test]
@@ -327,7 +311,8 @@ mod tests {
         assert_eq!(warn.ignored_count, 2);
         assert_eq!(warn.skipped_count, 1);
         assert!(warn.message.contains("忽略"));
-        let _ = render_import_toast(&warn, &tokens);
+        let shell_toast = ShellToast::from(warn);
+        let _ = render_shell_toast(&shell_toast, &tokens, None, None);
 
         let added_scan = ImportScanResult {
             documents: vec![ImportDocumentInput::from_path(
@@ -388,5 +373,191 @@ mod tests {
         assert_eq!(result.documents[0].kind, DocumentKind::Pdf);
         assert_eq!(result.documents[1].display_name, "scan.png");
         assert_eq!(result.documents[1].kind, DocumentKind::Image);
+    }
+
+    struct DragOverlayHarness {
+        has_open_documents: bool,
+        overlays: OverlayStack,
+        dragging_external_files: bool,
+        empty_state_drag_events: Vec<bool>,
+        dropped_batches: Vec<Vec<PathBuf>>,
+    }
+
+    impl DragOverlayHarness {
+        fn set_dragging_external_files(&mut self, active: bool, cx: &mut Context<Self>) {
+            let effective = active && !self.overlays.is_active();
+            if self.dragging_external_files == effective {
+                return;
+            }
+            self.dragging_external_files = effective;
+            self.empty_state_drag_events
+                .push(effective && !self.has_open_documents);
+            cx.notify();
+        }
+    }
+
+    impl Render for DragOverlayHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tokens = ThemeTokens::light();
+            if self.dragging_external_files && (!cx.has_active_drag() || self.overlays.is_active())
+            {
+                self.dragging_external_files = false;
+                self.empty_state_drag_events.push(false);
+            }
+            let overlays_for_can_drop = self.overlays.clone();
+            let overlays_for_drop = self.overlays.clone();
+            let banner = (!self.overlays.is_active() && self.dragging_external_files)
+                .then(|| render_drop_overlay_banner(&tokens, self.has_open_documents))
+                .flatten();
+
+            div()
+                .id("drag-overlay-harness-root")
+                .relative()
+                .size_full()
+                .can_drop(move |dragged, _, _| {
+                    can_accept_external_paths(dragged, &overlays_for_can_drop)
+                })
+                .on_drag_move::<ExternalPaths>(cx.listener(|this, _event, _window, cx| {
+                    this.set_dragging_external_files(true, cx);
+                }))
+                .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
+                    this.set_dragging_external_files(false, cx);
+                }))
+                .on_drop::<ExternalPaths>(cx.listener(move |this, paths, _window, cx| {
+                    this.set_dragging_external_files(false, cx);
+                    if let Some(accepted) = accept_drop_paths(paths, &overlays_for_drop) {
+                        this.dropped_batches.push(accepted);
+                        cx.notify();
+                    }
+                }))
+                .when_some(banner, |this, el| this.child(el))
+        }
+    }
+
+    /// Seam 3 Regression Test (`#4` AC2):
+    /// Verifies external file drag-over mounts `DROP_OVERLAY_BANNER_ID` when documents are open,
+    /// clears it cleanly on `FileDropEvent::Exited` and `FileDropEvent::Submit` (while still
+    /// delivering dropped paths), emits empty-state drag events when workspace is empty, and
+    /// suppresses both banner and drops whenever any overlay is active.
+    #[gpui_kit::test]
+    fn seam3_external_file_drag_mounts_drop_banner_and_emits_empty_state_feedback(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(900.0), px(600.0)), |_window, _cx| {
+            DragOverlayHarness {
+                has_open_documents: true,
+                overlays: OverlayStack::new(),
+                dragging_external_files: false,
+                empty_state_drag_events: Vec::new(),
+                dropped_batches: Vec::new(),
+            }
+        });
+        let view = handle.root(cx).expect("drag overlay harness");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(DROP_OVERLAY_BANNER_ID).is_none());
+
+            let pos = point(px(300.0), px(300.0));
+            let paths = ExternalPaths(vec![PathBuf::from(r"D:\photo.png")].into());
+
+            // 1. Open documents: Entered -> DROP_OVERLAY_BANNER_ID mounts; Exited -> unmounts.
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: pos,
+                    paths: paths.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                window.find(DROP_OVERLAY_BANNER_ID).visible(),
+                "drop overlay banner MUST mount while dragging external files over open documents"
+            );
+
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find(DROP_OVERLAY_BANNER_ID).is_none(),
+                "drop overlay banner MUST clear when external drag leaves the window"
+            );
+
+            // 2. Open documents: Entered + Submit -> accepts drop AND clears banner.
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: pos,
+                    paths: paths.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.find(DROP_OVERLAY_BANNER_ID).visible());
+
+            window.dispatch_event(
+                FileDropEvent::Submit { position: pos }.to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(DROP_OVERLAY_BANNER_ID).is_none());
+            assert_eq!(view.read(cx).dropped_batches.len(), 1);
+
+            // 3. Empty workspace: banner stays None, empty_state_drag receives true -> false.
+            view.update(cx, |this, cx| {
+                this.has_open_documents = false;
+                this.empty_state_drag_events.clear();
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: pos,
+                    paths: paths.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.try_find(DROP_OVERLAY_BANNER_ID).is_none());
+            assert_eq!(view.read(cx).empty_state_drag_events, vec![true]);
+
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).empty_state_drag_events, vec![true, false]);
+
+            // 4. Active overlay suppresses banner, empty-state drag, and drops.
+            view.update(cx, |this, cx| {
+                this.has_open_documents = true;
+                this.overlays.open_settings();
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: pos,
+                    paths,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.try_find(DROP_OVERLAY_BANNER_ID).is_none());
+
+            window.dispatch_event(
+                FileDropEvent::Submit { position: pos }.to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).dropped_batches.len(), 1);
+        })
+        .unwrap();
     }
 }

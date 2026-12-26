@@ -50,7 +50,9 @@ use mosaic_nsh::{
         CONFIRM_DIALOG_ACTION_CHANNEL, CONFIRM_DIALOG_STATE_EVENT, ConfirmDialogAction,
         ConfirmDialogState,
     },
-    empty_state::{EmptyStateAction, WORKSPACE_ACTION_CHANNEL, decode_workspace_action},
+    empty_state::{
+        EMPTY_STATE_DRAG_EVENT, EmptyStateAction, WORKSPACE_ACTION_CHANNEL, decode_workspace_action,
+    },
     folder_tree::{
         FOLDER_TREE_ACTION_CHANNEL, FOLDER_TREE_STATE_EVENT, FolderTreeAction,
         FolderTreeSurfaceState,
@@ -215,6 +217,24 @@ pub(crate) fn quantize_pdf_render_zoom(zoom: f32) -> f32 {
     8.0
 }
 
+struct ActiveBrushStroke {
+    doc_id: String,
+    page_index: usize,
+    points: Vec<SourcePoint>,
+    radius: f32,
+    block_size: u32,
+}
+
+impl ActiveBrushStroke {
+    fn to_mosaic_op(&self) -> MosaicOp {
+        MosaicOp::Stroke {
+            points: self.points.clone(),
+            radius: self.radius,
+            block_size: self.block_size,
+        }
+    }
+}
+
 struct PdfActivePageSurface {
     key: PdfCacheKey,
     surface: MosaicSurfaceBuffer,
@@ -300,18 +320,30 @@ impl PdfEditSession {
         self.pending_render_key = None;
     }
 
-    fn install_rendered_page(&mut self, key: PdfCacheKey, base_source: Arc<SourceImage>) {
+    fn install_rendered_page(
+        &mut self,
+        key: PdfCacheKey,
+        base_source: Arc<SourceImage>,
+        in_progress_op: Option<&MosaicOp>,
+    ) {
         let (cw, ch) = self.canonical_size(key.page_index);
         let (rw, rh) = (base_source.width, base_source.height);
         let mut surface = MosaicSurfaceBuffer::new(base_source);
+        let mut scaled_ops = Vec::new();
         if let Some(redaction) = self.page_redactions.get(key.page_index)
             && redaction.has_ops()
         {
-            let scaled_ops: Vec<MosaicOp> = redaction
-                .ops()
-                .iter()
-                .map(|op| scale_op_to_render_space(op, cw, ch, rw, rh))
-                .collect();
+            scaled_ops.extend(
+                redaction
+                    .ops()
+                    .iter()
+                    .map(|op| scale_op_to_render_space(op, cw, ch, rw, rh)),
+            );
+        }
+        if let Some(op) = in_progress_op {
+            scaled_ops.push(scale_op_to_render_space(op, cw, ch, rw, rh));
+        }
+        if !scaled_ops.is_empty() {
             surface.recompute_full(&scaled_ops, None);
         }
         let render_image = build_gpui_render_image_rotated(rw, rh, surface.composite_rgba(), 0);
@@ -561,7 +593,8 @@ pub struct MosaicShell {
     pointer_vp: Option<(f32, f32)>,
     rect_drag_start_vp: Option<(f32, f32)>,
     rect_preview: Option<DirtyRect>,
-    active_brush_stroke: Option<Vec<SourcePoint>>,
+    active_brush_stroke: Option<ActiveBrushStroke>,
+    dragging_external_files: bool,
     overlay_guard: OverlayInputGuard,
     sidebar: SidebarHostState,
     resizing_sidebar: bool,
@@ -768,7 +801,7 @@ impl MosaicShell {
         });
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.reset_transient_interaction();
+                this.reset_transient_interaction(cx);
             }
             this.refresh_os_and_sync(window, cx, false);
         });
@@ -815,6 +848,7 @@ impl MosaicShell {
             rect_drag_start_vp: None,
             rect_preview: None,
             active_brush_stroke: None,
+            dragging_external_files: false,
             overlay_guard,
             sidebar: SidebarHostState::new(),
             resizing_sidebar: false,
@@ -846,12 +880,41 @@ impl MosaicShell {
         shell
     }
 
-    fn reset_transient_interaction(&mut self) {
+    fn reset_transient_interaction(&mut self, cx: &gpui_kit::App) {
         self.space_pan.reset();
         self.rect_drag_start_vp = None;
         self.rect_preview = None;
         self.active_brush_stroke = None;
         self.viewport_cache.reset_pan();
+        if self.dragging_external_files {
+            self.dragging_external_files = false;
+            self.push_empty_state_drag(false, cx);
+        }
+    }
+
+    fn push_empty_state_drag(&self, dragging: bool, cx: &gpui_kit::App) {
+        let _ = self
+            .empty_state_view
+            .read(cx)
+            .host()
+            .send(EMPTY_STATE_DRAG_EVENT, serde_json::json!(dragging));
+    }
+
+    fn set_dragging_external_files(&mut self, active: bool, cx: &mut Context<Self>) {
+        let effective = active && !self.overlay_guard.is_overlay_active();
+        if self.dragging_external_files == effective {
+            return;
+        }
+        self.dragging_external_files = effective;
+        self.push_empty_state_drag(effective && self.workspace.is_empty(), cx);
+        cx.notify();
+    }
+
+    fn active_brush_op_for_pdf_page(&self, doc_id: &str, page_index: usize) -> Option<MosaicOp> {
+        self.active_brush_stroke
+            .as_ref()
+            .filter(|s| s.doc_id == doc_id && s.page_index == page_index && !s.points.is_empty())
+            .map(ActiveBrushStroke::to_mosaic_op)
     }
 
     fn persist_settings(&self) {
@@ -900,14 +963,14 @@ impl MosaicShell {
     }
 
     pub fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_transient_interaction();
+        self.reset_transient_interaction(cx);
         self.overlay_guard.open_settings();
         self.push_settings_surface_state(cx);
         cx.notify();
     }
 
     pub fn open_about(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_transient_interaction();
+        self.reset_transient_interaction(cx);
         self.overlay_guard.open_about();
         self.push_about_surface_state(cx);
         cx.notify();
@@ -965,7 +1028,7 @@ impl MosaicShell {
     }
 
     fn ensure_active_document_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_transient_interaction();
+        self.reset_transient_interaction(cx);
         let Some(doc) = self.workspace.active_document() else {
             self.viewport.set_document(0, 0, 0);
             return;
@@ -1094,6 +1157,11 @@ impl MosaicShell {
             return;
         };
         let render_zoom = quantize_pdf_render_zoom(self.viewport.zoom);
+        let active_page = match self.doc_sessions.get(&doc_id) {
+            Some(DocLoadState::ReadyPdf(pdf)) => pdf.current_page,
+            _ => return,
+        };
+        let in_progress_op = self.active_brush_op_for_pdf_page(&doc_id, active_page);
         let Some((source_path, key)) = ({
             let Some(DocLoadState::ReadyPdf(pdf)) = self.doc_sessions.get_mut(&doc_id) else {
                 return;
@@ -1112,7 +1180,7 @@ impl MosaicShell {
                 return;
             }
             if let Some(cached) = pdf.page_cache.get(key) {
-                pdf.install_rendered_page(key, cached);
+                pdf.install_rendered_page(key, cached, in_progress_op.as_ref());
                 pdf.pending_render_key = None;
                 cx.notify();
                 return;
@@ -1128,7 +1196,7 @@ impl MosaicShell {
                 if let Some((fallback_key, fallback_img)) =
                     pdf.page_cache.get_latest_for_page(page_index)
                 {
-                    pdf.install_rendered_page(fallback_key, fallback_img);
+                    pdf.install_rendered_page(fallback_key, fallback_img, in_progress_op.as_ref());
                 } else {
                     pdf.active_surface = None;
                 }
@@ -1150,6 +1218,8 @@ impl MosaicShell {
                     shell.remove_doc_session(&doc_id);
                     return;
                 }
+                let live_in_progress_op =
+                    shell.active_brush_op_for_pdf_page(&doc_id, key.page_index);
                 let Some(DocLoadState::ReadyPdf(pdf)) = shell.doc_sessions.get_mut(&doc_id) else {
                     return;
                 };
@@ -1161,7 +1231,11 @@ impl MosaicShell {
                         if pdf.current_page == key.page_index && pdf.pending_render_key == Some(key)
                         {
                             pdf.pending_render_key = None;
-                            pdf.install_rendered_page(actual_key, source);
+                            pdf.install_rendered_page(
+                                actual_key,
+                                source,
+                                live_in_progress_op.as_ref(),
+                            );
                         }
                     }
                     Err(err) => {
@@ -1202,7 +1276,7 @@ impl MosaicShell {
             }
         };
         if let Some((cw, ch)) = next_dims {
-            self.reset_transient_interaction();
+            self.reset_transient_interaction(cx);
             self.render_gen.cancel_all();
             self.viewport.set_document(cw, ch, 0);
             self.sync_page_nav(window, cx);
@@ -1431,7 +1505,7 @@ impl MosaicShell {
             self.overlay_guard.stack_mut(),
         );
         if !allow {
-            self.reset_transient_interaction();
+            self.reset_transient_interaction(cx);
             self.push_confirm_dialog_state(cx);
             cx.notify();
         }
@@ -1845,16 +1919,29 @@ impl MosaicShell {
                         {
                             session.rebuild_render_image(rotation);
                         }
-                        self.active_brush_stroke = Some(vec![pt]);
+                        self.active_brush_stroke = Some(ActiveBrushStroke {
+                            doc_id,
+                            page_index: 0,
+                            points: vec![pt],
+                            radius,
+                            block_size,
+                        });
                         cx.notify();
                     }
                     Some(DocLoadState::ReadyPdf(pdf)) => {
                         let radius = pdf.sizes.brush_radius as f32;
                         let block_size = pdf.sizes.block_size;
+                        let page_index = pdf.current_page;
                         pdf.apply_canonical_brush_segment_to_active_surface(
                             pt, pt, radius, block_size,
                         );
-                        self.active_brush_stroke = Some(vec![pt]);
+                        self.active_brush_stroke = Some(ActiveBrushStroke {
+                            doc_id,
+                            page_index,
+                            points: vec![pt],
+                            radius,
+                            block_size,
+                        });
                         cx.notify();
                     }
                     _ => {}
@@ -1883,38 +1970,36 @@ impl MosaicShell {
             return;
         }
 
-        if let Some(points) = self.active_brush_stroke.as_mut() {
+        if let Some(stroke) = self.active_brush_stroke.as_mut() {
             let pt = self.viewport.viewport_to_source(pos_vp.0, pos_vp.1);
-            let prev = points.last().copied().unwrap_or(pt);
-            points.push(pt);
+            let prev = stroke.points.last().copied().unwrap_or(pt);
+            stroke.points.push(pt);
+            let doc_id = stroke.doc_id.clone();
+            let stroke_page = stroke.page_index;
+            let radius = stroke.radius;
+            let block_size = stroke.block_size;
 
-            if let Some(doc_id) = self.active_doc_id_owned() {
-                let rotation = self
-                    .workspace
-                    .document(&doc_id)
-                    .map(|d| d.rotation_quarter_turns)
-                    .unwrap_or(0);
-                match self.doc_sessions.get_mut(&doc_id) {
-                    Some(DocLoadState::ReadyImage(session)) => {
-                        let radius = session.sizes.brush_radius as f32;
-                        let block_size = session.sizes.block_size;
-                        if session
-                            .surface
-                            .apply_brush_segment(prev, pt, radius, block_size, None)
-                            .is_some()
-                        {
-                            session.rebuild_render_image(rotation);
-                        }
+            let rotation = self
+                .workspace
+                .document(&doc_id)
+                .map(|d| d.rotation_quarter_turns)
+                .unwrap_or(0);
+            match self.doc_sessions.get_mut(&doc_id) {
+                Some(DocLoadState::ReadyImage(session)) => {
+                    if session
+                        .surface
+                        .apply_brush_segment(prev, pt, radius, block_size, None)
+                        .is_some()
+                    {
+                        session.rebuild_render_image(rotation);
                     }
-                    Some(DocLoadState::ReadyPdf(pdf)) => {
-                        let radius = pdf.sizes.brush_radius as f32;
-                        let block_size = pdf.sizes.block_size;
-                        pdf.apply_canonical_brush_segment_to_active_surface(
-                            prev, pt, radius, block_size,
-                        );
-                    }
-                    _ => {}
                 }
+                Some(DocLoadState::ReadyPdf(pdf)) if pdf.current_page == stroke_page => {
+                    pdf.apply_canonical_brush_segment_to_active_surface(
+                        prev, pt, radius, block_size,
+                    );
+                }
+                _ => {}
             }
             cx.notify();
         } else if self.active_tool == MosaicTool::Brush {
@@ -1985,19 +2070,15 @@ impl MosaicShell {
             return;
         }
 
-        if let Some(points) = self.active_brush_stroke.take()
-            && !points.is_empty()
-            && let Some(doc_id) = self.active_doc_id_owned()
+        if let Some(stroke) = self.active_brush_stroke.take()
+            && !stroke.points.is_empty()
         {
+            let doc_id = stroke.doc_id.clone();
+            let op = stroke.to_mosaic_op();
             // Brush segments were already composited incrementally during pointer move —
             // commit the recorded Stroke op WITHOUT replaying the full page (`#5` AC3).
             match self.doc_sessions.get_mut(&doc_id) {
                 Some(DocLoadState::ReadyImage(session)) => {
-                    let op = MosaicOp::Stroke {
-                        points,
-                        radius: session.sizes.brush_radius as f32,
-                        block_size: session.sizes.block_size,
-                    };
                     session.redaction.push_op(op);
                     if let Some(doc) = self.workspace.document_mut(&doc_id) {
                         doc.record_edit();
@@ -2005,12 +2086,9 @@ impl MosaicShell {
                     self.push_folder_tree_state(cx);
                 }
                 Some(DocLoadState::ReadyPdf(pdf)) => {
-                    let op = MosaicOp::Stroke {
-                        points,
-                        radius: pdf.sizes.brush_radius as f32,
-                        block_size: pdf.sizes.block_size,
-                    };
-                    pdf.current_redaction_mut().push_op(op);
+                    if let Some(redaction) = pdf.page_redactions.get_mut(stroke.page_index) {
+                        redaction.push_op(op);
+                    }
                     if let Some(doc) = self.workspace.document_mut(&doc_id) {
                         doc.record_edit();
                     }
@@ -2190,7 +2268,7 @@ impl MosaicShell {
                         }
                         RemovalOutcome::NotFound => {}
                         RemovalOutcome::NeedsConfirm { doc_id, file_name } => {
-                            self.reset_transient_interaction();
+                            self.reset_transient_interaction(cx);
                             self.overlay_guard
                                 .open_confirm(ConfirmDialogKind::RemoveDocument {
                                     doc_id,
@@ -2217,7 +2295,7 @@ impl MosaicShell {
                             total_count,
                             unexported_count,
                         } => {
-                            self.reset_transient_interaction();
+                            self.reset_transient_interaction(cx);
                             self.overlay_guard
                                 .open_confirm(ConfirmDialogKind::ResetWorkspace {
                                     total_count,
@@ -2481,6 +2559,12 @@ impl MosaicShell {
 
 impl Render for MosaicShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.dragging_external_files
+            && (!cx.has_active_drag() || self.overlay_guard.is_overlay_active())
+        {
+            self.dragging_external_files = false;
+            self.push_empty_state_drag(false, cx);
+        }
         let tokens = self.resolved.tokens;
         let shell_weak = cx.weak_entity();
         let has_open_documents = !self.workspace.is_empty();
@@ -2748,7 +2832,6 @@ impl Render for MosaicShell {
                         state: &self.viewport,
                         image: active_render_image.clone(),
                         tool: self.active_tool,
-                        block_size: active_sizes.block_size,
                         brush_radius: active_sizes.brush_radius,
                         space_pressed: self.space_pan.space_pressed,
                         is_panning: self.space_pan.is_panning,
@@ -2916,7 +2999,14 @@ impl Render for MosaicShell {
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_2().border_color(to_gpui_hsla(tokens.accent))
             })
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, _event, _window, cx| {
+                this.set_dragging_external_files(true, cx);
+            }))
+            .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
+                this.set_dragging_external_files(false, cx);
+            }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.set_dragging_external_files(false, cx);
                 if let Some(accepted) = accept_drop_paths(paths, &overlays_for_drop) {
                     this.import_paths_async(accepted, window, cx);
                 }
@@ -2976,12 +3066,11 @@ impl Render for MosaicShell {
                                 ),
                         )
                     })
-                    .when(
-                        top_overlay.is_none() && has_open_documents && self.resizing_sidebar,
-                        |this| {
-                            let _ = render_drop_overlay_banner(&tokens, false);
-                            this
-                        },
+                    .when_some(
+                        (top_overlay.is_none() && self.dragging_external_files)
+                            .then(|| render_drop_overlay_banner(&tokens, has_open_documents))
+                            .flatten(),
+                        |this, banner| this.child(banner),
                     )
                     .when_some(self.toast.as_ref(), |this, toast| {
                         let sw_rev = sw_toast_reveal.clone();
@@ -3395,7 +3484,6 @@ mod tests {
                         state: &self.viewport,
                         image: self.session.render_image.clone(),
                         tool: self.tool,
-                        block_size: self.session.sizes.block_size,
                         brush_radius: self.session.sizes.brush_radius,
                         space_pressed: false,
                         is_panning: false,
@@ -3628,7 +3716,7 @@ mod tests {
         let page0_img = mosaic_core::pdf::render_pdf_page_rgba(&pdf_path, 0, 400, 300).unwrap();
         let k0 = mosaic_core::pdf::PdfCacheKey::new(0, 400, 300);
         pdf_session.page_cache.insert(k0, Arc::clone(&page0_img));
-        pdf_session.install_rendered_page(k0, page0_img);
+        pdf_session.install_rendered_page(k0, page0_img, None);
         assert!(pdf_session.active_render_image().is_some());
 
         let op = MosaicOp::Rect {
@@ -3700,5 +3788,77 @@ mod tests {
         pdf_session.clear_cache();
         assert!(pdf_session.page_cache.is_empty());
         assert!(pdf_session.active_render_image().is_none());
+    }
+
+    /// Regression Test (`#8` async zoom race):
+    /// Verifies that if a background PDF zoom re-render completes while a brush stroke is still
+    /// in progress (before `pointer_up` pushes `MosaicOp::Stroke` into `page_redactions`),
+    /// `install_rendered_page` replays the active stroke onto the newly rendered high-res surface
+    /// with exact reference-engine parity instead of dropping the stroke.
+    #[test]
+    fn pdf_install_rendered_page_preserves_in_progress_brush_stroke_across_zoom_rerender() {
+        let meta = mosaic_core::pdf::PdfDocumentMeta {
+            page_count: 1,
+            page_dimensions: vec![(100, 80)],
+            default_sizes: mosaic_core::mosaic_types::default_mosaic_sizes(100, 80),
+        };
+        let mut pdf_session =
+            super::PdfEditSession::from_meta(std::path::PathBuf::from("mock.pdf"), meta);
+
+        // Initial 1x render installed
+        let lo_res = make_asymmetric_source(100, 80);
+        let k_lo = mosaic_core::pdf::PdfCacheKey::new(0, 100, 80);
+        pdf_session.install_rendered_page(k_lo, lo_res, None);
+
+        // User starts dragging a brush stroke (not yet pushed to `page_redactions`)
+        let in_progress = MosaicOp::Stroke {
+            points: vec![SourcePoint::new(20.0, 20.0), SourcePoint::new(70.0, 50.0)],
+            radius: 12.0,
+            block_size: 8,
+        };
+        pdf_session.apply_canonical_brush_segment_to_active_surface(
+            SourcePoint::new(20.0, 20.0),
+            SourcePoint::new(70.0, 50.0),
+            12.0,
+            8,
+        );
+        assert!(!pdf_session.current_redaction().has_ops());
+
+        // Background 2x zoom render finishes mid-stroke
+        let hi_res = make_asymmetric_source(200, 160);
+        let k_hi = mosaic_core::pdf::PdfCacheKey::new(0, 200, 160);
+        pdf_session.install_rendered_page(k_hi, Arc::clone(&hi_res), Some(&in_progress));
+
+        let scaled_expected =
+            mosaic_core::pdf::scale_op_to_render_space(&in_progress, 100, 80, 200, 160);
+        let expected_rgba = render_full_reference(&hi_res, &[scaled_expected]);
+        let active_rgba = pdf_session
+            .active_surface
+            .as_ref()
+            .expect("active surface installed")
+            .surface
+            .composite_rgba();
+        assert_ne!(
+            active_rgba,
+            hi_res.rgba.as_slice(),
+            "in-progress brush stroke must visibly redact the newly installed 2x surface"
+        );
+        assert_eq!(
+            active_rgba,
+            expected_rgba.as_slice(),
+            "replayed in-progress stroke must match deterministic reference engine at 2x zoom"
+        );
+
+        // Without an in-progress stroke, clean page stays unredacted
+        pdf_session.install_rendered_page(k_hi, Arc::clone(&hi_res), None);
+        assert_eq!(
+            pdf_session
+                .active_surface
+                .as_ref()
+                .unwrap()
+                .surface
+                .composite_rgba(),
+            hi_res.rgba.as_slice()
+        );
     }
 }

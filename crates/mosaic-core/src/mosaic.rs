@@ -493,8 +493,7 @@ impl MosaicSurfaceBuffer {
             return None;
         }
         let dirty = op.dirty_rect(self.width(), self.height())?;
-        let completed =
-            self.apply_op_clipped(op, dirty.x, dirty.y, dirty.right(), dirty.bottom(), cancel);
+        let completed = self.apply_op_clipped(op, dirty, cancel);
         if completed { Some(dirty) } else { None }
     }
 
@@ -528,16 +527,7 @@ impl MosaicSurfaceBuffer {
         )?;
         let r = f64::from(radius);
         let segment = CapsuleSegment::new(from, to, r)?;
-        let completed = self.apply_segments_clipped(
-            &[segment],
-            r,
-            dirty.x,
-            dirty.y,
-            dirty.right(),
-            dirty.bottom(),
-            bs,
-            cancel,
-        );
+        let completed = self.apply_segments_clipped(&[segment], r, dirty, bs, cancel);
         if completed { Some(dirty) } else { None }
     }
 
@@ -592,7 +582,8 @@ impl MosaicSurfaceBuffer {
             if ix0 >= ix1 || iy0 >= iy1 {
                 continue;
             }
-            if !self.apply_op_clipped(op, ix0, iy0, ix1, iy1, cancel) {
+            let clip = DirtyRect::new(ix0, iy0, ix1 - ix0, iy1 - iy0);
+            if !self.apply_op_clipped(op, clip, cancel) {
                 return false;
             }
         }
@@ -616,10 +607,7 @@ impl MosaicSurfaceBuffer {
     fn apply_op_clipped(
         &mut self,
         op: &MosaicOp,
-        clip_x0: u32,
-        clip_y0: u32,
-        clip_x1: u32,
-        clip_y1: u32,
+        clip: DirtyRect,
         cancel: Option<&RenderCancelToken>,
     ) -> bool {
         let bs = op.block_size();
@@ -636,10 +624,10 @@ impl MosaicSurfaceBuffer {
                 else {
                     return !is_cancelled(cancel);
                 };
-                let fx0 = rx0.max(clip_x0);
-                let fy0 = ry0.max(clip_y0);
-                let fx1 = rx1.min(clip_x1);
-                let fy1 = ry1.min(clip_y1);
+                let fx0 = rx0.max(clip.x);
+                let fy0 = ry0.max(clip.y);
+                let fx1 = rx1.min(clip.right());
+                let fy1 = ry1.min(clip.bottom());
                 self.apply_rect_clipped(fx0, fy0, fx1, fy1, bs, cancel)
             }
             MosaicOp::Stroke { points, radius, .. } => {
@@ -648,9 +636,7 @@ impl MosaicSurfaceBuffer {
                 }
                 let r = f64::from(*radius);
                 let segments = build_stroke_segments(points, r);
-                self.apply_segments_clipped(
-                    &segments, r, clip_x0, clip_y0, clip_x1, clip_y1, bs, cancel,
-                )
+                self.apply_segments_clipped(&segments, r, clip, bs, cancel)
             }
         }
     }
@@ -704,22 +690,19 @@ impl MosaicSurfaceBuffer {
         result.is_ok()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_segments_clipped(
         &mut self,
         segments: &[CapsuleSegment],
         radius: f64,
-        clip_x0: u32,
-        clip_y0: u32,
-        clip_x1: u32,
-        clip_y1: u32,
+        clip: DirtyRect,
         bs: u32,
         cancel: Option<&RenderCancelToken>,
     ) -> bool {
         if is_cancelled(cancel) {
             return false;
         }
-        if segments.is_empty() || clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = (clip.x, clip.y, clip.right(), clip.bottom());
+        if segments.is_empty() || clip.is_empty() || clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
             return true;
         }
 
