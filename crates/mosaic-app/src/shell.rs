@@ -392,11 +392,14 @@ impl PdfEditSession {
             let s_to = scale_point_to_render_space(to, cw, ch, rw, rh);
             let s_radius = scale_radius_to_render_space(radius, cw, ch, rw, rh);
             let s_block = scale_block_size_to_render_space(block_size, cw, ch, rw, rh);
-            if active
+            #[cfg(feature = "brush-bench")]
+            let start = brush_bench::now_ns();
+            let dirty = active
                 .surface
-                .apply_brush_segment(s_from, s_to, s_radius, s_block, None)
-                .is_some()
-            {
+                .apply_brush_segment(s_from, s_to, s_radius, s_block, None);
+            #[cfg(feature = "brush-bench")]
+            brush_bench::composed(start, dirty);
+            if dirty.is_some() {
                 active.render_image =
                     build_gpui_render_image_rotated(rw, rh, active.surface.composite_rgba(), 0);
             }
@@ -1945,11 +1948,14 @@ impl MosaicShell {
                     Some(DocLoadState::ReadyImage(session)) => {
                         let radius = session.sizes.brush_radius as f32;
                         let block_size = session.sizes.block_size;
-                        if session
+                        #[cfg(feature = "brush-bench")]
+                        let start = brush_bench::now_ns();
+                        let dirty = session
                             .surface
-                            .apply_brush_segment(pt, pt, radius, block_size, None)
-                            .is_some()
-                        {
+                            .apply_brush_segment(pt, pt, radius, block_size, None);
+                        #[cfg(feature = "brush-bench")]
+                        brush_bench::composed(start, dirty);
+                        if dirty.is_some() {
                             session.rebuild_render_image(rotation);
                         }
                         self.active_brush_stroke = Some(ActiveBrushStroke {
@@ -2019,11 +2025,14 @@ impl MosaicShell {
                 .unwrap_or(0);
             match self.doc_sessions.get_mut(&doc_id) {
                 Some(DocLoadState::ReadyImage(session)) => {
-                    if session
+                    #[cfg(feature = "brush-bench")]
+                    let start = brush_bench::now_ns();
+                    let dirty = session
                         .surface
-                        .apply_brush_segment(prev, pt, radius, block_size, None)
-                        .is_some()
-                    {
+                        .apply_brush_segment(prev, pt, radius, block_size, None);
+                    #[cfg(feature = "brush-bench")]
+                    brush_bench::composed(start, dirty);
+                    if dirty.is_some() {
                         session.rebuild_render_image(rotation);
                     }
                 }
@@ -3102,16 +3111,22 @@ impl Render for MosaicShell {
                             });
                         })),
                         on_pointer_down: Some(Rc::new(move |btn, pos, _, _, cx| {
+                            #[cfg(feature = "brush-bench")]
+                            brush_bench::delivered();
                             let _ = sw_down.update(cx, |s, cx| {
                                 s.handle_viewport_pointer_down(btn, pos, cx);
                             });
                         })),
                         on_pointer_move: Some(Rc::new(move |pos, _, _, _, cx| {
+                            #[cfg(feature = "brush-bench")]
+                            brush_bench::delivered();
                             let _ = sw_move.update(cx, |s, cx| {
                                 s.handle_viewport_pointer_move(pos, cx);
                             });
                         })),
                         on_pointer_up: Some(Rc::new(move |btn, pos, window, cx| {
+                            #[cfg(feature = "brush-bench")]
+                            brush_bench::delivered();
                             let _ = sw_up.update(cx, |s, cx| {
                                 s.handle_viewport_pointer_up(btn, pos, window, cx);
                             });
@@ -3291,6 +3306,9 @@ impl Render for MosaicShell {
         .child(status_bar)
     }
 }
+
+#[cfg(feature = "brush-bench")]
+pub(crate) mod brush_bench;
 
 #[cfg(test)]
 mod glyphs;

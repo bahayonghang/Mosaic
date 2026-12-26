@@ -2,6 +2,52 @@
 
 use crate::material::{EffectiveBackdrop, OsCapabilities};
 
+/// Absolute QPC timestamps share the DXGI Desktop Duplication LastPresentTime epoch.
+/// No Instant/wall-clock synchronization or floating point conversion is involved.
+#[cfg(all(windows, feature = "brush-bench"))]
+pub mod brush_metrics {
+    use std::sync::LazyLock;
+    use windows_sys::Win32::System::{
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    fn frequency() -> u64 {
+        static HZ: LazyLock<u64> = LazyLock::new(|| {
+            let mut hz = 0;
+            // SAFETY: the OS writes one signed 64-bit frequency into a valid local.
+            assert_ne!(unsafe { QueryPerformanceFrequency(&mut hz) }, 0);
+            assert!(hz > 0);
+            hz as u64
+        });
+        *HZ
+    }
+
+    pub fn now_ns() -> u64 {
+        let mut ticks = 0;
+        // SAFETY: the counter output points to an initialized i64.
+        assert_ne!(unsafe { QueryPerformanceCounter(&mut ticks) }, 0);
+        (ticks as u128 * 1_000_000_000 / u128::from(frequency())) as u64
+    }
+
+    pub fn clock_error_ns() -> u64 {
+        1_000_000_000u64.div_ceil(frequency())
+    }
+
+    pub fn peak_memory_bytes() -> Option<usize> {
+        let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut stats = PROCESS_MEMORY_COUNTERS {
+            cb,
+            ..Default::default()
+        };
+        // SAFETY: the current-process pseudo handle is valid throughout the call;
+        // stats is a writable PROCESS_MEMORY_COUNTERS of exactly cb bytes.
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut stats, cb) };
+        (ok != 0).then_some(stats.PeakWorkingSetSize)
+    }
+}
+
 /// Queries real OS capabilities (Windows build via `RtlGetVersion`, High Contrast, System
 /// Transparency via `Personalize\EnableTransparency`, and Reduced Motion via `SPI_GETCLIENTAREAANIMATION`).
 ///

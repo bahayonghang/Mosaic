@@ -324,9 +324,14 @@ pub fn build_gpui_render_image_rotated(
     rgba: &[u8],
     rotation_quarter_turns: u8,
 ) -> Option<Arc<RenderImage>> {
+    #[cfg(feature = "brush-bench")]
+    let start = crate::shell::brush_bench::now_ns();
     let rot = rotation_quarter_turns % 4;
     if rot == 0 {
-        return build_gpui_render_image(width, height, rgba);
+        let result = build_gpui_render_image(width, height, rgba);
+        #[cfg(feature = "brush-bench")]
+        crate::shell::brush_bench::prepared(start, result.as_deref());
+        return result;
     }
     let expected_len = (width as usize)
         .checked_mul(height as usize)?
@@ -356,7 +361,10 @@ pub fn build_gpui_render_image_rotated(
         }
     }
 
-    build_gpui_render_image_from_bgra(dw as u32, dh as u32, bgra)
+    let result = build_gpui_render_image_from_bgra(dw as u32, dh as u32, bgra);
+    #[cfg(feature = "brush-bench")]
+    crate::shell::brush_bench::prepared(start, result.as_deref());
+    result
 }
 
 /// Returns `true` when pointer-down should start viewport panning:
@@ -415,6 +423,11 @@ impl ViewportSessionCache {
             ))),
             pan_last_pos: Rc::new(Cell::new(None)),
         }
+    }
+
+    #[cfg(feature = "brush-bench")]
+    pub(crate) fn measured_bounds(&self) -> Bounds<Pixels> {
+        self.bounds.get()
     }
 
     /// Resets any active drag-pan anchor (e.g. when switching documents or opening an overlay).
@@ -537,13 +550,23 @@ pub fn render_viewport(props: ViewportRenderProps<'_>, callbacks: ViewportCallba
                     px(dh as f32 * state_snapshot.zoom),
                 ),
             );
-            let _ = window.paint_image(
+            #[cfg(feature = "brush-bench")]
+            let start = crate::shell::brush_bench::now_ns();
+            let _result = window.paint_image(
                 bounds,
                 image_bounds,
                 Corners::all(px(0.0)),
                 render_image.clone(),
                 0,
                 false,
+            );
+            #[cfg(feature = "brush-bench")]
+            crate::shell::brush_bench::painted(
+                start,
+                bounds,
+                window,
+                render_image,
+                _result.is_ok(),
             );
             // Crisp 1px decorative border around the image edges (zero drop shadow / blur halo).
             let visible_outline = bounds.intersect(&image_bounds);

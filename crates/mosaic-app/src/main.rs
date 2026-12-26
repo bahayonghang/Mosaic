@@ -126,6 +126,15 @@ fn main() {
 
             // Seed OS capability + persisted settings + R1 material state before first frame
             let initial_os = query_os_capabilities(false);
+            #[cfg(feature = "brush-bench")]
+            let benchmark = shell::brush_bench::Config::from_env();
+            #[cfg(feature = "brush-bench")]
+            let initial_settings = if benchmark.is_some() {
+                mosaic_core::settings::AppSettings::default_for_os(initial_os.windows_build)
+            } else {
+                load_settings(initial_os.windows_build)
+            };
+            #[cfg(not(feature = "brush-bench"))]
             let initial_settings = load_settings(initial_os.windows_build);
             cx.set_reduce_motion(initial_os.reduce_motion);
             let initial_resolved = resolve_material(&MaterialInput {
@@ -156,7 +165,12 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| MosaicShell::new(fonts, initial_settings, window, cx))
+                let shell = cx.new(|cx| MosaicShell::new(fonts, initial_settings, window, cx));
+                #[cfg(feature = "brush-bench")]
+                if let Some(config) = benchmark {
+                    shell::brush_bench::launch(config, shell.clone(), window, cx);
+                }
+                shell
             })
             .detach_and_log_err(cx);
 

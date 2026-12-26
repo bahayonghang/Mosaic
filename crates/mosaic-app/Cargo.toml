@@ -10,6 +10,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+brush-bench = ["dep:lopdf", "mosaic-core/brush-bench"]
+
 [dependencies]
 mosaic-core.workspace = true
 mosaic-nsh.workspace = true
@@ -24,6 +27,7 @@ image.workspace = true
 smallvec.workspace = true
 log.workspace = true
 env_logger.workspace = true
+lopdf = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
