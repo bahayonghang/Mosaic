@@ -588,10 +588,10 @@ Opaque fallback — OLED Pure Black (`alpha == 1.0`):
 
 ## Responsive Behavior
 
-- Collapse the `232 px` Settings navigation rail into a compact icon-only strip with tooltips below the narrow-pane threshold (`<= 760 px`).
+- Collapse the `232 px` Settings navigation rail into a named icon strip with tooltips at `<= 760 px` or if enlarged labels would exceed the rail width or height. Allow the rail to scroll independently in unusually short work areas.
 - Wrap setting-card trailing controls onto their own row whenever remaining label width falls below `120 px`.
 - Mosaic uses a fixed `32 px` title strip, `48 px` default toolbar and `32 px` default status bar. These override the generic shell metrics above. Let control rows grow rather than shrink type. Clamp `window_min_size` (`900×600`) against the primary monitor work area (`visible_bounds`).
-- Hide editing commands with zero open documents. At `900 px`, the `240 px` or `420 px` Folder Tree plus a `4 px` splitter leaves `656 px` or `476 px` for the toolbar; the status bar spans the full window. Use full labels, compact labels, named icons with tooltips, then keyboard-accessible overflow. Keep tool choice and export direct. Indent Folder Tree children along a `1 px` guide and reveal shortened names on demand.
+- Hide editing commands with zero open documents. At `900 px`, the `240 px` or `420 px` Folder Tree plus a `4 px` splitter leaves `656 px` or `476 px` for the toolbar; the status bar spans the full window. Use full labels, compact labels, named icons with tooltips, then keyboard-accessible overflow. Keep tool choice and export direct. On smaller work areas, temporarily constrain the tree width before wrapping commands; keep the export pair together. Let the PDF badge wrap separately from navigation rather than crowd zoom. Indent Folder Tree children along a `1 px` guide and reveal shortened names on demand.
 - Provide an always-reachable sidebar collapse/restore toggle in window chrome or shortcut when the **Folder Tree** sidebar is collapsed to `0 px`.
 
 ## Known Gaps
