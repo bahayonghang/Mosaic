@@ -19,7 +19,7 @@ crates/mosaic-core/
     export.rs                direct RGBA Non-Overwriting Export, same-file hard-link guard, atomic collision naming
     pdf.rs                   serialized PDFium singleton, zoom-aware rendering, PdfPageCache, Redacted Page Replacement
     settings.rs              schema_version: 1 JSON persistence (%APPDATA%\Mosaic\settings.json) & export suffix validator
-    overlay.rs               OverlayStack (Settings < About < ConfirmDialog) & overlay_active guard
+    overlay.rs               OverlayStack (Settings < ConfirmDialog) & overlay_active guard
     theme.rs                 single-source Design Atlas style:native-glass (terracotta) tokens & WCAG 2.2 AA contrast tests
     material.rs              Windows R1 Material Tier priority truth table (Mica/MicaAlt/Acrylic/Solid)
     windows_os.rs            Win32/DWM queries, dark mode and window icon assignment

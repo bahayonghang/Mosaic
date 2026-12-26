@@ -119,7 +119,7 @@ impl SidebarHostState {
             && keystroke.key.eq_ignore_ascii_case("b")
     }
 
-    /// Handles `Ctrl+B` when no overlay (`Settings` / `About` / `ConfirmDialog`) is active.
+    /// Handles `Ctrl+B` when no overlay (`Settings` / `ConfirmDialog`) is active.
     #[cfg(test)]
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, overlay_active: bool) -> bool {
         if overlay_active || !Self::is_toggle_shortcut(&event.keystroke) {

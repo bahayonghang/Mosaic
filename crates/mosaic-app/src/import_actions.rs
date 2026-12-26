@@ -97,7 +97,7 @@ pub fn spawn_import_scan(
         .spawn(async move { scan_import_paths(&paths, filter) })
 }
 
-/// Window drag-and-drop gate: returns `false` whenever any overlay (`Settings`, `About`,
+/// Window drag-and-drop gate: returns `false` whenever any overlay (`Settings`,
 /// `ConfirmDialog`) is active in the shared `OverlayStack`.
 pub fn should_accept_drop(overlays: &OverlayStack) -> bool {
     !overlays.should_suppress_file_drops()
@@ -273,9 +273,6 @@ mod tests {
         assert!(!can_accept_external_paths(&sample, &overlays));
         assert_eq!(accept_drop_paths(&sample, &overlays), None);
 
-        overlays.open_about();
-        assert!(!should_accept_drop(&overlays));
-
         overlays.open_confirm(ConfirmDialogKind::ResetWorkspace {
             total_count: 3,
             unexported_count: 1,
@@ -283,8 +280,6 @@ mod tests {
         assert!(!should_accept_drop(&overlays));
 
         // Dismiss one by one until empty; drop remains blocked until last overlay closes.
-        overlays.dismiss_top();
-        assert!(!should_accept_drop(&overlays));
         overlays.dismiss_top();
         assert!(!should_accept_drop(&overlays));
         overlays.dismiss_top();

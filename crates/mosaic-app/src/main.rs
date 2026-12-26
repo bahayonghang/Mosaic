@@ -8,7 +8,6 @@ mod overlay_guard;
 mod page_nav;
 mod pixel_mark;
 mod root_plugin;
-mod settings_popover;
 mod shell;
 mod shortcuts;
 mod sidebar_host;

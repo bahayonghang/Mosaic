@@ -31,7 +31,7 @@ All checks in `just ci` and `just tree-gpui` must pass before committing.
 
 `crates/mosaic-app` enables `gpui-kit`'s `test-support` feature strictly in `[dev-dependencies]` and runs real GPUI layout/focus/input/window-close tests inside `just ci` using `TestAppContext`, `TestSupportExt`, and `TestWindowExt`:
 
-- `overlay_guard.rs`: shortcut & file-drop suppression under Settings/About/ConfirmDialog, single-level layered `Escape`, and keyboard focus restoration to `titlebar-settings-trigger` in both empty and non-empty workspaces.
+- `overlay_guard.rs` and `shell.rs`: test real Settings entry from empty and populated workspaces, suppressed shortcuts and drops, single-level nested `Escape`, session preservation, close and export guards, and reopening via `Enter`/`Space` on the restored launcher.
 - `sidebar_host.rs`: `0px` collapse/restore, `Ctrl+B` shortcut gating under `overlay_active`, and preserved expanded width (`180..=420px`).
 - `shell.rs` and `toolbar.rs`: exercise the production shell at `900×600` and `1280×800` with collapsed, `240px` and `420px` sidebars. Include the `4px` splitter (`656px` and `476px` editor columns at `900px`), full-width status, real PageNav, 14/15/20px text, maximum brush settings, long names, progress and Empty State. Test separate export actions, lockout and keyboard focus across dismiss and reflow. Headless layout is not evidence of native DPI, NSH tooltip placement or caption hit testing.
 - `status_bar.rs` & `viewport.rs`: `tabular-nums` dimension/zoom formatting, cursor-anchored zoom clamping (`5%–800%`), and rotation display sync.

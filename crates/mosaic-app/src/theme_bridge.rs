@@ -152,6 +152,10 @@ pub fn to_nsh_theme(
         ("muted-foreground", tokens.muted),
         ("accent", hover),
         ("accent-foreground", tokens.ink),
+        ("accent-text", tokens.accent_text),
+        ("preview-light", ThemeTokens::opaque_light().window_bg),
+        ("preview-dark", ThemeTokens::opaque_dark().window_bg),
+        ("preview-black", ThemeTokens::opaque_oled().window_bg),
         ("destructive", tokens.danger),
         ("border", border),
         ("input", control_edge),
@@ -213,6 +217,16 @@ mod tests {
             assert_eq!(nsh.foreground.light, to_nsh_hsla(tokens.ink));
             assert_eq!(nsh.background.light, to_nsh_hsla(tokens.canvas_bg));
             assert_eq!(nsh.popover.light, to_nsh_hsla(tokens.flyout_bg));
+            for (role, expected) in [
+                ("preview-light", ThemeTokens::opaque_light().window_bg),
+                ("preview-dark", ThemeTokens::opaque_dark().window_bg),
+                ("preview-black", ThemeTokens::opaque_oled().window_bg),
+                ("accent-text", tokens.accent_text),
+            ] {
+                let color = nsh.color(role).expect("Settings preview color");
+                assert_eq!(color.light, to_nsh_hsla(expected));
+                assert_eq!(color.dark, to_nsh_hsla(expected));
+            }
         }
     }
 

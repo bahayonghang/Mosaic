@@ -17,8 +17,8 @@
 ## Overlay Guard & Centralized Shortcut Routing (`overlay_guard.rs` + `shortcuts.rs`)
 
 - **Overlay-first gating**: Route window-level `KeyDownEvent` through `OverlayInputGuard::handle_key_down` before `shortcuts::route_key_down`.
-  - When `OverlayStack::is_active()` is true, plain `Escape` pops **only the topmost** layer (`ConfirmDialog` → `About` → `Settings`); all other keys return `OverlayKeyHandling::Suppressed`.
-  - Closing `Settings` (via `Escape`, Close, or Save) or standalone `About` to an empty stack restores keyboard focus directly to `titlebar-settings-trigger` (`settings_trigger_focus`).
+  - `Escape` dismisses one nested menu or confirmation before leaving Settings. About is a category, not a dismissal layer. Settings owns keyboard navigation; suppress editor shortcuts and keep the editor and status controls out of focus order.
+  - Returning to the workspace restores `settings_trigger_focus` on `titlebar-settings-trigger`. `Enter` and `Space` must open Appearance again.
   - Window `.can_drop(...)` checks `can_accept_external_paths(dragged, overlays)` so file drops are ignored while any overlay is open.
 - **Shortcut safety (`route_key_down`)**:
   - Suppresses workspace shortcuts whenever `overlay_active` or `is_text_input_focused(window)` (`Input`, `TextInput`, `NumberInput`, `Combobox`, `OtpInput`, `Editor` in `window.context_stack()`).

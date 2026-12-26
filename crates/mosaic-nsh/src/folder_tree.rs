@@ -400,6 +400,36 @@ mod tests {
     }
 
     #[test]
+    fn tree_hint_reveals_full_names_on_keyboard_focus_and_mouse_hover() {
+        use crate::test_support::{assert_hint, control, mount};
+        use nsh_core::{element::Root, platform::InputModality};
+
+        let folder = "待审核的身份证明与营业执照资料";
+        let name = "一份需要打码的证件扫描件（正反面与签章）.png";
+        let root = format!(r"D:\{folder}");
+        let mut ws = Workspace::new();
+        ws.import_batch(vec![
+            ImportDocumentInput::from_path(format!(r"{root}\{name}"), DocumentKind::Image)
+                .with_folder(root, vec![]),
+        ]);
+        let snapshot = serde_json::to_value(FolderTreeSurfaceState::from_workspace(&ws)).unwrap();
+        let folder_label = format!("文件夹 {folder}，包含 1 个文件");
+        for (label, full_name) in [(folder_label.as_str(), folder), (name, name)] {
+            for modality in [InputModality::Keyboard, InputModality::Pointer] {
+                let (mut app, _) = mount(
+                    Root::of::<super::FolderTreeSurface>(),
+                    FOLDER_TREE_ACTION_CHANNEL,
+                    232.0,
+                );
+                app.host_event(FOLDER_TREE_STATE_EVENT, &snapshot);
+                let tree = app.commit().unwrap();
+                let row = control(&tree, label).unwrap();
+                assert_hint(&mut app, row, modality, full_name);
+            }
+        }
+    }
+
+    #[test]
     fn nested_long_names_and_unexported_state_survive_selection_and_restore() {
         let name = "一份需要打码的证件扫描件（正反面与签章）.png";
         let mut ws = Workspace::new();

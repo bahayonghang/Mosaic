@@ -25,8 +25,8 @@
 
 ## Host Shell Chrome, Overlay & Export State
 
-- **Overlays (`OverlayInputGuard` / `OverlayStack`)**: Strictly ordered `Settings < About < ConfirmDialog`. Shared `overlay_active` state gates workspace shortcuts and file drops.
+- **Overlays (`OverlayInputGuard` / `OverlayStack`)**: `Settings < ConfirmDialog`. About belongs to Settings. Shared `overlay_active` state gates workspace shortcuts and file drops.
 - **Sidebar (`SidebarHostState`)**: Stores `expanded_width` (`180.0..=420.0`, default `240.0`) and `collapsed: bool` (`effective_width() == 0.0` when collapsed while preserving `expanded_width`).
 - **Viewport (`ViewportState`)**: Stores `zoom` (`0.05..=8.0`), `pan_x`, `pan_y`, `is_fitted`, viewport extents, source dimensions, and `rotation_quarter_turns`. Auto-fits on document switch and viewport resize while fitted without upscaling past `100%`.
-- **Settings & Material (`AppSettings` + `MaterialInput` + `ResolvedMaterial`)**: Loaded from `%APPDATA%\Mosaic\settings.json` at startup, pushed to `ActiveMaterialGlobal`, GPUI Theme, all 5 NSH `AppView`s, and `SettingsSurfaceState`. Inside `SettingsSurface`, `SettingsDraftState` isolates unsaved export-suffix drafts: "恢复默认" resets only the draft to `"_打码版"`, Close/`Escape` discards the draft, Save/`Enter` validates via `mosaic-core` and persists, while theme/backdrop/reduce-transparency changes apply and persist immediately.
+- **Settings & Material (`AppSettings` + `MaterialInput` + `ResolvedMaterial`)**: Project applied choices to `ActiveMaterialGlobal`, GPUI Theme, every NSH `AppView` and `SettingsSurfaceState`. Keep the requested backdrop when the effective material is forced opaque. Keep export drafts separate from live writes and their retry; see [the write boundary](../backend/database-guidelines.md).
 - **Global Export Lock (`MosaicShell.export_in_progress`)**: Serializes Export Current (`Ctrl+S`), Save As, and sequential Export All; surfaces live progress in `StatusBarProps::export_progress` and mirrors `export_busy: true` into `FolderTreeSurfaceState` so document removal and workspace reset stay disabled during export.

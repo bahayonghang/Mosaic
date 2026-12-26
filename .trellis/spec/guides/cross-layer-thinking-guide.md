@@ -22,20 +22,20 @@ Windows OS / DWM / Filesystem / Bundled pdfium.dll
         AppView::host().send() / host().handle()
                       ▼
    crates/mosaic-nsh (Embedded Pure-Rust NSH Surfaces)
-  narrow ui.rs wrapper -> EmptyState · FolderTree · Settings · About · ConfirmDialog
+  narrow ui.rs wrapper -> EmptyState · FolderTree · Settings · ConfirmDialog
 ```
 
 ---
 
 ## Boundary 1: GPUI Host Shell ↔ Embedded NSH (`HostChannel`)
 
-Every embedded surface (`EmptyStateSurface`, `FolderTreeSurface`, `SettingsSurface`, `AboutSurface`, `ConfirmDialogSurface`) runs inside `nsh_platform_gpui::AppView` via `NshApp::Rust(NshRoot::of::<Surface>())` with QuickJS disabled.
+Every embedded surface (`EmptyStateSurface`, `FolderTreeSurface`, `SettingsSurface`, `ConfirmDialogSurface`) runs inside `nsh_platform_gpui::AppView` via `NshApp::Rust(NshRoot::of::<Surface>())` with QuickJS disabled.
 
 ### Contract Checklist
 
 - [ ] Define channel/event string constants and typed `Serialize`/`Deserialize` payloads in the owning `crates/mosaic-nsh/src/<surface>.rs` module (never inline raw JSON keys in `shell.rs`).
 - [ ] Push authoritative state from Host Shell via `view.read(cx).host().send(EVENT, serde_json::to_value(snapshot))` and consume via `on_host_event(EVENT, ...)` updating an NSH `signal(...)`.
-- [ ] Emit user intent from NSH via `host_post(CHANNEL, payload)` and register `view.read(cx).host().handle(CHANNEL, ...)` in `MosaicShell::new`, forwarding parsed `NshShellEvent` variants across the `mpsc` bridge to `MosaicShell::handle_nsh_event` on the GPUI main task.
+- [ ] Emit user intent from NSH via `host_post(CHANNEL, payload)` and register `view.read(cx).host().handle(CHANNEL, ...)` in the shell constructor. Forward typed `NshShellEvent` variants over the asynchronous channel to `MosaicShell::handle_nsh_event` on the GPUI main task.
 - [ ] Keep NSH components one-time-execution safe: bind all reactive state and `theme().*` lookups inside closures (`move || ...`).
 - [ ] Never call `PointerEvents::None` inside `.style_when(...)` (caught by `style_guard.rs`).
 - [ ] Add a JSON round-trip unit test for every state struct and action enum variant.
@@ -48,7 +48,7 @@ Colour, typography, and Windows **Material Tier** decisions start in `mosaic-cor
 
 1. **`ActiveMaterialGlobal` + `MosaicRootPlugin`** (`root_plugin.rs`): switches root background between `transparent_black()` (Windows 11 translucent tiers) and solid `window_bg` (opaque/OLED/High Contrast/Win10), and applies verified DirectWrite CJK `FontFallbacks` + `tnum`.
 2. **GPUI Kit Global `Theme`** (`theme_bridge::apply_to_gpui_theme`): updates `theme.mode` first so mode reload never overwrites semantic tokens, clears shadows (`theme.shadow = false`), and projects opaque `popover` / `title_bar` / `selection`.
-3. **Every Embedded NSH `AppView`** (`theme_bridge::to_nsh_theme` + `to_nsh_appearance`): syncs appearance, `NshTheme` tokens, and `build_nsh_sans_stack` across all 5 embedded views.
+3. **Every Embedded NSH `AppView`** (`theme_bridge::to_nsh_theme` + `to_nsh_appearance`): syncs appearance, `NshTheme` tokens, and `build_nsh_sans_stack` across all embedded views.
 4. **Win32 DWM Attributes** (`windows_os.rs`): calls `sync_dwm_dark_mode` at all 4 lifecycle moments (before first frame, system appearance callback + deferred post-GPUI re-sync, window activation, settings change), verifies `DWMWA_SYSTEMBACKDROP_TYPE` via `verify_dwm_backdrop` (feeding `runtime_backdrop_error` back into `resolve_material` on failure), and restores default corners (`restore_dwm_default_corners`) after leaving `Acrylic`.
 
 ### Contract Checklist
@@ -85,7 +85,7 @@ Bugs commonly appear when editing, preview, and export disagree on coordinate sp
 Input passes through multiple layers (`Window` → `OverlayInputGuard` → `PageNav` / text inputs → `shortcuts::route_key_down` → `Viewport` / `SidebarHostState`):
 
 - [ ] Gate both keyboard shortcuts and `.can_drop(...)` through the shared `OverlayStack` (`overlay_active`).
-- [ ] Ensure `Escape` dismisses only the topmost layer (`ConfirmDialog` before `About` before `Settings`), and restores focus to `titlebar-settings-trigger` when returning to the base workspace.
+- [ ] Ensure `Escape` dismisses only the topmost menu or confirmation before Settings, and restores focus to `titlebar-settings-trigger` on returning to the workspace.
 - [ ] Ensure `Space` pan activates only when focus is on `root_focus`, `viewport_focus`, or `None` (never inside buttons, sliders, popovers, or inputs), and resets on key release, blur, overlay open, and window deactivation.
 - [ ] Ensure `PageNav` `Escape` cancels drafts without triggering a blur-commit page jump.
 - [ ] Cover every new interaction edge case with a Seam 3 `#[gpui_kit::test]` headless test.

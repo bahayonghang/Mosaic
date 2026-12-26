@@ -15,6 +15,8 @@ Mosaic is an offline local desktop tool with no SQL or embedded database. User p
 - **Forward compatibility**: Preserve unknown top-level JSON keys verbatim across load/save round-trips via `#[serde(flatten)] pub extra: BTreeMap<String, serde_json::Value>`.
 - **Graceful fallback**: Missing, unreadable, non-object, or syntactically invalid JSON falls back to `AppSettings::default_for_os(windows_build)` (`Mica` on Windows 11 `>= 22621`, opaque `Solid` on Windows 10 or non-Windows). An invalid persisted `export_suffix` falls back to `DEFAULT_EXPORT_SUFFIX` without discarding valid sibling fields.
 - **Atomic writes**: `save_settings_to` creates parent directories as needed, serializes pretty-printed JSON with a trailing newline, writes to a same-directory PID-suffixed temp file (`.<file>.tmp.<pid>`), renames into place, and removes the temp file on rename failure.
+- **Write boundary**: `SettingsStore::persist` writes the current applied preferences, including the last successfully saved suffix. Retry takes those same live values, not the failed snapshot. Only `save_suffix` validates, normalizes and commits a new suffix; on error it restores the previous value before returning. A successful live write does not acknowledge a failed suffix save.
+- **Isolation**: use `SettingsStore::at` with a temporary path in tests. For native debug QA set `MOSAIC_QA_CONFIG_DIR` to an absolute private test directory before `just dev`; both load and save resolve `Mosaic/settings.json` under it. Release builds ignore this override.
 
 ## Working Memory & Cache Budgets
 

@@ -1,7 +1,7 @@
 //! Shared layered overlay stack and `overlay_active` input guard (`#3`, `#4`, `#6`, `#7`).
 //!
-//! Governs Settings, About, and modal confirmation dialogs with deterministic z-order
-//! (`ConfirmDialog` always above `About` and `Settings`), single-level `Escape` dismissal,
+//! Governs Settings and modal confirmation dialogs with deterministic z-order
+//! (`ConfirmDialog` always above `Settings`), single-level `Escape` dismissal,
 //! workspace shortcut/file-drop suppression, and focus restoration back to `#2`'s persistent
 //! `32px` title-bar Settings trigger.
 
@@ -25,26 +25,22 @@ pub enum ConfirmDialogKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayLayer {
     Settings,
-    About,
     ConfirmDialog(ConfirmDialogKind),
 }
 
 impl OverlayLayer {
-    /// Deterministic z-order priority: modal confirmation dialogs always sit above Settings/About.
+    /// Deterministic z-order priority: modal confirmation dialogs always sit above Settings.
     const fn priority(&self) -> u8 {
         match self {
             Self::Settings => 0,
-            Self::About => 1,
-            Self::ConfirmDialog(_) => 2,
+            Self::ConfirmDialog(_) => 1,
         }
     }
 
     const fn same_slot(&self, other: &Self) -> bool {
         matches!(
             (self, other),
-            (Self::Settings, Self::Settings)
-                | (Self::About, Self::About)
-                | (Self::ConfirmDialog(_), Self::ConfirmDialog(_))
+            (Self::Settings, Self::Settings) | (Self::ConfirmDialog(_), Self::ConfirmDialog(_))
         )
     }
 }
@@ -99,12 +95,6 @@ impl OverlayStack {
             .any(|layer| matches!(layer, OverlayLayer::Settings))
     }
 
-    pub fn contains_about(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|layer| matches!(layer, OverlayLayer::About))
-    }
-
     pub fn confirm_dialog(&self) -> Option<&ConfirmDialogKind> {
         self.layers.iter().rev().find_map(|layer| match layer {
             OverlayLayer::ConfirmDialog(kind) => Some(kind),
@@ -112,7 +102,7 @@ impl OverlayStack {
         })
     }
 
-    /// Pushes or replaces a layer while preserving strict z-order (`ConfirmDialog` > `About` > `Settings`).
+    /// Pushes or replaces a layer while preserving strict z-order (`ConfirmDialog` > `Settings`).
     pub fn push(&mut self, layer: OverlayLayer) {
         self.layers.retain(|existing| !existing.same_slot(&layer));
         self.layers.push(layer);
@@ -121,10 +111,6 @@ impl OverlayStack {
 
     pub fn open_settings(&mut self) {
         self.push(OverlayLayer::Settings);
-    }
-
-    pub fn open_about(&mut self) {
-        self.push(OverlayLayer::About);
     }
 
     pub fn open_confirm(&mut self, kind: ConfirmDialogKind) {
@@ -142,27 +128,13 @@ impl OverlayStack {
         })
     }
 
-    /// Explicitly closes Settings if present (used by Settings Close/Save button).
+    /// A delayed Back action must not bypass a newer modal confirmation.
     pub fn close_settings(&mut self) -> Option<OverlayDismissOutcome> {
-        let pos = self
-            .layers
-            .iter()
-            .position(|layer| matches!(layer, OverlayLayer::Settings))?;
-        let dismissed = self.layers.remove(pos);
-        let restore_settings_trigger_focus = self.layers.is_empty();
-        Some(OverlayDismissOutcome {
-            dismissed,
-            restore_settings_trigger_focus,
-        })
-    }
-
-    /// Explicitly closes About if present.
-    pub fn close_about(&mut self) -> Option<OverlayLayer> {
-        let pos = self
-            .layers
-            .iter()
-            .position(|layer| matches!(layer, OverlayLayer::About))?;
-        Some(self.layers.remove(pos))
+        if self.top() == Some(&OverlayLayer::Settings) {
+            self.dismiss_top()
+        } else {
+            None
+        }
     }
 
     /// Explicitly closes any open confirmation dialog.
@@ -224,19 +196,19 @@ mod tests {
     }
 
     #[test]
-    fn about_above_settings_dismisses_independently() {
+    fn back_cannot_close_settings_under_a_pending_close_confirmation() {
         let mut stack = OverlayStack::new();
         stack.open_settings();
-        stack.open_about();
-
-        assert_eq!(stack.top(), Some(&OverlayLayer::About));
-        let first = stack.dismiss_top().expect("about popped");
-        assert_eq!(first.dismissed, OverlayLayer::About);
-        assert!(!first.restore_settings_trigger_focus);
-        assert_eq!(stack.top(), Some(&OverlayLayer::Settings));
-
-        let second = stack.dismiss_top().expect("settings popped");
-        assert_eq!(second.dismissed, OverlayLayer::Settings);
-        assert!(second.restore_settings_trigger_focus);
+        stack.open_confirm(ConfirmDialogKind::CloseWindow {
+            unexported_count: 1,
+        });
+        assert_eq!(stack.close_settings(), None);
+        assert!(stack.close_confirm().is_some());
+        assert!(
+            stack
+                .close_settings()
+                .unwrap()
+                .restore_settings_trigger_focus
+        );
     }
 }

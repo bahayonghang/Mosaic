@@ -1,4 +1,4 @@
-//! Embedded NSH Settings surface (`#3` AC2, AC3, AC4).
+//! In-window Settings, including appearance, export naming and About.
 //!
 //! Consumes exclusively `crate::ui::*` narrow wrapper primitives (zero direct `nsh_base` imports,
 //! zero raw colour literals) and communicates with the GPUI Kit Host Shell over `on_host_event`
@@ -6,19 +6,19 @@
 
 use mosaic_core::material::{BackdropPreference, supported_backdrops};
 use mosaic_core::settings::{
-    AppSettings, DEFAULT_EXPORT_SUFFIX, ExportSuffixError, default_backdrop_for_os,
-    format_export_filename_preview, validate_and_normalize_export_suffix,
+    AppSettings, DEFAULT_EXPORT_SUFFIX, ExportSuffixError, format_export_filename_preview,
+    validate_and_normalize_export_suffix,
 };
-use mosaic_core::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, ThemeMode};
+use mosaic_core::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeMode};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ui::{
-    UiButtonSize, UiButtonVariant, UiTextRole, setting_card_remaining_label_width,
-    settings_rail_width, should_collapse_settings_rail, should_wrap_setting_card, ui_action_button,
-    ui_button, ui_danger_text, ui_divider, ui_nav_rail, ui_nav_rail_item, ui_option_button,
-    ui_scroll_canvas, ui_section_header, ui_selectable_text, ui_setting_card, ui_switch, ui_text,
-    ui_text_input,
+    UiButtonSize, UiButtonVariant, UiRailIcon, UiTextRole, settings_rail_width,
+    should_collapse_settings_rail, ui_action_button, ui_button, ui_card, ui_divider,
+    ui_external_link, ui_nav_rail, ui_nav_rail_item, ui_nav_tabs, ui_option_button,
+    ui_option_group, ui_pixel_mark_lg, ui_scroll_canvas, ui_selectable_text, ui_setting_card,
+    ui_settings_back, ui_settings_error, ui_switch, ui_text, ui_text_input,
 };
 
 /// Host-to-NSH event carrying the authoritative settings snapshot.
@@ -27,13 +27,24 @@ pub const SETTINGS_STATE_EVENT: &str = "settings_state";
 /// NSH-to-host channel delivering user settings mutations and close requests.
 pub const SETTINGS_ACTION_CHANNEL: &str = "settings_action";
 
-/// Settings navigation rail section filter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsCategory {
-    #[default]
-    All,
-    Export,
+/// The host opens this constant, never a URL supplied in an action.
+pub const MOSAIC_REPOSITORY_URL: &str = "https://github.com/bahayonghang/Mosaic";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsCategory {
     Appearance,
+    Export,
+    About,
+}
+
+impl SettingsCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Export => "导出",
+            Self::About => "关于",
+        }
+    }
 }
 
 /// Snapshot pushed by the GPUI Host Shell into [`SettingsSurface`].
@@ -46,18 +57,16 @@ pub struct SettingsSurfaceState {
     pub windows_build: Option<u32>,
     #[serde(default)]
     pub material_override_note: Option<String>,
+    pub effective_material: String,
+    pub font_diagnostics: String,
+    pub write_failed: bool,
+    pub suffix_write_failed: bool,
+    pub session_id: u64,
 }
 
 impl Default for SettingsSurfaceState {
     fn default() -> Self {
-        Self {
-            export_suffix: DEFAULT_EXPORT_SUFFIX.to_owned(),
-            theme: ThemeMode::System,
-            backdrop: default_backdrop_for_os(None),
-            reduce_transparency: false,
-            windows_build: None,
-            material_override_note: None,
-        }
+        Self::from_settings(&AppSettings::default_for_os(None), None, None)
     }
 }
 
@@ -75,6 +84,11 @@ impl SettingsSurfaceState {
             reduce_transparency: settings.reduce_transparency,
             windows_build,
             material_override_note,
+            effective_material: "尚未检测".to_owned(),
+            font_diagnostics: "尚未检测".to_owned(),
+            write_failed: false,
+            suffix_write_failed: false,
+            session_id: 0,
         }
     }
 
@@ -92,6 +106,8 @@ pub enum SettingsSurfaceAction {
     SetTheme { theme: ThemeMode },
     SetBackdrop { backdrop: BackdropPreference },
     SetReduceTransparency { enabled: bool },
+    Retry,
+    OpenRepository,
     Close,
 }
 
@@ -101,6 +117,7 @@ pub enum SettingsSurfaceAction {
 pub struct SettingsDraftState {
     committed: SettingsSurfaceState,
     draft_suffix: String,
+    save_requested: bool,
 }
 
 impl SettingsDraftState {
@@ -109,12 +126,21 @@ impl SettingsDraftState {
         Self {
             committed: state,
             draft_suffix,
+            save_requested: false,
         }
     }
 
-    /// Synchronizes a new host snapshot, resetting the draft suffix to match committed settings.
+    /// Only the host can confirm a save. A refresh must not discard newer typing.
     pub fn apply_host_state(&mut self, state: SettingsSurfaceState) {
-        self.draft_suffix = state.export_suffix.clone();
+        if self.committed.session_id != state.session_id
+            || self.draft_suffix == self.committed.export_suffix
+            || (self.save_requested
+                && !state.suffix_write_failed
+                && self.draft_suffix.trim() == state.export_suffix)
+        {
+            self.draft_suffix.clone_from(&state.export_suffix);
+            self.save_requested = false;
+        }
         self.committed = state;
     }
 
@@ -128,6 +154,7 @@ impl SettingsDraftState {
 
     pub fn set_draft_suffix(&mut self, raw: String) {
         self.draft_suffix = raw;
+        self.save_requested = false;
     }
 
     /// Live filename preview (`证书.jpg → 证书<suffix>.jpg`) computed via core formatter.
@@ -147,15 +174,14 @@ impl SettingsDraftState {
 
     /// Restores the draft field to `"_打码版"` WITHOUT persisting (`#3` AC3).
     pub fn reset_suffix_to_default(&mut self) {
-        self.draft_suffix = DEFAULT_EXPORT_SUFFIX.to_owned();
+        self.set_draft_suffix(DEFAULT_EXPORT_SUFFIX.to_owned());
     }
 
-    /// Validates, trims, commits, and returns `SaveExportSuffix`; returns `None` on error,
+    /// Requests a save without committing locally; returns `None` on error,
     /// blocking both Save button presses and `Enter` submission.
     pub fn try_save_suffix(&mut self) -> Option<SettingsSurfaceAction> {
         let normalized = validate_and_normalize_export_suffix(&self.draft_suffix).ok()?;
-        self.committed.export_suffix = normalized.clone();
-        self.draft_suffix = normalized.clone();
+        self.save_requested = true;
         Some(SettingsSurfaceAction::SaveExportSuffix {
             export_suffix: normalized,
         })
@@ -163,7 +189,7 @@ impl SettingsDraftState {
 
     /// Discards any unsaved draft suffix edits and emits `Close` (for Close button or `Escape`).
     pub fn discard_and_close(&mut self) -> SettingsSurfaceAction {
-        self.draft_suffix = self.committed.export_suffix.clone();
+        self.set_draft_suffix(self.committed.export_suffix.clone());
         SettingsSurfaceAction::Close
     }
 
@@ -216,22 +242,71 @@ const fn backdrop_label(pref: BackdropPreference) -> &'static str {
     }
 }
 
-const fn backdrop_key(pref: BackdropPreference) -> &'static str {
-    match pref {
-        BackdropPreference::Mica => "mica",
-        BackdropPreference::MicaAlt => "mica_alt",
-        BackdropPreference::Acrylic => "acrylic",
-        BackdropPreference::Solid => "solid",
-    }
-}
-
-/// Estimates usable inner card width inside the scrolling detail column (`<= 980px`) so setting
-/// cards wrap trailing controls onto their own row whenever remaining label width `< 120px`.
-fn detail_card_content_width(viewport_width: f32) -> f32 {
-    let rail = settings_rail_width(viewport_width);
-    let column = (viewport_width - rail).min(980.0);
-    // Subtract outer horizontal padding (`2 * SPACE_XL`) and inner card horizontal padding (`2 * SPACE_LG`).
-    (column - (SPACE_XL * 2.0) - (SPACE_LG * 2.0)).max(0.0)
+fn about_section(draft: Signal<SettingsDraftState>) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SPACE_MD))
+        .child(
+            ui_card()
+                .w_full()
+                .p(px(SPACE_LG))
+                .gap(px(SPACE_MD))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SPACE_LG))
+                        .child(ui_pixel_mark_lg())
+                        .child(
+                            view()
+                                .flex_1()
+                                .flex_col()
+                                .gap(px(SPACE_XS))
+                                .child(ui_selectable_text("Mosaic", UiTextRole::Title))
+                                .child(ui_selectable_text(
+                                    concat!("版本 v", env!("CARGO_PKG_VERSION")),
+                                    UiTextRole::Meta,
+                                )),
+                        ),
+                )
+                .child(ui_selectable_text(
+                    "用于快速给图片和 PDF 打马赛克的 Windows 桌面工具。所有打码结果均导出到新文件，绝不覆盖原文件。",
+                    UiTextRole::Body,
+                ).w_full())
+                .child(ui_selectable_text(
+                    "支持格式：JPG、JPEG、PNG、WebP、BMP、PDF",
+                    UiTextRole::Meta,
+                ).w_full())
+                .child(ui_divider())
+                .child(view().flex_row().child(ui_external_link(
+                    "在浏览器中打开 Mosaic 项目",
+                    Some(MOSAIC_REPOSITORY_URL.into()),
+                    |_| post_settings_action(&SettingsSurfaceAction::OpenRepository),
+                ))),
+        )
+        .child(
+            ui_card()
+                .w_full()
+                .p(px(SPACE_LG))
+                .gap(px(SPACE_SM))
+                .child(ui_text("系统信息", UiTextRole::Title))
+                .child(ui_selectable_text(
+                    move || draft.with(|state| {
+                        state.committed().windows_build.map_or_else(
+                            || SharedString::from("Windows 版本号：未知"),
+                            |build| SharedString::from(format!("Windows 版本号：{build}")),
+                        )
+                    }),
+                    UiTextRole::Body,
+                ).tabular_nums())
+                .child(ui_selectable_text(
+                    move || draft.with(|state| {
+                        SharedString::from(state.committed().font_diagnostics.clone())
+                    }),
+                    UiTextRole::Body,
+                ).w_full()),
+        )
 }
 
 /// Pure-Rust Embedded NSH Settings surface rendered inside Mosaic's Host Shell.
@@ -240,11 +315,20 @@ pub fn SettingsSurface() -> impl IntoElement {
     let draft = signal(SettingsDraftState::from_surface_state(
         SettingsSurfaceState::default(),
     ));
-    let category = signal(SettingsCategory::All);
+    let category = signal(SettingsCategory::Appearance);
+    let appearance_tab = element_ref();
+    let scroller = element_ref();
 
     on_host_event(SETTINGS_STATE_EVENT, move |payload| {
         if let Ok(incoming) = serde_json::from_value::<SettingsSurfaceState>(payload.clone()) {
+            let opened =
+                draft.with_untracked(|state| state.committed().session_id != incoming.session_id);
             draft.update(|state| state.apply_host_state(incoming));
+            if opened {
+                category.set(SettingsCategory::Appearance);
+                scroller.scroll_to_offset(px(0.0), false);
+                appearance_tab.focus();
+            }
         }
     });
 
@@ -256,29 +340,16 @@ pub fn SettingsSurface() -> impl IntoElement {
         post_settings_action(&action);
     };
 
-    on_key("escape", move |_| close_and_discard());
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| close_and_discard(),
+    );
 
-    let rail_collapsed = move || should_collapse_settings_rail(window().width.0);
     let rail_width = move || px(settings_rail_width(window().width.0));
-
-    let wrap_export_card = move || {
-        let content_w = detail_card_content_width(window().width.0);
-        should_wrap_setting_card(setting_card_remaining_label_width(
-            content_w, 320.0, SPACE_LG,
-        ))
-    };
-    let wrap_picker_card = move || {
-        let content_w = detail_card_content_width(window().width.0);
-        should_wrap_setting_card(setting_card_remaining_label_width(
-            content_w, 300.0, SPACE_LG,
-        ))
-    };
-    let wrap_switch_card = move || {
-        let content_w = detail_card_content_width(window().width.0);
-        should_wrap_setting_card(setting_card_remaining_label_width(
-            content_w, 48.0, SPACE_LG,
-        ))
-    };
 
     let save_suffix = move || {
         let mut emitted = None;
@@ -291,6 +362,7 @@ pub fn SettingsSurface() -> impl IntoElement {
     };
 
     let build_export_section = move || {
+        let invalid = computed(move || draft.with(SettingsDraftState::validation_error));
         let export_control = view()
             .flex_col()
             .gap(px(SPACE_SM))
@@ -298,42 +370,41 @@ pub fn SettingsSurface() -> impl IntoElement {
             .max_w_full()
             .child(
                 ui_text_input(
-                    move || draft.get().draft_suffix().to_owned(),
+                    move || draft.with(|state| state.draft_suffix().to_owned()),
                     DEFAULT_EXPORT_SUFFIX.to_owned(),
-                    move || draft.get().validation_error().is_some(),
-                    move |text: &str| {
-                        let next = text.to_owned();
-                        draft.update(|state| state.set_draft_suffix(next));
-                    },
+                    move || invalid.get().is_some(),
+                    move |text: &str| draft.update(|state| state.set_draft_suffix(text.to_owned())),
                     move |_submitted: &str| save_suffix(),
                 )
                 .w_full()
-                .label(SharedString::from("导出文件名后缀"))
-                .on_key_press(move |key: &str| {
-                    if key == "Escape" {
-                        close_and_discard();
-                    }
-                }),
+                .label(SharedString::from("导出文件名后缀")),
             )
-            .child(ui_selectable_text(
-                move || SharedString::from(draft.get().preview_filename()),
-                UiTextRole::Meta,
-            ))
+            .child(
+                ui_selectable_text(
+                    move || SharedString::from(draft.with(SettingsDraftState::preview_filename)),
+                    UiTextRole::Meta,
+                )
+                .w_full(),
+            )
             .child(when(
-                move || draft.get().validation_error().is_some(),
+                move || invalid.get().is_some(),
                 move || {
-                    ui_danger_text(move || {
-                        draft
+                    ui_settings_error(move || {
+                        invalid
                             .get()
-                            .validation_error()
                             .map(|err| SharedString::from(err.message_zh()))
                             .unwrap_or_default()
                     })
                 },
             ))
+            .child(when(
+                move || draft.with(|state| state.committed().suffix_write_failed),
+                || ui_settings_error("未能保存后缀。请再次选择“保存”。"),
+            ))
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_end()
                     .gap(px(SPACE_SM))
@@ -349,28 +420,22 @@ pub fn SettingsSurface() -> impl IntoElement {
                         "保存",
                         UiButtonVariant::Primary,
                         UiButtonSize::Sm,
-                        move || !draft.get().can_save(),
+                        move || invalid.get().is_some(),
                         save_suffix,
                     )),
             );
 
-        view()
-            .w_full()
-            .flex_col()
-            .gap(px(SPACE_MD))
-            .child(ui_section_header("导出设置"))
-            .child(ui_setting_card(
-                "导出文件名后缀",
-                Some(SharedString::from(
-                    "导出时，新文件名在原文件名后加上后缀，绝不覆盖原文件。",
-                )),
-                wrap_export_card,
-                export_control,
-            ))
+        ui_setting_card(
+            "导出文件名后缀",
+            Some(SharedString::from(
+                "后缀加在文件名末尾，导出时不会覆盖原文件。",
+            )),
+            export_control,
+        )
     };
 
     let build_appearance_section = move || {
-        let mut theme_row = view().flex_row().flex_wrap().gap(px(SPACE_SM));
+        let mut theme_row = view().flex_row().flex_wrap().max_w_full().gap(px(SPACE_SM));
         for mode in [
             ThemeMode::System,
             ThemeMode::Light,
@@ -379,7 +444,8 @@ pub fn SettingsSurface() -> impl IntoElement {
         ] {
             theme_row = theme_row.child(ui_option_button(
                 theme_mode_label(mode),
-                move || draft.get().committed().theme == mode,
+                Some(mode),
+                move || draft.with(|state| state.committed().theme == mode),
                 move || {
                     let mut action = SettingsSurfaceAction::SetTheme { theme: mode };
                     draft.update(|state| {
@@ -390,50 +456,73 @@ pub fn SettingsSurface() -> impl IntoElement {
             ));
         }
 
+        let available =
+            computed(move || draft.with(|state| state.committed().available_backdrops()));
+        // Rebuild the complete radio group only when capabilities change.
+        // Reusing the initial Solid item in a longer group leaves a second Tab stop.
+        let backdrops = dynamic(move || {
+            let mut options = view().flex_row().flex_wrap().gap(px(SPACE_SM));
+            for &pref in available.get() {
+                options = options.child(ui_option_button(
+                    backdrop_label(pref),
+                    None,
+                    move || draft.with(|state| state.committed().backdrop == pref),
+                    move || {
+                        let mut emitted = None;
+                        draft.update(|state| emitted = state.select_backdrop(pref));
+                        if let Some(action) = emitted {
+                            post_settings_action(&action);
+                        }
+                    },
+                ));
+            }
+            ui_option_group("窗口材质", options)
+        });
         let backdrop_control = view()
             .flex_col()
+            .max_w_full()
             .gap(px(SPACE_SM))
-            .child(view().flex_row().flex_wrap().gap(px(SPACE_SM)).child(each(
-                move || draft.get().committed().available_backdrops().to_vec(),
-                |pref| backdrop_key(*pref),
-                move |pref_sig, _| {
-                    let pref = pref_sig.get_untracked();
-                    ui_option_button(
-                        backdrop_label(pref),
-                        move || draft.get().committed().backdrop == pref,
-                        move || {
-                            let mut emitted = None;
-                            draft.update(|state| {
-                                emitted = state.select_backdrop(pref);
-                            });
-                            if let Some(action) = emitted {
-                                post_settings_action(&action);
-                            }
-                        },
-                    )
-                },
-            )))
+            .child(backdrops)
+            .child(
+                ui_text(
+                    move || {
+                        draft.with(|state| {
+                            let state = state.committed();
+                            SharedString::from(format!(
+                                "当前生效：{}　首选：{}",
+                                state.effective_material,
+                                backdrop_label(state.backdrop),
+                            ))
+                        })
+                    },
+                    UiTextRole::Meta,
+                )
+                .w_full(),
+            )
             .child(when(
-                move || draft.get().committed().material_override_note.is_some(),
+                move || draft.with(|state| state.committed().material_override_note.is_some()),
                 move || {
                     ui_text(
                         move || {
-                            draft
-                                .get()
-                                .committed()
-                                .material_override_note
-                                .clone()
-                                .map(SharedString::from)
-                                .unwrap_or_default()
+                            draft.with(|state| {
+                                SharedString::from(
+                                    state
+                                        .committed()
+                                        .material_override_note
+                                        .clone()
+                                        .unwrap_or_default(),
+                                )
+                            })
                         },
                         UiTextRole::Meta,
                     )
+                    .w_full()
                 },
             ));
 
         let reduce_transparency_control = ui_switch(
             "减弱透明效果",
-            move || draft.get().committed().reduce_transparency,
+            move || draft.with(|state| state.committed().reduce_transparency),
             false,
             move |enabled: &bool| {
                 let enabled = *enabled;
@@ -449,94 +538,104 @@ pub fn SettingsSurface() -> impl IntoElement {
             .w_full()
             .flex_col()
             .gap(px(SPACE_MD))
-            .child(ui_section_header("外观与材质"))
             .child(ui_setting_card(
-                "外观模式",
-                Some(SharedString::from(
-                    "选择浅色、深色、OLED 纯黑或自动跟随 Windows 系统外观，立即生效。",
-                )),
-                wrap_picker_card,
-                theme_row,
+                "主题",
+                Some(SharedString::from("更改后立即生效。")),
+                ui_option_group("主题", theme_row),
             ))
             .child(ui_setting_card(
                 "窗口材质",
-                Some(SharedString::from(
-                    "仅展示当前 Windows 版本原生支持的材质选项，切换立即生效。",
-                )),
-                wrap_picker_card,
-                backdrop_control,
+                Some(SharedString::from("可选材质取决于 Windows 版本。")),
+                backdrop_control.w(px(320.0)),
             ))
             .child(ui_setting_card(
                 "减弱透明效果",
-                Some(SharedString::from(
-                    "强制所有窗口表面使用不透明纯色背景并关闭透明材质。",
-                )),
-                wrap_switch_card,
+                Some(SharedString::from("暂时改用纯色背景，保留首选材质。")),
                 reduce_transparency_control,
             ))
     };
 
-    let rail = ui_nav_rail(rail_width)
-        .child(ui_nav_rail_item(
-            "全部设置",
-            "≡",
-            move || category.get() == SettingsCategory::All,
-            rail_collapsed,
-            move || category.set(SettingsCategory::All),
-        ))
-        .child(ui_nav_rail_item(
-            "导出设置",
-            "↓",
-            move || category.get() == SettingsCategory::Export,
-            rail_collapsed,
-            move || category.set(SettingsCategory::Export),
-        ))
-        .child(ui_nav_rail_item(
-            "外观与材质",
-            "◐",
-            move || category.get() == SettingsCategory::Appearance,
-            rail_collapsed,
-            move || category.set(SettingsCategory::Appearance),
+    let mut entries = view().w_full().flex_col().gap(px(SPACE_XS));
+    for (tab, icon, target) in [
+        (
+            SettingsCategory::Appearance,
+            UiRailIcon::Appearance,
+            appearance_tab,
+        ),
+        (SettingsCategory::Export, UiRailIcon::Export, element_ref()),
+        (SettingsCategory::About, UiRailIcon::About, element_ref()),
+    ] {
+        entries = entries.child(ui_nav_rail_item(
+            tab.label(),
+            icon,
+            move || category.get() == tab,
+            target,
+            move || {
+                category.set(tab);
+                scroller.scroll_to_offset(px(0.0), false);
+            },
         ));
-
-    let show_export = move || {
-        matches!(
-            category.get(),
-            SettingsCategory::All | SettingsCategory::Export
-        )
-    };
-    let show_appearance = move || {
-        matches!(
-            category.get(),
-            SettingsCategory::All | SettingsCategory::Appearance
-        )
-    };
-
-    let detail = ui_scroll_canvas().child(
-        view()
-            .w_full()
-            .max_w(px(980.0))
-            .flex_col()
-            .gap(px(SPACE_LG))
-            .p(px(SPACE_XL))
-            .child(
+    }
+    let rail = ui_nav_rail(rail_width)
+        .child(ui_settings_back(close_and_discard))
+        .child(ui_divider())
+        .child(when(
+            move || !should_collapse_settings_rail(window().width.0),
+            || {
                 view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(ui_text("设置", UiTextRole::Display))
-                    .child(ui_button(
-                        "关闭",
-                        UiButtonVariant::Secondary,
-                        UiButtonSize::Md,
-                        close_and_discard,
-                    )),
-            )
-            .child(ui_divider())
-            .child(when(show_export, build_export_section))
-            .child(when(show_appearance, build_appearance_section)),
-    );
+                    .p(px(SPACE_MD))
+                    .child(ui_text("设置", UiTextRole::Title))
+            },
+        ))
+        .child(ui_nav_tabs(entries));
+
+    let detail = ui_scroll_canvas()
+        .element_ref(&scroller)
+        .min_w(px(0.0))
+        .child(
+            view()
+                .w_full()
+                .max_w(px(980.0))
+                .flex_col()
+                .gap(px(SPACE_LG))
+                .p(px(SPACE_XL))
+                .child(ui_text(
+                    move || SharedString::from(category.get().label()),
+                    UiTextRole::Display,
+                ))
+                .child(when(
+                    move || draft.with(|state| state.committed().write_failed),
+                    || {
+                        ui_card()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
+                            .p(px(SPACE_LG))
+                            .child(ui_settings_error("更改已生效，但未能保存到本机。"))
+                            .child(ui_button(
+                                "重试",
+                                UiButtonVariant::Secondary,
+                                UiButtonSize::Md,
+                                || post_settings_action(&SettingsSurfaceAction::Retry),
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || category.get() == SettingsCategory::Appearance,
+                    build_appearance_section,
+                ))
+                .child(when(
+                    move || category.get() == SettingsCategory::Export,
+                    build_export_section,
+                ))
+                .child(when(
+                    move || category.get() == SettingsCategory::About,
+                    move || about_section(draft),
+                )),
+        );
 
     view()
         .flex_1()
@@ -553,7 +652,384 @@ mod tests {
     use mosaic_core::settings::{AppSettings, DEFAULT_EXPORT_SUFFIX, ExportSuffixError};
     use mosaic_core::theme::ThemeMode;
 
-    use super::{SettingsDraftState, SettingsSurfaceAction, SettingsSurfaceState};
+    use crate::test_support::{assert_hint, control, mount, text_contains};
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId,
+        element::Root, host_channel::HostRequest,
+    };
+
+    use super::{
+        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsDraftState, SettingsSurface,
+        SettingsSurfaceAction, SettingsSurfaceState,
+    };
+
+    fn mounted(width: f32) -> (Core<ApproxTextEngine>, MountBatch) {
+        mount(
+            Root::of::<SettingsSurface>(),
+            SETTINGS_ACTION_CHANNEL,
+            width,
+        )
+    }
+
+    fn press(app: &mut Core<ApproxTextEngine>, id: NodeId) {
+        assert!(app.component_event(id, EventKind::Press, &EventPayload::None));
+    }
+
+    fn posts(app: &mut Core<ApproxTextEngine>) -> Vec<SettingsSurfaceAction> {
+        app.commit();
+        let mut requests = Vec::new();
+        app.take_host_requests(&mut requests);
+        requests
+            .into_iter()
+            .map(|request| {
+                let HostRequest::Post { name, args } = request else {
+                    panic!("expected post")
+                };
+                assert_eq!(name, SETTINGS_ACTION_CHANNEL);
+                serde_json::from_value(args).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settings_opens_on_appearance_and_about_posts_only_the_repository_intent() {
+        let (mut app, page) = mounted(900.0);
+        let appearance = control(&page, "外观").expect("appearance tab");
+        assert!(control(&page, "跟随系统").is_some());
+        assert!(control(&page, "导出文件名后缀").is_none());
+
+        let mut snapshot = win11_state();
+        snapshot.session_id = 1;
+        snapshot.font_diagnostics = "示例字体".to_owned();
+        app.host_event(
+            SETTINGS_STATE_EVENT,
+            &serde_json::to_value(snapshot).unwrap(),
+        );
+        let opened = app.commit().unwrap();
+        assert!(opened.items.iter().any(|item| matches!(item,
+            MountItem::Command { id, command: Command::Focus } if *id == appearance)));
+
+        press(&mut app, control(&page, "关于").unwrap());
+        let about = app.commit().unwrap();
+        for text in [
+            env!("CARGO_PKG_VERSION"),
+            "图片",
+            "PDF",
+            "新文件",
+            "绝不覆盖原文件",
+            "示例字体",
+            "22621",
+        ] {
+            assert!(text_contains(&about, text), "missing {text}");
+        }
+        press(
+            &mut app,
+            control(&about, "在浏览器中打开 Mosaic 项目").unwrap(),
+        );
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::OpenRepository]);
+        press(&mut app, control(&page, "返回工作台").unwrap());
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+    }
+
+    #[test]
+    fn appearance_shows_supported_choices_override_and_retries_live_failure() {
+        let (mut app, page) = mounted(900.0);
+        for label in ["跟随系统", "浅色", "深色", "OLED 纯黑", "纯色"] {
+            let id = control(&page, label).expect(label);
+            assert!(page.items.iter().any(|item| matches!(item,
+                MountItem::ViewProps { id: target, props }
+                if *target == id && props.accessibility.role == nsh_core::AccessibilityRole::Radio)));
+        }
+        assert!(control(&page, "Mica").is_none());
+        press(&mut app, control(&page, "OLED 纯黑").unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetTheme {
+                theme: ThemeMode::Black
+            }]
+        );
+
+        let mut state = win11_state();
+        state.theme = ThemeMode::Black;
+        state.effective_material = "纯色".to_owned();
+        state.material_override_note = Some("OLED 纯黑已停用透明效果".to_owned());
+        state.write_failed = true;
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+        let updated = app.commit().unwrap();
+        assert!(text_contains(&updated, "当前生效：纯色"));
+        assert!(text_contains(&updated, "OLED 纯黑已停用透明效果"));
+        assert!(updated.items.iter().any(|item| matches!(item,
+            MountItem::ViewProps { props, .. } if props.accessibility.role == nsh_core::AccessibilityRole::Alert)));
+        press(&mut app, control(&updated, "Mica Alt").unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetBackdrop {
+                backdrop: BackdropPreference::MicaAlt
+            }]
+        );
+        press(&mut app, control(&updated, "重试").unwrap());
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Retry]);
+    }
+
+    fn key(app: &mut Core<ApproxTextEngine>, batch: &MountBatch, stroke: &str) {
+        key_while(app, batch, stroke, false);
+    }
+
+    fn key_while(
+        app: &mut Core<ApproxTextEngine>,
+        batch: &MountBatch,
+        stroke: &str,
+        editing: bool,
+    ) {
+        use nsh_core::{
+            PayloadValue, ROOT_ID,
+            keymap::{KeyMatch, Keystroke},
+        };
+        let map = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Keymap(map) => Some(map),
+                _ => None,
+            })
+            .expect("keyboard bindings");
+        let stroke = Keystroke::parse_with(stroke, false).unwrap();
+        let KeyMatch::Fire(binding) = map.find_at(ROOT_ID, stroke, editing, !editing, false) else {
+            panic!("key {stroke:?} was not bound");
+        };
+        assert!(app.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding.into())),
+        ));
+    }
+
+    #[test]
+    fn escape_while_editing_consumes_the_key_without_saving_the_draft() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "导出").unwrap());
+        let export = app.commit().unwrap();
+        let input = control(&export, "导出文件名后缀").unwrap();
+        app.component_event(input, EventKind::Focus, &EventPayload::None);
+        let edit = EventPayload::Text {
+            text: "_draft".into(),
+            count: 1,
+        };
+        assert!(app.component_event(input, EventKind::ChangeText, &edit));
+        assert!(text_contains(&app.commit().unwrap(), "证书_draft.jpg"));
+        key_while(&mut app, &page, "escape", true);
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+    }
+
+    #[test]
+    fn arrow_to_export_edit_and_retry_suffix_without_losing_draft_to_a_refresh() {
+        let (mut app, page) = mounted(760.0);
+        let appearance = control(&page, "外观").unwrap();
+        assert!(app.component_event(appearance, EventKind::Focus, &EventPayload::None));
+        let focused = app.commit().unwrap();
+        key(&mut app, &focused, "down");
+        let export = app.commit().unwrap();
+        let input = control(&export, "导出文件名后缀").expect("export tab activated by Down");
+        let edit = EventPayload::Text {
+            text: "  _副本  ".into(),
+            count: 1,
+        };
+        assert!(app.component_event(input, EventKind::ChangeText, &edit));
+        assert!(text_contains(&app.commit().unwrap(), "证书_副本.jpg"));
+        assert!(app.component_event(input, EventKind::SubmitEditing, &edit));
+        let save = SettingsSurfaceAction::SaveExportSuffix {
+            export_suffix: "_副本".into(),
+        };
+        assert_eq!(posts(&mut app).as_slice(), std::slice::from_ref(&save));
+
+        let mut state = win11_state();
+        state.suffix_write_failed = true;
+        app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+        let failed = app.commit().expect("save failure rendered");
+        assert!(text_contains(&failed, "未能保存后缀"));
+        press(&mut app, appearance);
+        app.commit();
+        press(&mut app, control(&page, "导出").unwrap());
+        let back = app.commit().unwrap();
+        assert!(text_contains(&back, "证书_副本.jpg"));
+        press(&mut app, control(&back, "保存").unwrap());
+        assert_eq!(posts(&mut app), [save]);
+        key(&mut app, &focused, "escape");
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::Close]);
+    }
+
+    #[test]
+    fn reopened_session_replaces_the_focused_export_tab_with_appearance() {
+        let (mut app, page) = mounted(900.0);
+        let appearance = control(&page, "外观").unwrap();
+        let export = control(&page, "导出").unwrap();
+        press(&mut app, export);
+        app.commit();
+        assert!(app.component_event(export, EventKind::Focus, &EventPayload::None));
+        app.commit();
+        let mut snapshot = win11_state();
+        snapshot.session_id = 2;
+        app.host_event(
+            SETTINGS_STATE_EVENT,
+            &serde_json::to_value(snapshot).unwrap(),
+        );
+        let reopened = app.commit().unwrap();
+        assert!(text_contains(&reopened, "跟随系统"));
+        assert!(
+            reopened.items.iter().any(|item| matches!(item,
+                MountItem::ViewProps { id, props } if *id == appearance && props.focus_stop(true)
+            )),
+            "focus must target an enabled tab stop even after Escape on another category"
+        );
+    }
+
+    #[test]
+    fn compact_rail_names_the_back_button_on_hover() {
+        let (mut app, page) = mounted(760.0);
+        let back = control(&page, "返回工作台").unwrap();
+        assert_hint(
+            &mut app,
+            back,
+            nsh_core::platform::InputModality::Pointer,
+            "返回工作台",
+        );
+    }
+
+    #[test]
+    fn compact_rail_explains_keyboard_focus_and_pointer_selection_moves_it() {
+        use nsh_core::platform::InputModality;
+        let (mut app, page) = mounted(740.0);
+        let export = control(&page, "导出").unwrap();
+        app.set_input_modality(InputModality::Pointer);
+        press(&mut app, export);
+        let selected = app.commit().unwrap();
+        assert!(
+            selected.items.iter().any(|item| matches!(item,
+                MountItem::Command { id, command: Command::Focus } if *id == export
+            )),
+            "clicking a previously inactive tab leaves it ready for the next arrow"
+        );
+        let focused = assert_hint(&mut app, export, InputModality::Keyboard, "导出");
+        key(&mut app, &focused, "up");
+        assert!(text_contains(&app.commit().unwrap(), "跟随系统"));
+    }
+
+    #[test]
+    fn tab_leaves_material_group_after_an_arrow_changes_the_preference() {
+        let (mut app, page) = mounted(900.0);
+        let mut stops = std::collections::BTreeMap::new();
+        let mut observe = |batch: &MountBatch| {
+            for item in &batch.items {
+                match item {
+                    MountItem::ViewProps { id, props }
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Radio =>
+                    {
+                        stops.insert(
+                            *id,
+                            (
+                                props.accessibility.label.clone().unwrap(),
+                                props.focus_stop(true),
+                            ),
+                        );
+                    }
+                    MountItem::Delete { id } => {
+                        stops.remove(id);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        observe(&page);
+        app.host_event(
+            SETTINGS_STATE_EVENT,
+            &serde_json::to_value(win11_state()).unwrap(),
+        );
+        let loaded = app.commit().unwrap();
+        observe(&loaded);
+        let mica = control(&loaded, "Mica").unwrap();
+        assert!(app.component_event(mica, EventKind::Focus, &EventPayload::None));
+        let focused = app.commit().unwrap();
+        observe(&focused);
+        key(&mut app, &focused, "right");
+        observe(&app.commit().unwrap());
+        assert_eq!(
+            posts(&mut app),
+            [SettingsSurfaceAction::SetBackdrop {
+                backdrop: BackdropPreference::MicaAlt
+            }]
+        );
+        let mut tabs = stops
+            .values()
+            .filter(|(_, stop)| *stop)
+            .map(|(label, _)| label.as_ref())
+            .collect::<Vec<_>>();
+        tabs.sort_unstable();
+        assert_eq!(tabs, ["Mica Alt", "跟随系统"]);
+    }
+
+    fn label_bounds(
+        app: &Core<ApproxTextEngine>,
+        batch: &MountBatch,
+        label: &str,
+    ) -> nsh_core::Measurement {
+        let id = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {label}"));
+        app.measure(id).unwrap()
+    }
+
+    #[test]
+    fn responsive_rail_and_measured_control_wrap_keep_themes_inside_details() {
+        for (width, rail, wraps) in [
+            (480.0, 54.0, true),
+            (760.0, 54.0, false),
+            (761.0, 232.0, true),
+            (873.0, 232.0, true),
+            (874.0, 232.0, false),
+            (900.0, 232.0, false),
+            (1280.0, 232.0, false),
+        ] {
+            let (app, page) = mounted(width);
+            let label = label_bounds(&app, &page, "主题");
+            let first = app.measure(control(&page, "跟随系统").unwrap()).unwrap();
+            let last = app.measure(control(&page, "OLED 纯黑").unwrap()).unwrap();
+            let toggle = app
+                .measure(control(&page, "减弱透明效果").unwrap())
+                .unwrap();
+            assert_eq!(label.page.x.0, rail + 41.0, "width {width}: {label:?}");
+            assert_eq!(
+                first.page.y.0 > label.page.y.0 + label.frame.size.height.0,
+                wraps,
+                "width {width}: {label:?}, {first:?}"
+            );
+            assert!(
+                first.page.x.0 >= label.page.x.0
+                    && last.page.x.0 + last.frame.size.width.0
+                        <= rail + (width - rail).min(980.0) - 40.0,
+                "width {width}: {first:?}, {last:?}"
+            );
+            assert!(
+                toggle.page.y.0 > last.page.y.0 + last.frame.size.height.0,
+                "width {width}: {toggle:?}, {last:?}"
+            );
+            if width == 873.0 {
+                let material = label_bounds(&app, &page, "窗口材质");
+                let picker = app.measure(control(&page, "纯色").unwrap()).unwrap();
+                assert!(
+                    picker.page.x.0 >= material.page.x.0 + 120.0,
+                    "material fits beside its label: {picker:?}"
+                );
+            }
+            assert!(control(&page, "关于").is_some());
+            assert_eq!(text_contains(&page, "返回工作台"), width > 760.0);
+        }
+    }
 
     fn win11_state() -> SettingsSurfaceState {
         let settings = AppSettings::default_for_os(Some(WIN11_MICA_MIN_BUILD));
@@ -561,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn live_preview_updates_and_valid_save_trims_and_commits() {
+    fn live_preview_updates_and_only_successful_save_commits() {
         let mut ctrl = SettingsDraftState::from_surface_state(win11_state());
         assert_eq!(ctrl.preview_filename(), "证书.jpg → 证书_打码版.jpg");
         assert!(ctrl.can_save());
@@ -578,6 +1054,16 @@ mod tests {
                 export_suffix: "_已脱敏".to_owned()
             })
         );
+        assert_eq!(ctrl.committed().export_suffix, DEFAULT_EXPORT_SUFFIX);
+        let mut refresh = win11_state();
+        refresh.theme = ThemeMode::Black;
+        ctrl.apply_host_state(refresh.clone());
+        assert_eq!(ctrl.committed().theme, ThemeMode::Black);
+        assert_eq!(ctrl.draft_suffix(), "  _已脱敏  ");
+
+        assert_eq!(ctrl.try_save_suffix(), action);
+        refresh.export_suffix = "_已脱敏".to_owned();
+        ctrl.apply_host_state(refresh);
         assert_eq!(ctrl.committed().export_suffix, "_已脱敏");
         assert_eq!(ctrl.draft_suffix(), "_已脱敏");
     }
@@ -632,6 +1118,8 @@ mod tests {
                 export_suffix: DEFAULT_EXPORT_SUFFIX.to_owned()
             })
         );
+        assert_eq!(ctrl.committed().export_suffix, "_custom");
+        ctrl.apply_host_state(win11_state());
         assert_eq!(ctrl.committed().export_suffix, DEFAULT_EXPORT_SUFFIX);
 
         // Closing after typing an invalid suffix clears the validation error and restores committed value
@@ -700,6 +1188,8 @@ mod tests {
             SettingsSurfaceAction::SetBackdrop {
                 backdrop: BackdropPreference::Acrylic,
             },
+            SettingsSurfaceAction::Retry,
+            SettingsSurfaceAction::OpenRepository,
             SettingsSurfaceAction::Close,
         ] {
             let encoded = serde_json::to_value(&action).expect("serialize action");

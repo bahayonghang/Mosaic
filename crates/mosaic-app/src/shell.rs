@@ -1,6 +1,6 @@
 //! Primary GPUI Kit Host Shell mounting the uncached `32px` custom title bar, adaptive `48px`
 //! editing toolbar (collapsed in Empty State), opaque workspace stage hosting pure-Rust Embedded
-//! NSH Surfaces (`EmptyState`, `FolderTree`, `Settings`, `About`, `ConfirmDialog`) + native GPUI
+//! NSH Surfaces (`EmptyState`, `FolderTree`, `Settings`, `ConfirmDialog`) + native GPUI
 //! redaction viewport, native drag-and-drop, persisted JSON settings, and `32px` status bar.
 
 use std::collections::HashMap;
@@ -19,33 +19,28 @@ use mosaic_core::{
     export::{export_image_non_overwriting, export_image_save_as},
     image_loader::{SourceImage, load_image_from_path},
     import_scanner::ImportScanFilter,
-    material::{
-        BackdropPreference, EffectiveBackdrop, MaterialInput, ResolvedMaterial, resolve_material,
-    },
+    material::{EffectiveBackdrop, MaterialInput, ResolvedMaterial, resolve_material},
     mosaic::{MosaicSurfaceBuffer, PageRedactionState, RenderGeneration},
     mosaic_types::{
         BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, DirtyRect, MosaicOp,
         MosaicSizes, MosaicTool, SourcePoint, default_mosaic_sizes, step_brush_radius,
     },
-    overlay::ConfirmDialogKind,
+    overlay::{ConfirmDialogKind, OverlayLayer},
     pdf::{
         PdfCacheKey, PdfDocumentMeta, PdfPageCache, export_pdf_non_overwriting, export_pdf_save_as,
         open_pdf_metadata, render_pdf_page_rgba, scale_block_size_to_render_space,
         scale_op_to_render_space, scale_point_to_render_space, scale_radius_to_render_space,
         zoom_render_dimensions,
     },
-    settings::{AppSettings, load_settings, save_settings, validate_and_normalize_export_suffix},
-    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_PX, ThemeMode},
+    settings::{AppSettings, SettingsStore, load_settings, validate_and_normalize_export_suffix},
+    theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_PX},
     windows_os::{
         query_os_capabilities, restore_dwm_default_corners, sync_dwm_dark_mode, verify_dwm_backdrop,
     },
     workspace::{DocumentKind, RemovalOutcome, ResetOutcome, Workspace},
 };
 use mosaic_nsh::{
-    AboutSurface, ConfirmDialogSurface, EmptyStateSurface, FolderTreeSurface, SettingsSurface,
-    about_surface::{
-        ABOUT_ACTION_CHANNEL, ABOUT_STATE_EVENT, AboutSurfaceAction, AboutSurfaceState,
-    },
+    ConfirmDialogSurface, EmptyStateSurface, FolderTreeSurface, SettingsSurface,
     confirm_dialog::{
         CONFIRM_DIALOG_ACTION_CHANNEL, CONFIRM_DIALOG_STATE_EVENT, ConfirmDialogAction,
         ConfirmDialogState,
@@ -58,10 +53,11 @@ use mosaic_nsh::{
         FolderTreeSurfaceState,
     },
     settings_surface::{
-        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsSurfaceAction, SettingsSurfaceState,
+        MOSAIC_REPOSITORY_URL, SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT,
+        SettingsSurfaceAction, SettingsSurfaceState,
     },
 };
-use nsh_core::access::{Capabilities as NshCapabilities, OpenUrlGrant};
+use nsh_core::access::Capabilities as NshCapabilities;
 use nsh_platform_gpui::{App as NshApp, AppOptions, AppView, Root as NshRoot};
 
 use crate::{
@@ -126,7 +122,6 @@ enum NshShellEvent {
     EmptyState(EmptyStateAction),
     FolderTree(FolderTreeAction),
     Settings(SettingsSurfaceAction),
-    About(AboutSurfaceAction),
     ConfirmDialog(ConfirmDialogAction),
 }
 
@@ -549,31 +544,22 @@ impl ExportDocSnapshot {
     }
 }
 
-fn mosaic_surface_capabilities(host_channel: &str, allow_https_open_url: bool) -> NshCapabilities {
+fn mosaic_surface_capabilities(host_channel: &str) -> NshCapabilities {
     let mut caps = NshCapabilities::default();
     caps.host.push(host_channel.to_owned());
     caps.clipboard = true;
-    if allow_https_open_url {
-        let mut open_url = OpenUrlGrant::default();
-        open_url.schemes.push("https".to_owned());
-        caps.open_url = Some(open_url);
-    }
     caps
 }
 
 fn spawn_nsh_surface(
     root: NshRoot,
     host_channel: &str,
-    allow_https_open_url: bool,
     initial_appearance: nsh_platform_gpui::Appearance,
     configure_host: impl FnOnce(&AppView),
     window: &mut Window,
     cx: &mut Context<MosaicShell>,
 ) -> Entity<AppView> {
-    let root = root.capabilities(mosaic_surface_capabilities(
-        host_channel,
-        allow_https_open_url,
-    ));
+    let root = root.capabilities(mosaic_surface_capabilities(host_channel));
     cx.new(|cx| {
         let options = AppOptions {
             title: "Mosaic".to_owned(),
@@ -596,6 +582,10 @@ fn spawn_nsh_surface(
 /// Top-level GPUI Host Shell view for Mosaic.
 pub struct MosaicShell {
     settings: AppSettings,
+    settings_store: SettingsStore,
+    settings_session_id: u64,
+    write_failed: bool,
+    suffix_write_failed: bool,
     material: MaterialInput,
     resolved: ResolvedMaterial,
     last_backdrop: Option<EffectiveBackdrop>,
@@ -631,7 +621,6 @@ pub struct MosaicShell {
     empty_state_view: Entity<AppView>,
     folder_tree_view: Entity<AppView>,
     settings_view: Entity<AppView>,
-    about_view: Entity<AppView>,
     confirm_dialog_view: Entity<AppView>,
     _subscriptions: Vec<Subscription>,
 }
@@ -710,7 +699,6 @@ impl MosaicShell {
             spawn_nsh_surface(
                 NshRoot::of::<EmptyStateSurface>(),
                 WORKSPACE_ACTION_CHANNEL,
-                false,
                 initial_nsh_appearance,
                 move |view| {
                     view.host()
@@ -729,7 +717,6 @@ impl MosaicShell {
             spawn_nsh_surface(
                 NshRoot::of::<FolderTreeSurface>(),
                 FOLDER_TREE_ACTION_CHANNEL,
-                false,
                 initial_nsh_appearance,
                 move |view| {
                     view.host()
@@ -750,7 +737,6 @@ impl MosaicShell {
             spawn_nsh_surface(
                 NshRoot::of::<SettingsSurface>(),
                 SETTINGS_ACTION_CHANNEL,
-                false,
                 initial_nsh_appearance,
                 move |view| {
                     view.host()
@@ -766,40 +752,11 @@ impl MosaicShell {
                 cx,
             )
         };
-        let about_view = {
-            let tx = nsh_tx.clone();
-            spawn_nsh_surface(
-                NshRoot::of::<AboutSurface>(),
-                ABOUT_ACTION_CHANNEL,
-                true,
-                initial_nsh_appearance,
-                move |view| {
-                    let about_host = view.host();
-                    about_host.handle(ABOUT_ACTION_CHANNEL, move |mut call| {
-                        if let Ok(action) =
-                            serde_json::from_value::<AboutSurfaceAction>(call.take_data())
-                        {
-                            let _ = tx.try_send(NshShellEvent::About(action));
-                        }
-                    });
-                    about_host.handle_open_url(|req| {
-                        let url = req.url().to_owned();
-                        if let Err(err) = open::that(&url) {
-                            log::warn!("Failed to open URL `{url}`: {err}");
-                        }
-                        req.handled();
-                    });
-                },
-                window,
-                cx,
-            )
-        };
         let confirm_dialog_view = {
             let tx = nsh_tx;
             spawn_nsh_surface(
                 NshRoot::of::<ConfirmDialogSurface>(),
                 CONFIRM_DIALOG_ACTION_CHANNEL,
-                false,
                 initial_nsh_appearance,
                 move |view| {
                     view.host()
@@ -854,6 +811,7 @@ impl MosaicShell {
         });
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.finish_active_brush(window, cx);
                 this.reset_transient_interaction(cx);
             }
             this.refresh_os_and_sync(window, cx, false);
@@ -882,6 +840,10 @@ impl MosaicShell {
 
         let mut shell = Self {
             settings,
+            settings_store: SettingsStore::default(),
+            settings_session_id: 0,
+            write_failed: false,
+            suffix_write_failed: false,
             material,
             resolved: initial_resolved,
             last_backdrop: None,
@@ -917,7 +879,6 @@ impl MosaicShell {
             empty_state_view,
             folder_tree_view,
             settings_view,
-            about_view,
             confirm_dialog_view,
             _subscriptions: vec![
                 #[cfg(windows)]
@@ -937,6 +898,7 @@ impl MosaicShell {
 
     fn reset_transient_interaction(&mut self, cx: &gpui_kit::App) {
         self.space_pan.reset();
+        self.resizing_sidebar = false;
         self.rect_drag_start_vp = None;
         self.rect_preview = None;
         self.active_brush_stroke = None;
@@ -972,63 +934,39 @@ impl MosaicShell {
             .map(ActiveBrushStroke::to_mosaic_op)
     }
 
-    fn persist_settings(&self) {
-        if let Err(err) = save_settings(&self.settings) {
-            log::warn!("Failed to persist settings.json: {err}");
+    fn persist_settings(&mut self, cx: &gpui_kit::App) {
+        self.write_failed = self.settings_store.persist(&self.settings).is_err();
+        self.push_settings_surface_state(cx);
+    }
+
+    fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.material.theme = self.settings.theme;
+        self.material.backdrop = self.settings.backdrop;
+        self.material.in_app_reduce_transparency = self.settings.reduce_transparency;
+        self.sync_visual_state(window, cx);
+        self.persist_settings(cx);
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_guard.is_overlay_active() {
+            return;
         }
-    }
-
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.theme = mode;
-        self.material.theme = mode;
-        self.persist_settings();
-        self.sync_visual_state(window, cx);
-        self.push_settings_surface_state(cx);
-    }
-
-    pub fn set_backdrop(
-        &mut self,
-        pref: BackdropPreference,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.backdrop = pref;
-        self.material.backdrop = pref;
-        self.material.runtime_backdrop_error = None;
-        self.persist_settings();
-        self.sync_visual_state(window, cx);
-        self.push_settings_surface_state(cx);
-    }
-
-    pub fn toggle_reduce_transparency(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_reduce_transparency(!self.material.in_app_reduce_transparency, window, cx);
-    }
-
-    pub fn set_reduce_transparency(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.reduce_transparency = enabled;
-        self.material.in_app_reduce_transparency = enabled;
-        self.persist_settings();
-        self.sync_visual_state(window, cx);
-        self.push_settings_surface_state(cx);
-    }
-
-    pub fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_active_brush(window, cx);
         self.reset_transient_interaction(cx);
         self.overlay_guard.open_settings();
+        self.settings_session_id += 1;
+        self.suffix_write_failed = false;
         self.push_settings_surface_state(cx);
+        self.settings_view.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    pub fn open_about(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_transient_interaction(cx);
-        self.overlay_guard.open_about();
-        self.push_about_surface_state(cx);
-        cx.notify();
+    fn focus_after_confirmation(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_guard.stack().contains_settings() {
+            self.settings_view.focus_handle(cx).focus(window, cx);
+        } else {
+            self.root_focus.focus(window, cx);
+        }
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -1551,9 +1489,10 @@ impl MosaicShell {
     /// **Unexported State** and displays `ConfirmDialogKind::CloseWindow { unexported_count }`.
     pub fn handle_window_should_close(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.finish_active_brush(window, cx);
         let allow = evaluate_window_close_guard(
             self.allow_confirmed_close,
             &self.workspace,
@@ -1562,6 +1501,7 @@ impl MosaicShell {
         if !allow {
             self.reset_transient_interaction(cx);
             self.push_confirm_dialog_state(cx);
+            self.confirm_dialog_view.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
         allow
@@ -2125,6 +2065,12 @@ impl MosaicShell {
             return;
         }
 
+        self.finish_active_brush(window, cx);
+    }
+
+    // Brush segments are painted on pointer-down/move. If Settings takes over before
+    // pointer-up, the visible edit must still participate in undo, export and close.
+    fn finish_active_brush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(stroke) = self.active_brush_stroke.take()
             && !stroke.points.is_empty()
         {
@@ -2157,40 +2103,43 @@ impl MosaicShell {
     }
 
     fn push_all_surface_states(&self, cx: &gpui_kit::App) {
-        self.push_settings_surface_state(cx);
-        self.push_about_surface_state(cx);
         self.push_folder_tree_state(cx);
         self.push_confirm_dialog_state(cx);
     }
 
     fn push_settings_surface_state(&self, cx: &gpui_kit::App) {
+        if !self.overlay_guard.stack().contains_settings() {
+            return;
+        }
         let override_note = self
             .resolved
             .override_reason
             .as_ref()
             .map(|r| r.display_zh());
-        let snapshot = SettingsSurfaceState::from_settings(
+        let mut snapshot = SettingsSurfaceState::from_settings(
             &self.settings,
             self.material.os.windows_build,
             override_note,
         );
+        snapshot.effective_material = match self.resolved.backdrop {
+            EffectiveBackdrop::Mica => "Mica",
+            EffectiveBackdrop::MicaAlt => "Mica Alt",
+            EffectiveBackdrop::Acrylic => "Acrylic",
+            EffectiveBackdrop::Opaque => "纯色",
+        }
+        .to_owned();
+        snapshot
+            .font_diagnostics
+            .clone_from(&self.font_probe_summary);
+        snapshot.session_id = self.settings_session_id;
+        snapshot.write_failed = self.write_failed;
+        snapshot.suffix_write_failed = self.suffix_write_failed;
         if let Ok(payload) = serde_json::to_value(snapshot) {
             let _ = self
                 .settings_view
                 .read(cx)
                 .host()
                 .send(SETTINGS_STATE_EVENT, payload);
-        }
-    }
-
-    fn push_about_surface_state(&self, cx: &gpui_kit::App) {
-        let snapshot = AboutSurfaceState::default();
-        if let Ok(payload) = serde_json::to_value(snapshot) {
-            let _ = self
-                .about_view
-                .read(cx)
-                .host()
-                .send(ABOUT_STATE_EVENT, payload);
         }
     }
 
@@ -2283,6 +2232,13 @@ impl MosaicShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Messages can be queued by the NSH engine before a different page takes focus.
+        match (&event, self.overlay_guard.stack().top()) {
+            (NshShellEvent::EmptyState(_) | NshShellEvent::FolderTree(_), None)
+            | (NshShellEvent::Settings(_), Some(OverlayLayer::Settings))
+            | (NshShellEvent::ConfirmDialog(_), Some(OverlayLayer::ConfirmDialog(_))) => {}
+            _ => return,
+        }
         match event {
             NshShellEvent::EmptyState(action) => match action {
                 EmptyStateAction::OpenFiles => self.trigger_open_files(window, cx),
@@ -2330,6 +2286,7 @@ impl MosaicShell {
                                     file_name,
                                 });
                             self.push_confirm_dialog_state(cx);
+                            self.confirm_dialog_view.focus_handle(cx).focus(window, cx);
                             cx.notify();
                         }
                     }
@@ -2357,6 +2314,7 @@ impl MosaicShell {
                                     unexported_count,
                                 });
                             self.push_confirm_dialog_state(cx);
+                            self.confirm_dialog_view.focus_handle(cx).focus(window, cx);
                             cx.notify();
                         }
                     }
@@ -2364,42 +2322,33 @@ impl MosaicShell {
             },
             NshShellEvent::Settings(action) => match action {
                 SettingsSurfaceAction::SaveExportSuffix { export_suffix } => {
-                    if let Ok(normalized) = validate_and_normalize_export_suffix(&export_suffix) {
-                        self.settings.export_suffix = normalized;
-                        self.persist_settings();
-                        self.push_settings_surface_state(cx);
-                        cx.notify();
+                    self.suffix_write_failed = self
+                        .settings_store
+                        .save_suffix(&mut self.settings, &export_suffix)
+                        .is_err();
+                    if !self.suffix_write_failed {
+                        self.write_failed = false;
                     }
+                    self.push_settings_surface_state(cx);
                 }
                 SettingsSurfaceAction::SetTheme { theme } => {
-                    self.set_theme_mode(theme, window, cx);
+                    self.settings.theme = theme;
+                    self.apply_appearance(window, cx);
                 }
                 SettingsSurfaceAction::SetBackdrop { backdrop } => {
-                    self.set_backdrop(backdrop, window, cx);
+                    self.settings.backdrop = backdrop;
+                    self.material.runtime_backdrop_error = None;
+                    self.apply_appearance(window, cx);
                 }
                 SettingsSurfaceAction::SetReduceTransparency { enabled } => {
-                    self.set_reduce_transparency(enabled, window, cx);
+                    self.settings.reduce_transparency = enabled;
+                    self.apply_appearance(window, cx);
                 }
+                SettingsSurfaceAction::Retry => self.persist_settings(cx),
+                SettingsSurfaceAction::OpenRepository => cx.open_url(MOSAIC_REPOSITORY_URL),
                 SettingsSurfaceAction::Close => {
                     self.overlay_guard
                         .close_settings_and_restore_focus(window, cx);
-                    self.push_settings_surface_state(cx);
-                    cx.notify();
-                }
-            },
-            NshShellEvent::About(action) => match action {
-                AboutSurfaceAction::OpenRepository { url } => {
-                    if let Err(err) = open::that(&url) {
-                        log::warn!("Failed to open repository URL `{url}`: {err}");
-                    }
-                }
-                AboutSurfaceAction::Close => {
-                    self.overlay_guard.stack_mut().close_about();
-                    if !self.overlay_guard.is_overlay_active() {
-                        self.overlay_guard
-                            .settings_trigger_focus()
-                            .focus(window, cx);
-                    }
                     cx.notify();
                 }
             },
@@ -2422,9 +2371,11 @@ impl MosaicShell {
                         ConfirmDialogKind::CloseWindow { .. } => {
                             self.allow_confirmed_close = true;
                             window.remove_window();
+                            return;
                         }
                     }
                 }
+                self.focus_after_confirmation(window, cx);
                 self.push_confirm_dialog_state(cx);
                 self.push_folder_tree_state(cx);
                 cx.notify();
@@ -2438,10 +2389,10 @@ impl MosaicShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.overlay_guard.handle_key_down(event, window, cx) {
+        match self.overlay_guard.handle_key_down(event) {
             OverlayKeyHandling::Dismissed(_) => {
                 self.push_confirm_dialog_state(cx);
-                self.push_settings_surface_state(cx);
+                self.focus_after_confirmation(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -2544,26 +2495,20 @@ impl MosaicShell {
         let mut resolved = resolve_material(&self.material);
         let hwnd = window_hwnd(window);
 
-        if let Some(hwnd) = hwnd {
-            if let Err(hr) = sync_dwm_dark_mode(hwnd, resolved.appearance.is_dark()) {
-                log::warn!("DWMWA_USE_IMMERSIVE_DARK_MODE failed (HRESULT=0x{hr:08x})");
-                if resolved.root_transparent {
-                    self.material.runtime_backdrop_error = Some(format!(
-                        "DwmSetWindowAttribute(dark_mode) HRESULT=0x{hr:08x}"
-                    ));
-                    resolved = resolve_material(&self.material);
-                }
-            }
-
-            if self.last_backdrop == Some(EffectiveBackdrop::Acrylic)
-                && resolved.backdrop != EffectiveBackdrop::Acrylic
-                && let Err(hr) = restore_dwm_default_corners(hwnd)
-            {
-                log::warn!("DWMWA_WINDOW_CORNER_PREFERENCE restore failed (HRESULT=0x{hr:08x})");
+        if let Some(hwnd) = hwnd
+            && let Err(hr) = sync_dwm_dark_mode(hwnd, resolved.appearance.is_dark())
+        {
+            log::warn!("DWMWA_USE_IMMERSIVE_DARK_MODE failed (HRESULT=0x{hr:08x})");
+            if resolved.root_transparent {
+                self.material.runtime_backdrop_error = Some(format!(
+                    "DwmSetWindowAttribute(dark_mode) HRESULT=0x{hr:08x}"
+                ));
+                resolved = resolve_material(&self.material);
             }
         }
 
-        window.set_background_appearance(to_gpui_background_appearance(resolved.backdrop));
+        let attempted = resolved.backdrop;
+        window.set_background_appearance(to_gpui_background_appearance(attempted));
 
         if resolved.root_transparent
             && let Some(hwnd) = hwnd
@@ -2573,6 +2518,16 @@ impl MosaicShell {
             self.material.runtime_backdrop_error = Some(err);
             resolved = resolve_material(&self.material);
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        }
+
+        // GPUI may have changed the corners even if applying Acrylic failed.
+        if resolved.backdrop != EffectiveBackdrop::Acrylic
+            && (attempted == EffectiveBackdrop::Acrylic
+                || self.last_backdrop == Some(EffectiveBackdrop::Acrylic))
+            && let Some(hwnd) = hwnd
+            && let Err(hr) = restore_dwm_default_corners(hwnd)
+        {
+            log::warn!("DWMWA_WINDOW_CORNER_PREFERENCE restore failed (HRESULT=0x{hr:08x})");
         }
 
         self.last_backdrop = Some(resolved.backdrop);
@@ -2596,7 +2551,6 @@ impl MosaicShell {
             &self.empty_state_view,
             &self.folder_tree_view,
             &self.settings_view,
-            &self.about_view,
             &self.confirm_dialog_view,
         ] {
             let theme_clone = nsh_theme.clone();
@@ -2624,19 +2578,18 @@ impl Render for MosaicShell {
         let shell_weak = cx.weak_entity();
         let has_open_documents = !self.workspace.is_empty();
         let active_doc = self.workspace.active_document();
-        let active_doc_title =
-            active_doc.map(|doc| (doc.display_name.as_str(), doc.is_unexported()));
-        let window_width = f32::from(window.viewport_size().width);
-        let editor_pane_width = self.sidebar.editor_width(window_width);
+        let overlay_active = self.overlay_guard.is_overlay_active();
+        let active_doc_title = active_doc
+            .filter(|_| !overlay_active)
+            .map(|doc| (doc.display_name.as_str(), doc.is_unexported()));
 
         let title_bar = render_title_bar(
             TitleBarProps {
                 shell: shell_weak.clone(),
-                material: &self.material,
                 resolved: &self.resolved,
-                font_probe_summary: &self.font_probe_summary,
+                overlay_active,
                 settings_trigger_focus: self.overlay_guard.settings_trigger_focus().clone(),
-                has_open_documents,
+                has_open_documents: has_open_documents && !overlay_active,
                 sidebar_collapsed: self.sidebar.is_collapsed(),
                 active_doc_title,
             },
@@ -2644,13 +2597,52 @@ impl Render for MosaicShell {
             cx,
         );
 
+        let host = div()
+            .id("mosaic-host-shell")
+            .track_focus(&self.root_focus)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .text_color(to_gpui_hsla(tokens.ink))
+            .capture_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_up(cx.listener(Self::handle_key_up))
+            .child(title_bar);
+
+        // Mount only the active surface below the native caption strip. Hidden controls,
+        // including the splitter and status bar, never enter hit-testing or the Tab order.
+        if let Some(layer) = self.overlay_guard.stack().top() {
+            let stage = div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .bg(to_gpui_hsla(tokens.canvas_bg));
+            return host.child(match layer {
+                OverlayLayer::Settings => stage
+                    .id("mosaic-overlay-settings")
+                    .child(self.settings_view.clone()),
+                OverlayLayer::ConfirmDialog(_) => stage
+                    .id("mosaic-overlay-confirm")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(460.0))
+                            .h(px(280.0))
+                            .rounded(px(RADIUS_CARD))
+                            .shadow_none()
+                            .border_1()
+                            .border_color(to_gpui_hsla(tokens.flyout_border))
+                            .bg(to_gpui_hsla(tokens.flyout_bg))
+                            .child(self.confirm_dialog_view.clone()),
+                    ),
+            });
+        }
+
+        let window_width = f32::from(window.viewport_size().width);
+        let editor_pane_width = self.sidebar.editor_width(window_width);
         let overlays_snapshot = self.overlay_guard.stack().clone();
-        let overlays_for_drop = overlays_snapshot.clone();
-        let top_overlay = overlays_snapshot.top().cloned();
-        let overlay_active = overlays_snapshot.is_active();
-        let show_settings = overlays_snapshot.contains_settings();
-        let show_about = overlays_snapshot.contains_about();
-        let show_confirm = overlays_snapshot.confirm_dialog().is_some();
 
         let (
             active_sizes,
@@ -3016,146 +3008,92 @@ impl Render for MosaicShell {
             window,
         );
 
-        div()
-            .id("mosaic-host-shell")
-            .track_focus(&self.root_focus)
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .text_color(to_gpui_hsla(tokens.ink))
-            .capture_key_down(cx.listener(Self::handle_key_down))
-            .capture_key_up(cx.listener(Self::handle_key_up))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+        host.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            if this.resizing_sidebar {
+                let delta = f32::from(event.position.x) - this.resize_origin_x;
+                this.sidebar.set_width(this.resize_origin_width + delta);
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
                 if this.resizing_sidebar {
-                    let delta = f32::from(event.position.x) - this.resize_origin_x;
-                    this.sidebar.set_width(this.resize_origin_width + delta);
+                    this.resizing_sidebar = false;
                     cx.notify();
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.resizing_sidebar {
-                        this.resizing_sidebar = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .can_drop(move |dragged, _, _| can_accept_external_paths(dragged, &overlays_snapshot))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_2().border_color(to_gpui_hsla(tokens.accent))
-            })
-            .on_drag_move::<ExternalPaths>(cx.listener(|this, _event, _window, cx| {
-                this.set_dragging_external_files(true, cx);
-            }))
-            .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
-                this.set_dragging_external_files(false, cx);
-            }))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                this.set_dragging_external_files(false, cx);
-                if let Some(accepted) = accept_drop_paths(paths, &overlays_for_drop) {
-                    this.import_paths_async(accepted, window, cx);
-                }
-            }))
-            .child(title_bar)
-            .child(
-                div()
-                    .id("mosaic-workspace-stage")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .bg(to_gpui_hsla(tokens.canvas_bg))
-                    .child(main_stage)
-                    .when(show_settings, |this| {
-                        this.child(
-                            div()
-                                .id("mosaic-overlay-settings")
-                                .absolute()
-                                .inset_0()
-                                .bg(to_gpui_hsla(tokens.canvas_bg))
-                                .child(self.settings_view.clone()),
-                        )
-                    })
-                    .when(show_about, |this| {
-                        this.child(
-                            div()
-                                .id("mosaic-overlay-about")
-                                .absolute()
-                                .inset_0()
-                                .bg(to_gpui_hsla(tokens.canvas_bg))
-                                .child(self.about_view.clone()),
-                        )
-                    })
-                    .when(show_confirm, |this| {
-                        this.child(
-                            div()
-                                .id("mosaic-overlay-confirm")
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(to_gpui_hsla(tokens.canvas_bg))
-                                .child(
-                                    div()
-                                        .w(px(460.0))
-                                        .h(px(280.0))
-                                        .rounded(px(RADIUS_CARD))
-                                        .shadow_none()
-                                        .border_1()
-                                        .border_color(to_gpui_hsla(tokens.flyout_border))
-                                        .bg(to_gpui_hsla(tokens.flyout_bg))
-                                        .child(self.confirm_dialog_view.clone()),
-                                ),
-                        )
-                    })
-                    .when_some(
-                        (top_overlay.is_none() && self.dragging_external_files)
-                            .then(|| render_drop_overlay_banner(&tokens, has_open_documents))
-                            .flatten(),
-                        |this, banner| this.child(banner),
-                    )
-                    .when_some(self.toast.as_ref(), |this, toast| {
-                        let sw_rev = sw_toast_reveal.clone();
-                        let sw_dis = sw_toast_dismiss.clone();
-                        this.child(
-                            div()
-                                .id("mosaic-toast-anchor")
-                                .absolute()
-                                .right_4()
-                                .bottom_4()
-                                .child(render_shell_toast(
-                                    toast,
-                                    &tokens,
-                                    Some(Rc::new(move |path, _, cx| {
-                                        if let Err(err) = reveal_in_explorer(&path) {
-                                            log::warn!(
-                                                "Failed to reveal `{}` in explorer: {err}",
-                                                path.display()
-                                            );
-                                            let _ = sw_rev.update(cx, |shell, cx| {
-                                                shell.toast = Some(ShellToast::export_error(
-                                                    format!("无法打开文件夹：{err}"),
-                                                ));
-                                                cx.notify();
-                                            });
-                                        }
-                                    })),
-                                    Some(Rc::new(move |_, cx| {
-                                        let _ = sw_dis.update(cx, |shell, cx| {
-                                            shell.toast = None;
+            }),
+        )
+        .can_drop(move |dragged, _, _| can_accept_external_paths(dragged, &overlays_snapshot))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style.border_2().border_color(to_gpui_hsla(tokens.accent))
+        })
+        .on_drag_move::<ExternalPaths>(cx.listener(|this, _event, _window, cx| {
+            this.set_dragging_external_files(true, cx);
+        }))
+        .on_file_drop_exit(cx.listener(|this, _event, _window, cx| {
+            this.set_dragging_external_files(false, cx);
+        }))
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+            this.set_dragging_external_files(false, cx);
+            if let Some(accepted) = accept_drop_paths(paths, this.overlay_guard.stack()) {
+                this.import_paths_async(accepted, window, cx);
+            }
+        }))
+        .child(
+            div()
+                .id("mosaic-workspace-stage")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(to_gpui_hsla(tokens.canvas_bg))
+                .child(main_stage)
+                .when_some(
+                    self.dragging_external_files
+                        .then(|| render_drop_overlay_banner(&tokens, has_open_documents))
+                        .flatten(),
+                    |this, banner| this.child(banner),
+                )
+                .when_some(self.toast.as_ref(), |this, toast| {
+                    let sw_rev = sw_toast_reveal.clone();
+                    let sw_dis = sw_toast_dismiss.clone();
+                    this.child(
+                        div()
+                            .id("mosaic-toast-anchor")
+                            .absolute()
+                            .right_4()
+                            .bottom_4()
+                            .child(render_shell_toast(
+                                toast,
+                                &tokens,
+                                Some(Rc::new(move |path, _, cx| {
+                                    if let Err(err) = reveal_in_explorer(&path) {
+                                        log::warn!(
+                                            "Failed to reveal `{}` in explorer: {err}",
+                                            path.display()
+                                        );
+                                        let _ = sw_rev.update(cx, |shell, cx| {
+                                            shell.toast = Some(ShellToast::export_error(format!(
+                                                "无法打开文件夹：{err}"
+                                            )));
                                             cx.notify();
                                         });
-                                    })),
-                                )),
-                        )
-                    }),
-            )
-            .child(status_bar)
+                                    }
+                                })),
+                                Some(Rc::new(move |_, cx| {
+                                    let _ = sw_dis.update(cx, |shell, cx| {
+                                        shell.toast = None;
+                                        cx.notify();
+                                    });
+                                })),
+                            )),
+                    )
+                }),
+        )
+        .child(status_bar)
     }
 }
 
@@ -3197,6 +3135,7 @@ mod tests {
 
     // Embedded NSH commits from a separate engine thread. Synchronize on the
     // actual accessible surface, not an arbitrary number of GPUI frames.
+    #[track_caller]
     fn wait_for_surface(vcx: &mut gpui_kit::VisualTestContext, expected: &[&str], absent: &[&str]) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
@@ -3220,13 +3159,344 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn seam3_production_workbench_keeps_full_status_and_actual_editor_width(
+    fn workbench_window(
+        cx: &mut TestAppContext,
+        path: std::path::PathBuf,
+        width: f32,
+        height: f32,
+    ) -> (
+        gpui_kit::Entity<super::MosaicShell>,
+        gpui_kit::VisualTestContext,
+    ) {
+        let mut entity = None;
+        let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+            let shell = cx.new(|cx| {
+                let mut shell = super::MosaicShell::with_preferences(
+                    "Segoe UI".into(),
+                    vec!["Microsoft YaHei UI".into()],
+                    "Consolas".into(),
+                    "字体测试".into(),
+                    super::AppSettings::default_for_os,
+                    window,
+                    cx,
+                );
+                shell.settings_store = super::SettingsStore::at(path);
+                shell
+            });
+            entity = Some(shell.clone());
+            Root::new(shell, window, cx)
+        });
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_accessibility_activation();
+        wait_for_surface(&mut vcx, &["拖入图片、PDF 或文件夹"], &[]);
+        (entity.unwrap(), vcx)
+    }
+
+    fn check_settings_launcher(
+        shell: &gpui_kit::Entity<super::MosaicShell>,
+        vcx: &mut gpui_kit::VisualTestContext,
+    ) {
+        for key in ["click", "enter", "space", "ctrl-,"] {
+            vcx.update(|window, cx| {
+                if key == "click" {
+                    window.click("titlebar-settings-trigger", cx);
+                } else {
+                    window.press(key, cx);
+                }
+                assert!(shell.read(cx).overlay_guard.stack().contains_settings());
+                assert!(
+                    window
+                        .try_find(crate::status_bar::STATUS_BAR_CONTAINER_ID)
+                        .is_none()
+                );
+                assert_eq!(
+                    window.find("caption-close").bounds().size,
+                    size(px(46.), px(32.))
+                );
+            });
+            wait_for_surface(vcx, &["跟随系统", "返回工作台"], &["打开文件夹"]);
+            if key == "ctrl-," {
+                vcx.update(|window, cx| {
+                    window.press("shift-tab", cx);
+                    window.press("enter", cx);
+                });
+            } else {
+                vcx.update(|window, cx| window.press("escape", cx));
+            }
+            wait_for_surface(vcx, &["打开文件夹"], &["返回工作台"]);
+            vcx.update(|window, _| {
+                assert_eq!(
+                    window.find("titlebar-settings-trigger").focused(),
+                    Some(true)
+                );
+            });
+        }
+    }
+
+    fn check_settings_appearance(cx: &mut TestAppContext) {
+        use gpui_kit::component::Theme;
+        use mosaic_core::{
+            material::{BackdropPreference, OsCapabilities},
+            settings::load_settings_from,
+            theme::ThemeMode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.material.os = OsCapabilities {
+                    windows_build: Some(22621),
+                    ..OsCapabilities::default()
+                };
+                s.settings.backdrop = BackdropPreference::Mica;
+                s.material.backdrop = s.settings.backdrop;
+                s.sync_visual_state(window, cx);
+            });
+            window.press("ctrl-,", cx);
+        });
+        wait_for_surface(&mut vcx, &["当前生效：Mica", "Acrylic"], &["重试"]);
+        // Tab changes the NSH keymap asynchronously. Exercise a capability update
+        // while each group has focus and wait for its rendered acknowledgment.
+        vcx.update(|window, cx| {
+            window.press("tab", cx);
+            shell.update(cx, |s, cx| {
+                s.material.os.high_contrast = true;
+                s.sync_visual_state(window, cx);
+                s.push_settings_surface_state(cx);
+            });
+        });
+        wait_for_surface(&mut vcx, &["系统已开启高对比度模式"], &[]);
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.material.os.high_contrast = false;
+                s.sync_visual_state(window, cx);
+                s.push_settings_surface_state(cx);
+            });
+            window.press("left", cx);
+        });
+        wait_for_surface(
+            &mut vcx,
+            &["当前生效：纯色", "OLED 纯黑模式强制不透明"],
+            &[],
+        );
+        let saved = load_settings_from(&path, Some(22621));
+        assert_eq!(saved.theme, ThemeMode::Black);
+        assert_eq!(saved.backdrop, BackdropPreference::Mica);
+        vcx.update(|window, cx| {
+            assert_eq!(
+                Theme::global(cx).colors.title_bar,
+                super::to_gpui_hsla(ThemeTokens::opaque_oled().bar_bg)
+            );
+            window.press("left", cx);
+        });
+        wait_for_surface(&mut vcx, &["当前生效：Mica"], &["强制不透明"]);
+        vcx.update(|window, cx| {
+            window.press("tab", cx);
+            shell.update(cx, |s, cx| {
+                s.material.os.system_transparency_enabled = false;
+                s.sync_visual_state(window, cx);
+                s.push_settings_surface_state(cx);
+            });
+        });
+        wait_for_surface(&mut vcx, &["Windows 系统已关闭透明效果"], &[]);
+        vcx.update(|window, cx| window.press("right", cx));
+        wait_for_surface(&mut vcx, &["当前生效：纯色", "首选：Mica Alt"], &[]);
+        vcx.update(|window, cx| {
+            window.press("tab", cx);
+            shell.update(cx, |s, cx| {
+                s.material.os.system_transparency_enabled = true;
+                s.sync_visual_state(window, cx);
+                s.push_settings_surface_state(cx);
+            });
+        });
+        wait_for_surface(&mut vcx, &["当前生效：Mica Alt"], &["系统已关闭透明效果"]);
+        vcx.update(|window, cx| window.press("space", cx));
+        wait_for_surface(
+            &mut vcx,
+            &["当前生效：纯色", "已开启应用内减弱透明效果"],
+            &[],
+        );
+        let requested = load_settings_from(&path, Some(22621));
+        assert_eq!(requested.backdrop, BackdropPreference::MicaAlt);
+        assert!(requested.reduce_transparency);
+        vcx.update(|window, cx| window.press("space", cx));
+        wait_for_surface(
+            &mut vcx,
+            &["当前生效：Mica Alt"],
+            &["已开启应用内减弱透明效果"],
+        );
+
+        for (build, failure, note) in [
+            (None, None, "当前系统版本不支持"),
+            (Some(22621), Some("DWM"), "窗口材质应用失败"),
+        ] {
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.material.os.windows_build = build;
+                    s.material.runtime_backdrop_error = failure.map(String::from);
+                    s.sync_visual_state(window, cx);
+                    s.push_settings_surface_state(cx);
+                    assert_eq!(s.resolved.tokens, ThemeTokens::opaque_dark());
+                });
+            });
+            wait_for_surface(&mut vcx, &["当前生效：纯色", "首选：Mica Alt", note], &[]);
+        }
+        assert_eq!(
+            load_settings_from(&path, None).backdrop,
+            BackdropPreference::MicaAlt
+        );
+    }
+
+    fn check_settings_retry(cx: &mut TestAppContext) {
+        use super::{NshShellEvent, SettingsSurfaceAction as Action};
+        use mosaic_core::{
+            material::BackdropPreference, settings::load_settings_from, theme::ThemeMode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
+        vcx.update(|window, cx| window.press("ctrl-,", cx));
+        let send = |vcx: &mut gpui_kit::VisualTestContext, action| {
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.handle_nsh_event(NshShellEvent::Settings(action), window, cx);
+                });
+            });
+        };
+        send(
+            &mut vcx,
+            Action::SaveExportSuffix {
+                export_suffix: " _已保存 ".into(),
+            },
+        );
+        assert_eq!(load_settings_from(&path, None).export_suffix, "_已保存");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        wait_for_surface(&mut vcx, &["跟随系统"], &[]);
+        vcx.update(|window, cx| window.press("down", cx));
+        wait_for_surface(&mut vcx, &["证书_已保存.jpg"], &[]);
+        vcx.update(|window, cx| {
+            window.press("tab", cx);
+            window.press("ctrl-a", cx);
+            window.input("_draft", cx);
+        });
+        wait_for_surface(&mut vcx, &["证书_draft.jpg"], &["未能保存后缀"]);
+        send(
+            &mut vcx,
+            Action::SetTheme {
+                theme: ThemeMode::Dark,
+            },
+        );
+        wait_for_surface(
+            &mut vcx,
+            &["证书_draft.jpg", "未能保存到本机"],
+            &["未能保存后缀"],
+        );
+        vcx.update(|window, cx| window.press("enter", cx));
+        wait_for_surface(&mut vcx, &["证书_draft.jpg", "未能保存后缀"], &[]);
+        send(
+            &mut vcx,
+            Action::SetBackdrop {
+                backdrop: BackdropPreference::Acrylic,
+            },
+        );
+        send(
+            &mut vcx,
+            Action::SetTheme {
+                theme: ThemeMode::Black,
+            },
+        );
+        cx.update(|cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.resolved.tokens, ThemeTokens::opaque_oled());
+            assert!(s.write_failed && s.suffix_write_failed);
+            assert_eq!(s.settings.export_suffix, "_已保存");
+        });
+        wait_for_surface(&mut vcx, &["证书_draft.jpg", "未能保存到本机", "重试"], &[]);
+        std::fs::remove_dir(&path).unwrap();
+        vcx.update(|window, cx| {
+            // Enter submits and blurs the field. Tab through Back and the rail to Retry.
+            for _ in 0..3 {
+                window.press("tab", cx);
+            }
+            window.press("enter", cx);
+        });
+        wait_for_surface(
+            &mut vcx,
+            &["证书_draft.jpg", "未能保存后缀"],
+            &["未能保存到本机", "重试"],
+        );
+        let restarted = load_settings_from(&path, Some(22621));
+        assert_eq!(restarted.theme, ThemeMode::Black);
+        assert_eq!(restarted.backdrop, BackdropPreference::Acrylic);
+        assert_eq!(restarted.export_suffix, "_已保存");
+        cx.update(|cx| {
+            let s = shell.read(cx);
+            assert!(!s.write_failed && s.suffix_write_failed);
+        });
+        vcx.update(|window, cx| {
+            // Retry disappeared. Shift+Tab reaches the last action, Save.
+            window.press("shift-tab", cx);
+            window.press("enter", cx);
+        });
+        wait_for_surface(&mut vcx, &["证书_draft.jpg"], &["未能保存后缀"]);
+        assert_eq!(load_settings_from(&path, None).export_suffix, "_draft");
+        cx.update(|cx| assert!(!shell.read(cx).suffix_write_failed));
+    }
+
+    fn check_settings_navigation(
+        shell: &gpui_kit::Entity<super::MosaicShell>,
+        vcx: &mut gpui_kit::VisualTestContext,
         cx: &mut TestAppContext,
     ) {
+        use super::{NshShellEvent, SettingsSurfaceAction};
+
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.handle_nsh_event(
+                    NshShellEvent::Settings(SettingsSurfaceAction::OpenRepository),
+                    window,
+                    cx,
+                );
+            });
+            window.press("ctrl-,", cx);
+        });
+        assert_eq!(cx.opened_url(), None);
+        wait_for_surface(vcx, &["跟随系统"], &["导出文件名后缀"]);
+        vcx.update(|window, cx| window.press("down", cx));
+        wait_for_surface(vcx, &["导出文件名后缀", "恢复默认"], &["跟随系统"]);
+        vcx.update(|window, cx| window.press("down", cx));
+        wait_for_surface(
+            vcx,
+            &["字体测试", "Windows 版本号", "在浏览器中打开 Mosaic 项目"],
+            &["恢复默认"],
+        );
+        vcx.update(|window, cx| {
+            window.press("tab", cx);
+            window.press("enter", cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while cx.opened_url().is_none() && std::time::Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/bahayonghang/Mosaic")
+        );
+        vcx.update(|window, cx| window.press("escape", cx));
+        wait_for_surface(vcx, &["打开文件夹"], &["返回工作台"]);
+    }
+
+    // NSH's GPUI runtime owns one process-wide executor. Exercise all embedded
+    // windows on this TestAppContext so pending UI jobs keep the same executor.
+    #[gpui_kit::test]
+    fn seam3_production_workbench_and_settings(cx: &mut TestAppContext) {
         use super::{
-            AppSettings, DocLoadState, MosaicShell, MosaicSizes, PdfCacheKey, PdfDocumentMeta,
-            PdfEditSession,
+            DocLoadState, MosaicShell, MosaicSizes, PdfCacheKey, PdfDocumentMeta, PdfEditSession,
         };
         use crate::{
             page_nav::{PAGE_NAV_CONTAINER_ID, PAGE_NAV_REDACTED_BADGE_ID},
@@ -3467,6 +3737,170 @@ mod tests {
             wait_for_surface(vcx, &children, &[]);
         }
 
+        fn check_settings_over_pdf(
+            vcx: &mut VisualTestContext,
+            shell: &Entity<MosaicShell>,
+            drop_path: std::path::PathBuf,
+        ) {
+            use gpui_kit::{ExternalPaths, FileDropEvent, Focusable as _, InputEvent as _, point};
+
+            let (workspace, history, pan) = vcx.update(|window, cx| {
+                let session = shell.update(cx, |s, _| {
+                    let id = s.workspace.active_document_id().unwrap();
+                    let Some(DocLoadState::ReadyPdf(pdf)) = s.doc_sessions.get_mut(id) else {
+                        panic!("active PDF");
+                    };
+                    let edits = pdf.current_redaction_mut();
+                    edits.push_op(MosaicOp::Stroke {
+                        points: vec![SourcePoint::new(11., 12.)],
+                        radius: 3.,
+                        block_size: 4,
+                    });
+                    edits.undo(8192, 6144).unwrap();
+                    s.viewport.pan_by(34., -21.);
+                    (
+                        s.workspace.clone(),
+                        edits.clone(),
+                        (s.viewport.pan_x, s.viewport.pan_y),
+                    )
+                });
+                window.click("titlebar-settings-trigger", cx);
+                session
+            });
+            wait_for_surface(
+                vcx,
+                &["跟随系统", "返回工作台"],
+                &["本页已打码", "适应窗口"],
+            );
+            vcx.update(|window, cx| {
+                for id in [
+                    TOOLBAR_CONTAINER_ID,
+                    PAGE_NAV_CONTAINER_ID,
+                    STATUS_BAR_CONTAINER_ID,
+                    crate::sidebar_host::SIDEBAR_TOGGLE_BUTTON_ID,
+                ] {
+                    assert!(window.try_find(id).is_none(), "{id}");
+                }
+                assert!(
+                    shell
+                        .read(cx)
+                        .settings_view
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+                for key in ["ctrl-b", "ctrl-s", "ctrl-z", "ctrl-0", "pageup", "r", "["] {
+                    window.press(key, cx);
+                }
+                let position = point(px(400.), px(400.));
+                for event in [
+                    FileDropEvent::Entered {
+                        position,
+                        paths: ExternalPaths(vec![drop_path].into()),
+                    },
+                    FileDropEvent::Submit { position },
+                    FileDropEvent::Ended,
+                ] {
+                    window.dispatch_event(event.to_platform_input(), cx);
+                    window.render_frame(cx);
+                    assert!(!shell.read(cx).dragging_external_files);
+                }
+                window.press("down", cx);
+            });
+            wait_for_surface(vcx, &["导出文件名后缀"], &["跟随系统"]);
+            assert!(!vcx.simulate_close());
+            wait_for_surface(vcx, &["退出 Mosaic？", "取消", "仍然退出"], &["返回工作台"]);
+            vcx.update(|window, cx| {
+                assert!(
+                    shell
+                        .read(cx)
+                        .confirm_dialog_view
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+                window.press("escape", cx);
+            });
+            wait_for_surface(vcx, &["导出文件名后缀"], &["退出 Mosaic？"]);
+            vcx.update(|window, cx| {
+                assert!(
+                    shell
+                        .read(cx)
+                        .settings_view
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+                window.press("escape", cx);
+            });
+            wait_for_surface(vcx, &["本页已打码"], &["返回工作台"]);
+            vcx.update(|window, cx| {
+                assert_eq!(
+                    window.find("titlebar-settings-trigger").focused(),
+                    Some(true)
+                );
+                let s = shell.read(cx);
+                assert_eq!(s.workspace, workspace);
+                let id = s.workspace.active_document_id().unwrap();
+                let DocLoadState::ReadyPdf(pdf) = &s.doc_sessions[id] else {
+                    panic!("lost active PDF");
+                };
+                assert_eq!(pdf.current_page, 1);
+                assert_eq!(pdf.current_redaction(), &history);
+                assert_eq!(s.viewport.zoom, 8.);
+                assert_eq!((s.viewport.pan_x, s.viewport.pan_y), pan);
+                assert_eq!(s.active_tool, MosaicTool::Brush);
+                assert_eq!(s.active_sizes(), MosaicSizes::clamped(96, 400));
+                assert_eq!(s.sidebar.effective_width(), 420.);
+                assert!(s.export_in_progress);
+                assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
+                assert_eq!(window.find(TOOLBAR_EXPORT_MENU_ID).disabled(), Some(true));
+                window.press("enter", cx);
+            });
+            wait_for_surface(vcx, &["跟随系统"], &["导出文件名后缀"]);
+            vcx.update(|window, cx| window.press("escape", cx));
+            wait_for_surface(vcx, &["本页已打码"], &["返回工作台"]);
+        }
+
+        fn check_interrupted_brush(vcx: &mut VisualTestContext, shell: &Entity<MosaicShell>) {
+            use gpui_kit::MouseButton;
+
+            let center = vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.viewport.set_document(80, 64, 0);
+                    s.set_active_tool(MosaicTool::Brush, cx);
+                });
+                window.render_frame(cx);
+                window
+                    .find(crate::viewport::VIEWPORT_CONTAINER_ID)
+                    .bounds()
+                    .center()
+            });
+            vcx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+            vcx.update(|window, cx| window.press("ctrl-,", cx));
+            wait_for_surface(vcx, &["返回工作台"], &["本页已打码"]);
+            vcx.simulate_mouse_up(center, MouseButton::Left, Default::default());
+            vcx.update(|window, cx| window.press("escape", cx));
+            wait_for_surface(vcx, &["移除 image.png"], &["返回工作台"]);
+            vcx.update(|window, cx| {
+                assert!(
+                    shell
+                        .read(cx)
+                        .workspace
+                        .active_document()
+                        .unwrap()
+                        .is_unexported()
+                );
+                assert_ne!(window.find(TOOLBAR_UNDO_ID).disabled(), Some(true));
+                window.press("ctrl-z", cx);
+                assert!(
+                    !shell
+                        .read(cx)
+                        .workspace
+                        .active_document()
+                        .unwrap()
+                        .is_unexported()
+                );
+            });
+        }
+
         fn check_batch_only_export(vcx: &mut VisualTestContext, shell: &Entity<MosaicShell>) {
             vcx.update(|window, cx| {
                 shell.update(cx, |s, cx| {
@@ -3498,7 +3932,8 @@ mod tests {
             });
         }
 
-        // NSH wakes GPUI from its own engine thread.
+        // nsh-platform-gpui 0.11 uses a process-wide queue bound to the first GPUI
+        // executor. Every real AppView test must share this one TestAppContext.
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -3506,25 +3941,9 @@ mod tests {
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
         });
         for (width, height) in [(900., 600.), (1280., 800.)] {
-            let mut entity = None;
-            let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
-                let shell = cx.new(|cx| {
-                    MosaicShell::with_preferences(
-                        "Segoe UI".into(),
-                        vec!["Microsoft YaHei UI".into()],
-                        "Consolas".into(),
-                        "字体测试".into(),
-                        AppSettings::default_for_os,
-                        window,
-                        cx,
-                    )
-                });
-                entity = Some(shell.clone());
-                Root::new(shell, window, cx)
-            });
-            let shell = entity.unwrap();
-            let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
-            vcx.simulate_accessibility_activation();
+            let dir = tempfile::tempdir().unwrap();
+            let (shell, mut vcx) =
+                workbench_window(cx, dir.path().join("settings.json"), width, height);
             wait_for_surface(
                 &mut vcx,
                 &[
@@ -3534,7 +3953,11 @@ mod tests {
                 ],
                 &["打码工具栏", "适应窗口"],
             );
-            cx.update_window(handle.into(), |_, window, cx| {
+            if width == 900. {
+                check_settings_navigation(&shell, &mut vcx, cx);
+            }
+            check_settings_launcher(&shell, &mut vcx);
+            vcx.update(|window, cx| {
                 window.render_frame(cx);
                 assert!(window.try_find(TOOLBAR_CONTAINER_ID).is_none());
                 assert!(window.try_find(STATUS_ZOOM_FIT_ID).is_none());
@@ -3583,11 +4006,16 @@ mod tests {
                         }
                     }
                 }
-            })
-            .unwrap();
+            });
+            let drop_path = dir.path().join("dropped.png");
+            image::RgbaImage::new(1, 1).save(&drop_path).unwrap();
+            check_settings_over_pdf(&mut vcx, &shell, drop_path);
             check_tree_roundtrip(&mut vcx, &shell);
             check_batch_only_export(&mut vcx, &shell);
+            check_interrupted_brush(&mut vcx, &shell);
         }
+        check_settings_appearance(cx);
+        check_settings_retry(cx);
     }
 
     fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {
@@ -4302,98 +4730,30 @@ mod tests {
     }
 
     /// Regression Test (live Windows QA NSH `host_post` grant):
-    /// Without `NshRoot::capabilities(...)`, `nsh-engine` leaves `capabilities.host` empty and
-    /// silently rejects every `host_post(...)` from Embedded NSH surfaces. Verify that each of
-    /// Mosaic's five Embedded NSH surfaces receives a least-privilege capability declaration that
-    /// grants its own `host_post` channel (plus `clipboard`, and `https` `openUrl` only on About)
-    /// while refusing unrelated host channels and unsafe URL schemes.
     #[test]
-    fn embedded_nsh_surface_capabilities_grant_exact_host_channels_and_about_https_only() {
-        use super::{
-            ABOUT_ACTION_CHANNEL, AboutSurface, CONFIRM_DIALOG_ACTION_CHANNEL,
-            ConfirmDialogSurface, EmptyStateSurface, FOLDER_TREE_ACTION_CHANNEL, FolderTreeSurface,
-            NshRoot, SETTINGS_ACTION_CHANNEL, SettingsSurface, WORKSPACE_ACTION_CHANNEL,
-        };
+    fn embedded_surfaces_allow_only_their_channel_and_never_direct_url_access() {
         use nsh_core::access::Access;
 
-        // Baseline: an undeclared Rust root has no declared capabilities (`Access::all` denies `host`).
-        assert!(
-            NshRoot::of::<SettingsSurface>()
-                .capabilities_ref()
-                .is_none(),
-            "undeclared NshRoot defaults to None and denies all host_post channels"
-        );
-        assert!(
-            !Access::all().allows_host(SETTINGS_ACTION_CHANNEL),
-            "nsh-core Access::all() refuses host_post unless declared"
-        );
-
-        let surfaces: [(&str, bool, NshRoot); 5] = [
-            (
-                WORKSPACE_ACTION_CHANNEL,
-                false,
-                NshRoot::of::<EmptyStateSurface>().capabilities(
-                    super::mosaic_surface_capabilities(WORKSPACE_ACTION_CHANNEL, false),
-                ),
-            ),
-            (
-                FOLDER_TREE_ACTION_CHANNEL,
-                false,
-                NshRoot::of::<FolderTreeSurface>().capabilities(
-                    super::mosaic_surface_capabilities(FOLDER_TREE_ACTION_CHANNEL, false),
-                ),
-            ),
-            (
-                SETTINGS_ACTION_CHANNEL,
-                false,
-                NshRoot::of::<SettingsSurface>().capabilities(super::mosaic_surface_capabilities(
-                    SETTINGS_ACTION_CHANNEL,
-                    false,
-                )),
-            ),
-            (
-                ABOUT_ACTION_CHANNEL,
-                true,
-                NshRoot::of::<AboutSurface>().capabilities(super::mosaic_surface_capabilities(
-                    ABOUT_ACTION_CHANNEL,
-                    true,
-                )),
-            ),
-            (
-                CONFIRM_DIALOG_ACTION_CHANNEL,
-                false,
-                NshRoot::of::<ConfirmDialogSurface>().capabilities(
-                    super::mosaic_surface_capabilities(CONFIRM_DIALOG_ACTION_CHANNEL, false),
-                ),
-            ),
+        let channels = [
+            super::WORKSPACE_ACTION_CHANNEL,
+            super::FOLDER_TREE_ACTION_CHANNEL,
+            super::SETTINGS_ACTION_CHANNEL,
+            super::CONFIRM_DIALOG_ACTION_CHANNEL,
         ];
-
-        for (channel, allow_https, root) in surfaces {
-            let declared = root
-                .capabilities_ref()
-                .expect("surface root must declare explicit capabilities")
-                .clone();
+        for channel in channels {
             let access = Access {
-                declared,
+                declared: super::mosaic_surface_capabilities(channel),
                 granted: None,
             };
-            assert!(
-                access.allows_host(channel),
-                "surface must be permitted to host_post on `{channel}`"
-            );
-            assert!(
-                !access.allows_host("unrelated_channel"),
-                "surface `{channel}` must deny unrelated host_post channels"
-            );
-            assert!(
-                access.declared.clipboard,
-                "surface `{channel}` must allow clipboard for text selection/input"
-            );
-            assert_eq!(
-                access.allows_open_url("https://github.com/bahayonghang/Mosaic"),
-                allow_https,
-                "only AboutSurface may grant https openUrl"
-            );
+            for other in channels
+                .into_iter()
+                .chain(["about_action", "unrelated_channel"])
+            {
+                assert_eq!(access.allows_host(other), other == channel);
+            }
+            assert!(access.declared.clipboard);
+            assert!(!access.allows_open_url("https://github.com/bahayonghang/Mosaic"));
+            assert!(!access.allows_open_url("https://example.org/"));
             assert!(
                 !access.allows_open_url("javascript:alert(1)"),
                 "surface `{channel}` must never grant javascript: URLs"

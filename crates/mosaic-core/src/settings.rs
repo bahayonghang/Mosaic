@@ -128,6 +128,14 @@ pub const fn default_backdrop_for_os(windows_build: Option<u32>) -> BackdropPref
 
 /// Resolves `%APPDATA%\Mosaic\settings.json` dynamically via standard OS directories.
 pub fn settings_file_path() -> Option<PathBuf> {
+    // Native debug QA must never read or change the desktop user's real preferences.
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("MOSAIC_QA_CONFIG_DIR") {
+        let root = PathBuf::from(root);
+        return root
+            .is_absolute()
+            .then(|| root.join("Mosaic/settings.json"));
+    }
     directories::BaseDirs::new().map(|dirs| dirs.config_dir().join("Mosaic").join("settings.json"))
 }
 
@@ -196,16 +204,45 @@ pub fn save_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
     Ok(())
 }
 
-/// Persists `settings` to the dynamic OS configuration directory and returns the target path.
-pub fn save_settings(settings: &AppSettings) -> io::Result<PathBuf> {
-    let path = settings_file_path().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "unable to resolve OS application config directory",
-        )
-    })?;
-    save_settings_to(&path, settings)?;
-    Ok(path)
+/// The host owns live preferences. A retry always writes those values, never a cached draft.
+pub struct SettingsStore {
+    path: Option<PathBuf>,
+}
+
+impl Default for SettingsStore {
+    fn default() -> Self {
+        Self {
+            path: settings_file_path(),
+        }
+    }
+}
+
+impl SettingsStore {
+    pub fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub fn persist(&self, settings: &AppSettings) -> io::Result<()> {
+        let path = self.path.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "unable to resolve OS application config directory",
+            )
+        })?;
+        save_settings_to(path, settings)
+    }
+
+    /// Only a successful explicit save may change the suffix used by exports and live writes.
+    pub fn save_suffix(&self, settings: &mut AppSettings, raw: &str) -> io::Result<()> {
+        let normalized = validate_and_normalize_export_suffix(raw)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let saved = std::mem::replace(&mut settings.export_suffix, normalized);
+        if let Err(err) = self.persist(settings) {
+            settings.export_suffix = saved;
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 const fn is_windows_forbidden_filename_char(ch: char) -> bool {
@@ -301,6 +338,39 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("Mosaic")
         );
+    }
+
+    #[test]
+    fn retry_persists_latest_live_choices_but_not_a_failed_suffix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = super::SettingsStore::at(path.clone());
+        let mut settings = AppSettings::default();
+        settings.extra.insert("future".into(), json!({"v": 3}));
+        store.save_suffix(&mut settings, "  _原有  ").unwrap();
+
+        // An interrupted replace must not change the suffix used by an export or a retry.
+        let previous = dir.path().join("previous.json");
+        fs::rename(&path, &previous).unwrap();
+        fs::create_dir(&path).unwrap();
+        settings.theme = ThemeMode::Light;
+        assert!(store.persist(&settings).is_err());
+        assert!(store.save_suffix(&mut settings, "_草稿").is_err());
+        assert_eq!(settings.export_suffix, "_原有");
+        settings.theme = ThemeMode::Dark;
+        settings.backdrop = BackdropPreference::MicaAlt;
+        settings.reduce_transparency = true;
+        assert!(store.persist(&settings).is_err());
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(previous, &path).unwrap();
+        store.persist(&settings).unwrap();
+        assert_eq!(load_settings_from(&path, None), settings);
+        assert!(store.save_suffix(&mut settings, "非法/").is_err());
+        assert_eq!(load_settings_from(&path, None).export_suffix, "_原有");
+        store.save_suffix(&mut settings, " _最终 ").unwrap();
+        assert_eq!(settings.export_suffix, "_最终");
+        assert_eq!(load_settings_from(&path, None), settings);
     }
 
     #[test]

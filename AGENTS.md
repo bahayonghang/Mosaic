@@ -34,8 +34,8 @@ Mosaic 用来快速给图片和 PDF 打马赛克，所有编辑均执行**非覆
 
 Workspace 结构：
 - `crates/mosaic-core/` — 无头领域核心（工作区与导入扫描、EXIF/像素上限加载、脏区并行马赛克与每页撤销重做、直接 RGBA 非覆盖导出与 `same-file` 防护、PDFium 动态渲染与已打码页替换、版本化 JSON 设置、Design Atlas 单源主题令牌、R1 材质表与 Windows DWM/OS 探测）
-- `crates/mosaic-nsh/` — 纯 Rust NSH 共享窄 UI 封装层（`ui.rs` 封装 `nsh/base`）与嵌入式声明式业务面板（`EmptyState`、`FolderTree`、`Settings`、`About`、`ConfirmDialog`）
-- `crates/mosaic-app/` — GPUI Kit 宿主壳（`32px` 非缓存自绘标题栏、`40px` 自适应工具栏、`28px` 状态栏与 `PageNav`、不透明打码视口、主题投影桥、快捷键/遮罩/关闭守卫、静态样式守卫与 Seam 3 无头回归测试）
+- `crates/mosaic-nsh/` — 纯 Rust NSH 共享窄 UI 封装层（`ui.rs` 封装 `nsh/base`）与嵌入式声明式业务面板（`EmptyState`、`FolderTree`、含「关于」的 `Settings`、`ConfirmDialog`）
+- `crates/mosaic-app/` — GPUI Kit 宿主壳（固定 `32px` 非缓存自绘标题栏、默认 `48px` 自适应工具栏、默认 `32px` 状态栏与 `PageNav`、不透明打码视口、主题投影桥、快捷键/遮罩/关闭守卫、静态样式守卫与 Seam 3 无头回归测试）
 - `scripts/` & `Packager.toml` — 版本锁定 PDFium 获取校验（`fetch_pdfium.py`）与 Windows NSIS/MSI 打包脚本（`package_windows.py`）
 
 开发、验证与打包命令：

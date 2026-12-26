@@ -8,10 +8,12 @@ use mosaic_core::theme::{
     BODY_PX, DISPLAY_PX, META_PX, PIXEL_MARK_TILES, RADIUS_CARD, RADIUS_CHECK, RADIUS_CONTROL,
     RADIUS_PILL, SETTING_CARD_MIN_HEIGHT, SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT,
     SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    TITLE_PX,
+    TITLE_PX, ThemeMode,
 };
-use nsh_base::{LinkOpenWith, button, input, link, switch, theme, tooltip};
-use nsh_core::prelude::*;
+use nsh_base::{
+    LinkOpenWith, button, input, link, radio, radio_group, switch, tab, tabs, theme, tooltip,
+};
+use nsh_core::{geometry::Axis, prelude::*};
 
 /// Returns the NSH UI registries required by Mosaic's pure-Rust embedded surfaces.
 pub fn ui_sets() -> Vec<nsh_core::element::Registry> {
@@ -120,16 +122,6 @@ pub fn ui_divider() -> View {
         .w_full()
         .h(px(1.0))
         .bg(move || theme().sidebar_border)
-}
-
-/// Grouped section heading (`SEMIBOLD`, `13px`, muted label) for Settings cards.
-pub fn ui_section_header(title: impl IntoReactive<SharedString>) -> View {
-    view().w_full().pt(px(SPACE_XS)).pb(px(SPACE_XS)).child(
-        text(title)
-            .text_size(px(BODY_PX))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || theme().muted_foreground),
-    )
 }
 
 /// App-owned narrow button wrapping `nsh_base::button()` with default interactive state.
@@ -277,50 +269,123 @@ where
     )
 }
 
-/// Reactive segmented choice button for Settings pickers (Theme mode, Windows Material Tier).
-pub fn ui_option_button<F>(
-    label: impl Into<SharedString>,
-    selected: impl IntoReactive<bool>,
-    on_press: F,
-) -> impl IntoElement
-where
-    F: Fn() + 'static,
-{
-    let label = label.into();
-    let selected = selected.into_reactive();
-    let selected_prop = selected.clone();
-    let selected_weight = selected;
+/// One Tab stop per preference. The group moves focus and selects with arrows.
+pub fn ui_option_group(label: &'static str, options: impl IntoElement) -> impl IntoElement {
+    radio_group()
+        .accessibility_label(Some(label.into()))
+        .max_w_full()
+        .child(options)
+}
 
-    button()
-        .accessibility_label(Some(label.clone()))
-        .selected(move || selected_prop.get())
-        .on_press(on_press)
+/// Miniature window with the same rail, canvas and accent as the selected palette.
+/// System splits the miniature between the light and dark canvases.
+fn theme_preview(mode: ThemeMode) -> View {
+    let (rail, canvas, ink) = match mode {
+        ThemeMode::System => ("preview-light", "preview-dark", "preview-light"),
+        ThemeMode::Light => ("preview-light", "preview-light", "preview-dark"),
+        ThemeMode::Dark => ("preview-dark", "preview-dark", "preview-light"),
+        ThemeMode::Black => ("preview-black", "preview-black", "preview-light"),
+    };
+    let fill = |key: &'static str| move || theme().color(key).unwrap_or_else(|| theme().background);
+    let line = move |width| {
+        view()
+            .w(px(width))
+            .h(px(4.0))
+            .rounded(px(2.0))
+            .bg(fill(ink))
+    };
+    view()
+        .w(px(76.0))
+        .h(px(44.0))
         .flex_row()
+        .rounded(px(RADIUS_CHECK))
+        .border_1()
+        .border_color(move || theme().input)
+        .overflow_hidden()
+        .accessibility_elements_hidden(true)
+        .child(
+            view()
+                .w(px(if mode == ThemeMode::System {
+                    36.0
+                } else {
+                    20.0
+                }))
+                .bg(fill(rail))
+                .border_r_1()
+                .border_color(move || theme().input)
+                .p(px(SPACE_XS))
+                .child(
+                    view()
+                        .w(px(3.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(move || theme().primary),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .justify_center()
+                .gap(px(SPACE_XS))
+                .pl(px(SPACE_XS))
+                .bg(fill(canvas))
+                .child(line(24.0))
+                .child(line(16.0).opacity(0.6)),
+        )
+}
+
+pub fn ui_option_button(
+    label: &'static str,
+    preview: Option<ThemeMode>,
+    selected: impl IntoReactive<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let selected = selected.into_reactive();
+    let checked = selected.clone();
+    radio()
+        .accessibility_label(Some(label.into()))
+        .checked(move || checked.get())
+        .on_change(move |_: &bool| on_press())
+        .flex_col()
         .items_center()
         .justify_center()
-        .px(px(SPACE_MD))
+        .gap(px(SPACE_SM))
+        .min_h(px(36.0))
+        .px(px(SPACE_SM))
         .py(px(SPACE_XS))
         .rounded(px(RADIUS_CONTROL))
         .border_1()
         .bg(move || theme().secondary)
         .border_color(move || theme().input)
-        .selected_style(|s| {
+        .checked_style(|s| {
             s.bg(move || theme().sidebar_accent)
+                .border_2()
                 .border_color(move || theme().ring)
         })
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.84))
-        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-        .child(
-            text(label)
-                .text_size(px(BODY_PX))
-                .font_weight(FontWeight::NORMAL)
-                .style_when(
-                    move || selected_weight.get(),
-                    |s| s.font_weight(FontWeight::SEMIBOLD),
-                )
-                .text_color(move || theme().foreground),
-        )
+        .focus_visible(|s| s.border_2().border_color(move || theme().foreground))
+        .when_some(preview, |choice, mode| {
+            choice
+                .min_w(px(100.0))
+                .py(px(SPACE_SM))
+                .child(theme_preview(mode))
+        })
+        .child(ui_text(label, UiTextRole::Body).style_when(
+            move || selected.get(),
+            |s| s.font_weight(FontWeight::SEMIBOLD),
+        ))
+}
+
+pub fn ui_settings_error(message: impl IntoReactive<SharedString>) -> impl IntoElement {
+    let message = message.into_reactive();
+    let label = message.clone();
+    view()
+        .role(AccessibilityRole::Alert)
+        .accessibility_live_region(|| nsh_core::LiveRegion::Assertive)
+        .label(move || label.get())
+        .child(ui_danger_text(message).w_full())
 }
 
 /// App-owned card container following `DESIGN.md` `8px` radius and `1px` hairline border.
@@ -339,14 +404,13 @@ pub fn ui_card() -> View {
 pub fn ui_setting_card(
     title: impl IntoReactive<SharedString>,
     description: Option<SharedString>,
-    wrap_control: impl IntoReactive<bool>,
     control: impl IntoElement,
 ) -> View {
-    let wrap = wrap_control.into_reactive();
-
+    // Flex line breaking uses the actual control width, gap, borders and padding.
     let mut label_col = view()
-        .flex_1()
-        .min_w(px(SETTING_LABEL_WRAP_MIN_WIDTH))
+        .basis(px(SETTING_LABEL_WRAP_MIN_WIDTH))
+        .flex_grow(1.0)
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(SPACE_XS))
         .child(ui_text(title, UiTextRole::Body));
@@ -365,56 +429,141 @@ pub fn ui_setting_card(
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .justify_between()
         .gap(px(SPACE_LG))
-        .style_when(
-            move || wrap.get(),
-            |s| s.flex_col().items_stretch().gap(px(SPACE_MD)),
-        )
         .child(label_col)
-        .child(view().flex_shrink_0().child(control))
+        .child(view().max_w_full().flex_shrink_0().child(control))
+}
+
+pub enum UiRailIcon {
+    Back,
+    Appearance,
+    Export,
+    About,
+}
+
+fn rail_icon(icon: UiRailIcon) -> CanvasView {
+    let path = match icon {
+        UiRailIcon::Back => "M17 10H3M9 4L3 10L9 16",
+        UiRailIcon::Appearance => "M10 2A8 8 0 1 0 18 10H14C10 10 9 8 10 5ZM14 3V7M12 5H16",
+        UiRailIcon::Export => "M10 2V13M6 9L10 13L14 9M3 13V17H17V13",
+        UiRailIcon::About => "M10 2A8 8 0 1 0 10 18A8 8 0 1 0 10 2M10 9V14M10 6V6.5",
+    };
+    canvas(
+        Painter::new()
+            .stroke_style_from_view(nsh_core::SvgPaint::CurrentColor)
+            .line_width(1.6)
+            .line_cap(nsh_core::canvas::LineCap::Round)
+            .line_join(nsh_core::canvas::LineJoin::Round)
+            .stroke_svg(path),
+    )
+    .accessible(false)
+    .w(px(20.0))
+    .h(px(20.0))
+    .flex_shrink_0()
+}
+
+pub fn ui_settings_back(on_press: impl Fn() + 'static) -> impl IntoElement {
+    const LABEL: &str = "返回工作台";
+    button()
+        .accessibility_label(Some(LABEL.into()))
+        .tooltip(rail_hint(LABEL.into()))
+        .on_press(on_press)
+        .w_full()
+        .min_h(px(40.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_SM))
+        .rounded(px(RADIUS_CONTROL))
+        .border_2()
+        .border_color(AdaptiveColor::TRANSPARENT)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(rail_icon(UiRailIcon::Back).text_color(move || theme().sidebar_foreground))
+        .child(when(
+            move || !should_collapse_settings_rail(window().width.0),
+            || ui_text(LABEL, UiTextRole::Body),
+        ))
+}
+
+// Preserve the typed hint: erasing it would put a second, unanchored overlay inside it.
+fn control_hint(label: SharedString) -> nsh_base::TooltipElement {
+    tooltip()
+        .max_w(move || px(window().width.0 - 2.0 * SPACE_SM))
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().sidebar_border)
+        .rounded(px(RADIUS_CONTROL))
+        .px(px(SPACE_SM))
+        .py(px(SPACE_XS))
+        .child(ui_text(label, UiTextRole::Body))
+}
+
+fn rail_hint(label: SharedString) -> nsh_base::TooltipElement {
+    control_hint(label)
+        .placement(Placement::Right)
+        .disabled(move || !should_collapse_settings_rail(window().width.0))
+}
+
+/// The rail is one Tab stop. Up/Down, Home and End select and focus a category.
+pub fn ui_nav_tabs(items: impl IntoElement) -> impl IntoElement {
+    tabs()
+        .orientation(Some(Axis::Vertical))
+        .accessibility_label(Some("设置".into()))
+        .w_full()
+        .flex_col()
+        .child(items)
 }
 
 /// Settings navigation rail entry supporting `232px` expanded mode and `54px` (`52–56px`) icon
 /// collapse at `<= 760px` with `DESIGN.md`'s `3px` terracotta left accent selection indicator.
 pub fn ui_nav_rail_item<F>(
     label: impl Into<SharedString>,
-    icon_text: impl Into<SharedString>,
+    icon: UiRailIcon,
     selected: impl IntoReactive<bool>,
-    collapsed: impl IntoReactive<bool>,
+    focus_target: ElementRef,
     on_press: F,
 ) -> impl IntoElement
 where
     F: Fn() + 'static,
 {
     let label = label.into();
-    let icon_text = icon_text.into();
     let selected = selected.into_reactive();
     let selected_prop = selected.clone();
+    let tab_stop = selected.clone();
     let selected_indicator = selected.clone();
     let selected_icon = selected.clone();
     let selected_label = selected;
-    let collapsed = collapsed.into_reactive();
-    let collapsed_layout = collapsed.clone();
-    let collapsed_label = collapsed;
+    let collapsed = move || should_collapse_settings_rail(window().width.0);
 
-    button()
+    tab()
+        .element_ref(&focus_target)
         .accessibility_label(Some(label.clone()))
-        .accessibility_hint(Some(label.clone()))
+        .tooltip(rail_hint(label.clone()))
+        // The embedded view survives closing. Its previous roving focus must
+        // not prevent the newly selected tab from accepting focus on reopen.
+        .focusable(move || tab_stop.get())
         .selected(move || selected_prop.get())
-        .on_press(on_press)
+        .on_press(move || {
+            on_press();
+            if input_modality() == Some(nsh_core::platform::InputModality::Pointer) {
+                focus_target.focus();
+            }
+        })
         .w_full()
-        .h(px(36.0))
+        .min_h(px(40.0))
+        .border_2()
+        .border_color(AdaptiveColor::TRANSPARENT)
         .px(px(SPACE_SM))
         .rounded(px(RADIUS_CONTROL))
         .flex_row()
         .items_center()
         .gap(px(SPACE_SM))
-        .style_when(
-            move || collapsed_layout.get(),
-            |s| s.justify_center().px(px(SPACE_XS)).gap(px(SPACE_XS)),
-        )
+        .style_when(collapsed, |s| {
+            s.justify_center().px(px(0.0)).gap(px(SPACE_XS))
+        })
         .bg(AdaptiveColor::TRANSPARENT)
         .selected_style(|s| s.bg(move || theme().sidebar_accent))
         .hover(|s| s.bg(move || theme().accent))
@@ -434,26 +583,14 @@ where
                     }
                 }),
         )
-        .child(
-            view()
-                .w(px(20.0))
-                .h(px(20.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    text(icon_text)
-                        .text_size(px(BODY_PX))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if selected_icon.get() {
-                                theme().sidebar_primary
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                ),
-        )
-        .child(when(move || !collapsed_label.get(), {
+        .child(rail_icon(icon).text_color(move || {
+            if selected_icon.get() {
+                theme().sidebar_primary
+            } else {
+                theme().muted_foreground
+            }
+        }))
+        .child(when(move || !collapsed(), {
             let label = label.clone();
             let selected_label = selected_label.clone();
             move || {
@@ -485,8 +622,13 @@ where
 {
     let invalid_border = invalid.into_reactive();
     let invalid_focus = invalid_border.clone();
+    let invalid_state = invalid_border.clone();
 
     input()
+        .accessibility_state(move || nsh_core::AccessibilityState {
+            invalid: invalid_state.get(),
+            ..Default::default()
+        })
         .value(value)
         .placeholder(placeholder)
         .placeholder_color(move || color(theme().muted_foreground))
@@ -598,8 +740,12 @@ where
             text(label)
                 .text_size(px(BODY_PX))
                 .font_weight(FontWeight::NORMAL)
-                .text_color(move || theme().primary)
-                .hover(|s| s.underline()),
+                .text_color(move || {
+                    theme()
+                        .color("accent-text")
+                        .unwrap_or_else(|| theme().foreground)
+                })
+                .underline(),
         )
 }
 
@@ -692,19 +838,6 @@ const TREE_GUIDE_X: f32 = TREE_FOCUS + SPACE_XS + TREE_GLYPH / 2.0;
 fn max_tree_indent(width: f32) -> f32 {
     // Leave the row's glyph, name, dot and trailing action usable at any depth.
     ((width - 124.0) / TREE_STEP).floor().max(0.0) * TREE_STEP
-}
-
-fn tree_name_hint(label: SharedString) -> AnyElement {
-    tooltip()
-        .max_w(move || px(window().width.0 - 2.0 * SPACE_SM))
-        .bg(move || theme().background)
-        .border_1()
-        .border_color(move || theme().sidebar_border)
-        .rounded(px(RADIUS_CONTROL))
-        .px(px(SPACE_SM))
-        .py(px(SPACE_XS))
-        .child(ui_text(label, UiTextRole::Body))
-        .into_element()
 }
 
 /// Vertical `1px` tree indent guides (`theme().sidebar_border`) per nesting level.
@@ -822,7 +955,7 @@ where
         .child(
             button()
                 .accessibility_label(Some(a11y_label))
-                .tooltip(tree_name_hint(label.clone()))
+                .tooltip(control_hint(label.clone()))
                 .expanded(Some(is_expanded))
                 .on_press(on_toggle)
                 .flex_1()
@@ -946,7 +1079,7 @@ where
         .child(
             button()
                 .accessibility_label(Some(label.clone()))
-                .tooltip(tree_name_hint(label.clone()))
+                .tooltip(control_hint(label.clone()))
                 .selected(is_active)
                 .on_press(on_select)
                 .flex_1()
@@ -1019,31 +1152,13 @@ pub const fn settings_rail_width(viewport_width: f32) -> f32 {
     }
 }
 
-/// Computes remaining label width inside a setting card given content width, trailing control width, and gap.
-pub fn setting_card_remaining_label_width(
-    card_content_width: f32,
-    control_width: f32,
-    gap: f32,
-) -> f32 {
-    (card_content_width - control_width - gap).max(0.0)
-}
-
-/// Returns `true` when remaining label width drops below `120px` so the trailing control wraps onto its own row.
-pub const fn should_wrap_setting_card(remaining_label_width: f32) -> bool {
-    remaining_label_width < SETTING_LABEL_WRAP_MIN_WIDTH
-}
-
 #[cfg(test)]
 mod tests {
     use mosaic_core::theme::{
-        SETTING_LABEL_WRAP_MIN_WIDTH, SETTINGS_RAIL_BREAKPOINT, SETTINGS_RAIL_COLLAPSED_WIDTH,
-        SETTINGS_RAIL_WIDTH,
+        SETTINGS_RAIL_BREAKPOINT, SETTINGS_RAIL_COLLAPSED_WIDTH, SETTINGS_RAIL_WIDTH,
     };
 
-    use super::{
-        setting_card_remaining_label_width, settings_rail_width, should_collapse_settings_rail,
-        should_wrap_setting_card,
-    };
+    use super::{settings_rail_width, should_collapse_settings_rail};
 
     #[test]
     fn deep_tree_keeps_whole_guides_and_space_for_label_dot_and_remove() {
@@ -1078,25 +1193,5 @@ mod tests {
         );
         assert_eq!(settings_rail_width(761.0), SETTINGS_RAIL_WIDTH);
         assert_eq!(settings_rail_width(900.0), 232.0);
-    }
-
-    #[test]
-    fn setting_card_wraps_trailing_control_when_remaining_label_width_below_120px() {
-        assert!(!should_wrap_setting_card(SETTING_LABEL_WRAP_MIN_WIDTH));
-        assert!(!should_wrap_setting_card(120.0));
-        assert!(!should_wrap_setting_card(240.0));
-        assert!(should_wrap_setting_card(119.9));
-        assert!(should_wrap_setting_card(0.0));
-
-        let narrow_remaining = setting_card_remaining_label_width(400.0, 280.0, 16.0);
-        assert_eq!(narrow_remaining, 104.0);
-        assert!(should_wrap_setting_card(narrow_remaining));
-
-        let wide_remaining = setting_card_remaining_label_width(520.0, 280.0, 16.0);
-        assert_eq!(wide_remaining, 224.0);
-        assert!(!should_wrap_setting_card(wide_remaining));
-
-        // Clamps negative overflow to 0.0
-        assert_eq!(setting_card_remaining_label_width(200.0, 260.0, 16.0), 0.0);
     }
 }

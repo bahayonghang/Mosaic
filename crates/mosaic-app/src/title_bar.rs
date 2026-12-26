@@ -1,33 +1,39 @@
 //! Uncached `32px` custom Windows title bar with `PixelMark`, continuous drag strip, persistent
-//! Settings/About trigger, and `46×32` native Windows 11 Snap Layouts controls.
+//! Settings launcher, and `46×32` native Windows 11 Snap Layouts controls.
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, WindowControlArea, anchored,
-    component::{Icon, IconName, Sizable as _},
+    assets::IconName as LucideIcon,
+    component::{
+        Icon, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
     deferred, div, point,
     prelude::FluentBuilder as _,
     px,
 };
 use mosaic_core::{
-    material::{MaterialInput, ResolvedMaterial},
+    material::ResolvedMaterial,
     theme::{BODY_LINE_HEIGHT, CAPTION_BUTTON_WIDTH, RADIUS_CONTROL, TITLEBAR_HEIGHT, ThemeTokens},
 };
 
 use crate::{
-    pixel_mark::pixel_mark_sm, settings_popover::render_settings_popover, shell::MosaicShell,
-    sidebar_host::render_sidebar_chrome_toggle, theme_bridge::to_gpui_hsla,
-    toolbar::command::text_width,
+    overlay_guard::TITLEBAR_SETTINGS_TRIGGER_ID,
+    pixel_mark::pixel_mark_sm,
+    shell::MosaicShell,
+    sidebar_host::render_sidebar_chrome_toggle,
+    theme_bridge::to_gpui_hsla,
+    toolbar::command::{HintedButton, label, text_width},
 };
 
 /// Snapshot of shell state needed to paint the uncached `32px` title bar.
 pub struct TitleBarProps<'a> {
     pub shell: WeakEntity<MosaicShell>,
-    pub material: &'a MaterialInput,
     pub resolved: &'a ResolvedMaterial,
-    pub font_probe_summary: &'a str,
+    pub overlay_active: bool,
     pub settings_trigger_focus: FocusHandle,
     pub has_open_documents: bool,
     pub sidebar_collapsed: bool,
@@ -198,14 +204,23 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut 
                 })
                 .test_support(),
         )
-        .child(render_settings_popover(
-            props.shell,
-            props.material,
-            props.resolved,
-            props.font_probe_summary,
-            &props.settings_trigger_focus,
-            labels,
-        ))
+        .when(!props.overlay_active, |row| {
+            let shell = props.shell;
+            let button = Button::new(TITLEBAR_SETTINGS_TRIGGER_ID)
+                .ghost()
+                .with_size(px(22.0))
+                .h(px(28.0))
+                .icon(Icon::new(LucideIcon::Settings))
+                .when_some(labels, |b, em| b.px(px(8.0)).child(label("设置", em)))
+                .when(labels.is_none(), |b| b.w(px(32.0)))
+                .on_click(move |_, window, cx| {
+                    let _ = shell.update(cx, |s, cx| s.open_settings(window, cx));
+                });
+            row.child(
+                HintedButton::new(TITLEBAR_SETTINGS_TRIGGER_ID, button, "设置", &tokens)
+                    .track_focus(&props.settings_trigger_focus),
+            )
+        })
         .child(
             div()
                 .h_full()

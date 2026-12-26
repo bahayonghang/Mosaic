@@ -21,12 +21,12 @@ Do not duplicate any of the following rules in a second file:
 | Concern | Single Source of Truth | Consumers |
 |---------|------------------------|-----------|
 | Colour palette, typography scale, radii, 4px spacing, chrome dimensions, `PixelMark` grid | `crates/mosaic-core/src/theme.rs` | `theme_bridge.rs`, `root_plugin.rs`, `mosaic-nsh/src/ui.rs`, `title_bar.rs`, `toolbar.rs`, `status_bar.rs`, `sidebar_host.rs` |
-| Windows R1 Material Tier & supported OS backdrops | `crates/mosaic-core/src/material.rs` | `shell.rs`, `settings_popover.rs`, `settings_surface.rs` |
+| Windows R1 Material Tier & supported OS backdrops | `crates/mosaic-core/src/material.rs` | `shell.rs`, `settings_surface.rs` |
 | Export suffix validation & live filename preview | `crates/mosaic-core/src/settings.rs` (`validate_and_normalize_export_suffix`, `format_export_filename_preview`) | `export.rs`, `pdf.rs`, `export_actions.rs`, `settings_surface.rs` |
 | Non-Overwriting collision naming & `same-file` overwrite protection | `crates/mosaic-core/src/export.rs` (`assert_distinct_from_source`, `write_collision_safe_with`, `write_save_as_with`) | Image export (`export.rs`) **and** PDF export (`pdf.rs`) |
 | Supported media extensions & canonical Windows path keys | `crates/mosaic-core/src/import_scanner.rs` + `workspace.rs` (`canonical_path_key`) | `import_actions.rs`, `workspace.rs`, `export.rs` |
 | Mosaic slider limits, default sizes, brush stepping & dirty-grid snapping | `crates/mosaic-core/src/mosaic_types.rs` | `mosaic.rs`, `pdf.rs`, `toolbar.rs`, `viewport.rs`, `shell.rs` |
-| Narrow NSH controls over `nsh/base` | `crates/mosaic-nsh/src/ui.rs` | `empty_state.rs`, `folder_tree.rs`, `settings_surface.rs`, `about_surface.rs`, `confirm_dialog.rs` |
+| Narrow NSH controls over `nsh/base` | `crates/mosaic-nsh/src/ui.rs` | `empty_state.rs`, `folder_tree.rs`, `settings_surface.rs`, `confirm_dialog.rs` |
 | Theme projection into GPUI & NSH `Hsla` | `crates/mosaic-app/src/theme_bridge.rs` | `shell.rs`, `root_plugin.rs`, `title_bar.rs`, `toolbar.rs`, `viewport.rs`, `status_bar.rs`, `page_nav.rs` |
 | Pinned PDFium `chromium/8179` URLs & SHA-256 digests | `scripts/fetch_pdfium.py` (+ `MANIFEST.json`) | `just fetch-pdfium`, `scripts/package_windows.py` |
 

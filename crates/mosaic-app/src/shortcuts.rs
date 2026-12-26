@@ -68,7 +68,7 @@ pub struct ShortcutContext<'a> {
 /// Routing decision produced by [`route_key_down`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutDecision {
-    /// Suppressed because an overlay (`Settings`/`About`/`ConfirmDialog`) or text input holds focus.
+    /// Suppressed because an overlay (`Settings`/`ConfirmDialog`) or text input holds focus.
     Suppressed,
     /// Matched workspace shortcut ready to execute.
     Execute(WorkspaceShortcut),
@@ -446,7 +446,7 @@ mod tests {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            match self.overlay_guard.handle_key_down(event, window, cx) {
+            match self.overlay_guard.handle_key_down(event) {
                 OverlayKeyHandling::Dismissed(_) => {
                     cx.stop_propagation();
                     cx.notify();
@@ -605,7 +605,7 @@ mod tests {
     }
 
     /// Seam 3(a): All global workspace shortcuts route cleanly when root/canvas holds focus,
-    /// and are suppressed cleanly whenever a text input or Settings/About/ConfirmDialog overlay
+    /// and are suppressed cleanly whenever a text input or Settings/ConfirmDialog overlay
     /// is active (`#6` AC3).
     #[gpui_kit::test]
     fn seam3_global_shortcuts_route_on_canvas_and_suppress_in_text_input_and_overlays(
@@ -668,17 +668,16 @@ mod tests {
             );
             window.key_up("space", cx);
 
-            // 3. Settings, About, and ConfirmDialog overlays -> ALL shortcuts suppressed.
+            // 3. Settings and ConfirmDialog -> ALL workspace shortcuts suppressed.
             canvas_focus.focus(window, cx);
             window.render_frame(cx);
 
-            for stage in ["settings", "about", "confirm"] {
+            for stage in ["settings", "confirm"] {
                 view.update(cx, |this, cx| {
                     this.dispatched.clear();
                     this.overlay_guard.stack_mut().clear();
                     match stage {
                         "settings" => this.overlay_guard.open_settings(),
-                        "about" => this.overlay_guard.open_about(),
                         _ => this
                             .overlay_guard
                             .open_confirm(ConfirmDialogKind::CloseWindow {

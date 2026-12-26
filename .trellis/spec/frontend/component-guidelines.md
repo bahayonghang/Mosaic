@@ -16,11 +16,11 @@ CI statically scans every production file under `crates/{mosaic-core,mosaic-nsh,
 
 1. **DirectWrite two-weight rule**: Zero `FontWeight::MEDIUM` (`500`). Use only `FontWeight::NORMAL` (`400`) and `FontWeight::SEMIBOLD` (`600`) across GPUI and NSH so mixed Latin/CJK rendering stays crisp on Windows DirectWrite.
 2. **Zero raw colour literals**: No `RgbaColor::solid/rgba`, `AdaptiveColor::new/rgb`, `rgb/rgba/hsla(...)`, `"#RRGGBB"` hex strings, direct `Hsla {` outside `theme_bridge.rs`, or `transparent_black()` outside `root_plugin.rs`.
-3. **Zero `.dropdown_menu(`**: GPUI dropdown menus hardcode drop shadows that create dark halos over Mica. Use flat opaque `.shadow_none()` `Popover` with `1px` `flyout_border` instead (see `settings_popover.rs`, `toolbar.rs`).
+3. **Zero `.dropdown_menu(`**: GPUI dropdown menus hardcode drop shadows that create dark halos over Mica. Use a flat opaque surface with `1px` `flyout_border` instead (see `toolbar.rs`).
 4. **Zero unguarded `Tooltip::new(`**: Avoid raw tooltip popups with unstyled shadows; rely on button `.tooltip(...)` / accessible labels and flat styling.
 5. **Uncached `32px` custom title bar**: Zero `.cached(` calls in `crates/mosaic-app/src/title_bar.rs`. Caching the title bar breaks live per-frame `WindowControlArea::Drag` and `46×32` `Min`/`Max`/`Close` hitboxes needed for Windows 11 Snap Layouts.
 6. **Zero `PointerEvents::None` inside `.style_when(...)` in `crates/mosaic-nsh/src/`**: Guards against the `nsh-core` class-cascade pointer lockout footgun using a UTF-8-safe character-window scan.
-7. **Desktop anti-Web-inertia**: Zero `.cursor_pointer()` on desktop command controls in `title_bar.rs`, `settings_popover.rs`, and `mosaic-nsh/src/ui.rs` command buttons. Reserve pointer cursor strictly for external hyperlinks (`ui_external_link`).
+7. **Desktop anti-Web-inertia**: Zero `.cursor_pointer()` on desktop command controls in `title_bar.rs` and `mosaic-nsh/src/ui.rs`. Reserve the pointer cursor for external hyperlinks.
 
 ## Narrow NSH UI Wrapper (`crates/mosaic-nsh/src/ui.rs`)
 

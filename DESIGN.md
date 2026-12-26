@@ -216,7 +216,9 @@ Switch colourways with `apply style:native-glass --force --palette <preset|hue:N
 - Prefer host OS native variable sans stacks (`Segoe UI Variable`, `SF Pro`, system CJK fallbacks) with tabular numerals (`tnum`) enabled on counters, metrics, and slider readouts.
 - On Windows stock DirectWrite, use `NORMAL` (400) and `SEMIBOLD` (600) only; avoid `500` on mixed Latin/CJK chains.
 
-## Mosaic workbench redesign (agreed, pending implementation)
+## Mosaic workbench redesign
+
+**Implemented:** adaptive workbench, Windows PixelMark resources and one Settings page (外观 / 导出 / 关于). Typography controls and the changed-suffix exit guard are separate milestones. Add 字体与大小 only with working controls.
 
 The 2026-12-26 design review set the following targets, including the typography tokens above. They are **not** a runtime verification record. The migration build uses 13 px body / 12 px metadata, a 40 px command bar, a 28 px status bar and separate Settings, About and appearance flyout surfaces. Prior Windows results below apply only to that build.
 
