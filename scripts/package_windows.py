@@ -13,7 +13,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import shutil
 import struct
 import subprocess
@@ -25,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import check_pixelmark
+from fetch_pdfium import NOTICES, detect_host_arch, sha256_file
 
 FORMAT_ALIASES: dict[str, str] = {
     "nsis": "nsis",
@@ -42,25 +42,6 @@ def rel_posix(path: Path, root: Path) -> str:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return path.name
-
-
-def detect_host_arch() -> str:
-    machine = platform.machine().strip().lower()
-    if machine in ("amd64", "x86_64", "x64"):
-        return "x64"
-    if machine in ("arm64", "aarch64"):
-        return "arm64"
-    raise SystemExit(
-        f"Unsupported host architecture `{platform.machine()}`; pass --arch x64 or --arch arm64."
-    )
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest().lower()
 
 
 def copy_atomic(src: Path, dst: Path) -> None:
@@ -136,7 +117,7 @@ def step1_fetch_and_verify_pdfium(root: Path, arch: str) -> tuple[dict, Path]:
     run_checked(
         [sys.executable, "scripts/fetch_pdfium.py", "--arch", arch],
         cwd=root,
-        label="Step 1: Fetch & verify pinned PDFium",
+        label="Step 1: Stage and verify bundled PDFium offline",
     )
 
     manifest_path = root / "target" / "pdfium" / f"win-{arch}" / "MANIFEST.json"
@@ -193,7 +174,7 @@ def step2_build_and_stage_release(
         print("==> Step 2: Skipping release Cargo build (--skip-build)")
     else:
         run_checked(
-            ["cargo", "build", "--release", "-p", "mosaic-app"],
+            ["cargo", "build", "--frozen", "--release", "-p", "mosaic-app"],
             cwd=root,
             label="Step 2: Build release mosaic-app.exe",
         )
@@ -221,6 +202,33 @@ def step2_build_and_stage_release(
         f"{rel_posix(release_dll, root)} (sha256={actual_sha[:12]}...)"
     )
     return exe_path, release_dll
+
+
+def require_offline_tools(formats: list[str]) -> None:
+    # cargo-packager 0.11.8 otherwise downloads incomplete toolsets, even with Cargo offline.
+    cache = Path(os.environ["LOCALAPPDATA"]) / ".cargo-packager"
+    if "nsis" in formats:
+        nsis = cache / "NSIS"
+        required = (
+            "makensis.exe", "Bin/makensis.exe", "Stubs/lzma-x86-unicode",
+            "Stubs/lzma_solid-x86-unicode", "Plugins/x86-unicode/ApplicationID.dll",
+            "Plugins/x86-unicode/nsis_tauri_utils.dll", "Include/MUI2.nsh",
+            "Include/FileFunc.nsh", "Include/x64.nsh", "Include/nsDialogs.nsh",
+            "Include/WinMessages.nsh",
+        )
+        if not all((nsis / name).is_file() for name in required):
+            raise SystemExit(f"Offline packaging requires a complete NSIS toolset in {nsis}.")
+        plugin = nsis / "Plugins/x86-unicode/nsis_tauri_utils.dll"
+        if hashlib.sha1(plugin.read_bytes()).hexdigest() != "53a7cfaeb6a4a9653d6d5fbff02a3c3b8720130a":
+            raise SystemExit(f"Restore the cargo-packager 0.11.8 plugin locally: {plugin}")
+    if "wix" in formats:
+        wix = cache / "WixTools"
+        required = (
+            "candle.exe", "candle.exe.config", "darice.cub", "light.exe", "light.exe.config",
+            "wconsole.dll", "winterop.dll", "wix.dll", "WixUIExtension.dll", "WixUtilExtension.dll",
+        )
+        if not all((wix / name).is_file() for name in required):
+            raise SystemExit(f"Offline packaging requires a complete WiX toolset in {wix}.")
 
 
 def step3_run_cargo_packager(root: Path, packager_formats: list[str]) -> None:
@@ -302,6 +310,7 @@ class ExpectedPayload:
     frames: dict[int, bytes]
     exe_sha: str
     dll_sha: str
+    notices_sha: str
 
 
 def verify_payload(exe: Path, expected: ExpectedPayload) -> int:
@@ -310,6 +319,9 @@ def verify_payload(exe: Path, expected: ExpectedPayload) -> int:
         raise SystemExit(f"Installer must place pdfium.dll directly beside {exe.name}.")
     if sha256_file(dll) != expected.dll_sha:
         raise SystemExit("Bundled pdfium.dll differs from the pinned library.")
+    notices = exe.with_name(NOTICES)
+    if not notices.is_file() or sha256_file(notices) != expected.notices_sha:
+        raise SystemExit(f"Missing or incorrect bundled {NOTICES}.")
     group = check_pixelmark.verify_executable(exe, expected.frames)
     if sha256_file(exe) != expected.exe_sha:
         raise SystemExit(f"Packaged {exe.name} differs from the verified release build.")
@@ -361,7 +373,7 @@ def verify_nsis_installer(
         raise SystemExit(f"NSIS archive root is missing `{exe_name}` or `pdfium.dll`.")
     with tempfile.TemporaryDirectory(prefix="mosaic-nsis-inspect-") as tmp:
         run_checked(
-            [seven_zip, "x", "-y", f"-o{tmp}", str(installer_path), exe_name, "pdfium.dll"],
+            [seven_zip, "x", "-y", f"-o{tmp}", str(installer_path), exe_name, "pdfium.dll", NOTICES],
             cwd=root, label="Extract NSIS application and PDFium", capture=True,
         )
         payload_group = verify_payload(Path(tmp) / exe_name, expected)
@@ -527,6 +539,7 @@ def step4_isolated_staging_smoke(
         [
             "cargo",
             "test",
+            "--frozen",
             "--release",
             "-p",
             "mosaic-core",
@@ -581,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     root = repo_root()
     arch = args.arch or detect_host_arch()
     packager_formats = parse_formats(args.formats)
+    os.environ["CARGO_NET_OFFLINE"] = "true"
+    require_offline_tools(packager_formats)
     config = load_packager_config(root)
 
     version = str(config["version"])
@@ -598,7 +613,8 @@ def main(argv: list[str] | None = None) -> int:
     frames = check_pixelmark.verify_source()
     release_group = check_pixelmark.verify_executable(exe_path, frames)
     expected = ExpectedPayload(
-        frames=frames, exe_sha=sha256_file(exe_path), dll_sha=str(manifest["dll_sha256"]).lower()
+        frames=frames, exe_sha=sha256_file(exe_path), dll_sha=manifest["dll_sha256"],
+        notices_sha=manifest["notices_sha256"],
     )
     step3_run_cargo_packager(root, packager_formats)
 

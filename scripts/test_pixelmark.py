@@ -75,15 +75,23 @@ class PixelMarkResources(unittest.TestCase):
             verify_executable(self.path, self.icons)
 
     def test_payload_must_match_both_release_executable_and_pinned_dll(self):
-        from package_windows import ExpectedPayload, sha256_file, verify_payload
+        from fetch_pdfium import NOTICES, sha256_file
+        from package_windows import ExpectedPayload, verify_payload
 
         self.write_pe({1: self.icons})
         dll = self.path.with_name("pdfium.dll")
         dll.write_bytes(b"neutral DLL fixture")
+        notices = self.path.with_name(NOTICES)
+        notices.write_bytes(b"PDFium license fixture")
         expected = ExpectedPayload(
-            frames=self.icons, exe_sha=sha256_file(self.path), dll_sha=sha256_file(dll)
+            frames=self.icons, exe_sha=sha256_file(self.path), dll_sha=sha256_file(dll),
+            notices_sha=sha256_file(notices),
         )
         self.assertEqual(verify_payload(self.path, expected), 1)
+        notices.unlink()
+        with self.assertRaisesRegex(SystemExit, "LICENSES"):
+            verify_payload(self.path, expected)
+        notices.write_bytes(b"PDFium license fixture")
         dll.write_bytes(b"another DLL")
         with self.assertRaisesRegex(SystemExit, "pdfium"):
             verify_payload(self.path, expected)

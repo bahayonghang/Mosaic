@@ -36,6 +36,10 @@ main = true
 src = "target/release/pdfium.dll"
 target = "pdfium.dll"
 
+[[resources]]
+src = "target/release/PDFium-LICENSES.txt"
+target = "PDFium-LICENSES.txt"
+
 [windows]
 allow-downgrades = true
 
