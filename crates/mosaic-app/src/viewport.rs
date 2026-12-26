@@ -115,10 +115,15 @@ impl ViewportState {
         }
     }
 
-    /// Fits and centers the image cleanly inside `(vp_w, vp_h)` without upscaling past `100%`.
-    pub fn fit_to_viewport(&mut self, vp_w: f32, vp_h: f32) {
+    /// Update the layout bounds without changing the document transform or fit mode.
+    pub(crate) fn update_extents(&mut self, vp_w: f32, vp_h: f32) {
         self.viewport_width = if vp_w.is_finite() { vp_w.max(0.0) } else { 0.0 };
         self.viewport_height = if vp_h.is_finite() { vp_h.max(0.0) } else { 0.0 };
+    }
+
+    /// Fits and centers the image cleanly inside `(vp_w, vp_h)` without upscaling past `100%`.
+    pub fn fit_to_viewport(&mut self, vp_w: f32, vp_h: f32) {
+        self.update_extents(vp_w, vp_h);
         self.is_fitted = true;
 
         let (dw, dh) = self.display_dimensions();
@@ -147,13 +152,10 @@ impl ViewportState {
     /// Updates viewport dimensions; automatically re-fits while `is_fitted == true` and preserves
     /// manual zoom/pan otherwise.
     pub fn on_viewport_resize(&mut self, vp_w: f32, vp_h: f32) {
-        let safe_w = if vp_w.is_finite() { vp_w.max(0.0) } else { 0.0 };
-        let safe_h = if vp_h.is_finite() { vp_h.max(0.0) } else { 0.0 };
         if self.is_fitted {
-            self.fit_to_viewport(safe_w, safe_h);
+            self.fit_to_viewport(vp_w, vp_h);
         } else {
-            self.viewport_width = safe_w;
-            self.viewport_height = safe_h;
+            self.update_extents(vp_w, vp_h);
         }
     }
 

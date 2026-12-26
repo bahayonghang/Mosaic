@@ -89,7 +89,13 @@ impl PlatformTextSystem for Glyphs {
         let glyphs = line
             .runs
             .iter()
-            .flat_map(|r| r.glyphs.iter().map(|g| (r.font_id, g.id)))
+            .flat_map(|r| {
+                // Spaces advance the pen but produce no raster request.
+                r.glyphs
+                    .iter()
+                    .filter(|g| !text.as_bytes()[g.index].is_ascii_whitespace())
+                    .map(|g| (r.font_id, g.id))
+            })
             .collect();
         if let Some(first) = runs.first() {
             self.lines.lock().unwrap().push(Run {

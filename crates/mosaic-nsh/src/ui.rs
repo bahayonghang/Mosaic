@@ -160,7 +160,7 @@ fn styled_button_core<F>(
     size: UiButtonSize,
     disabled: impl IntoReactive<bool>,
     state: UiControlState,
-    with_selected_style: bool,
+    glyph: Option<&'static str>,
     on_press: F,
 ) -> impl IntoElement
 where
@@ -172,8 +172,12 @@ where
         UiButtonSize::Md => (px(SPACE_LG), px(SPACE_SM)),
     };
 
+    let caption = glyph
+        .map(SharedString::from)
+        .unwrap_or_else(|| label.clone());
     let base = button()
-        .accessibility_label(Some(label.clone()))
+        .when_some(glyph, |b, _| b.tooltip(control_hint(label.clone())))
+        .accessibility_label(Some(label))
         .disabled(move || disabled.get())
         .selected(state.selected)
         .busy(state.busy)
@@ -211,7 +215,7 @@ where
         })
         .disabled_style(move |s| s.opacity(0.45))
         .child(
-            sized_text(label, UiTextRole::Body)
+            sized_text(caption, UiTextRole::Body)
                 .font_weight(match variant {
                     UiButtonVariant::Primary => FontWeight::SEMIBOLD,
                     UiButtonVariant::Secondary | UiButtonVariant::Ghost => FontWeight::NORMAL,
@@ -223,7 +227,7 @@ where
                 }),
         );
 
-    if with_selected_style {
+    if state.selected {
         base.selected_style(move |s| {
             s.bg(move || theme().sidebar_accent)
                 .border_color(move || theme().ring)
@@ -257,7 +261,7 @@ where
         size,
         state.disabled || state.busy,
         state,
-        true,
+        None,
         on_press,
     )
 }
@@ -280,7 +284,25 @@ where
         size,
         disabled,
         UiControlState::default(),
-        false,
+        None,
+        on_press,
+    )
+}
+
+/// A compact stepper command with a full name on hover, focus and for assistive tech.
+pub fn ui_step_button(
+    glyph: &'static str,
+    label: &'static str,
+    disabled: impl IntoReactive<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    styled_button_core(
+        label.into(),
+        UiButtonVariant::Secondary,
+        UiButtonSize::Sm,
+        disabled,
+        UiControlState::default(),
+        Some(glyph),
         on_press,
     )
 }
@@ -455,6 +477,7 @@ pub fn ui_setting_card(
 pub enum UiRailIcon {
     Back,
     Appearance,
+    Typography,
     Export,
     About,
 }
@@ -463,6 +486,7 @@ fn rail_icon(icon: UiRailIcon) -> CanvasView {
     let path = match icon {
         UiRailIcon::Back => "M17 10H3M9 4L3 10L9 16",
         UiRailIcon::Appearance => "M10 2A8 8 0 1 0 18 10H14C10 10 9 8 10 5ZM14 3V7M12 5H16",
+        UiRailIcon::Typography => "M2 6V4H14V6M8 4V16M5 16H11M13 10V9H18V10M15.5 9V16",
         UiRailIcon::Export => "M10 2V13M6 9L10 13L14 9M3 13V17H17V13",
         UiRailIcon::About => "M10 2A8 8 0 1 0 10 18A8 8 0 1 0 10 2M10 9V14M10 6V6.5",
     };

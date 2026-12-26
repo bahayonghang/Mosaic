@@ -13,7 +13,8 @@
 ## Type and measurement
 
 - `mosaic_core::theme` owns the logical sizes: body and actual command labels 15, metadata and numeric readouts 14, group headings 17, page headings 24. Use relative leading (1.5, 1.4, 1.4, 1.25 respectively) and weights 400/600. A compact control may reduce padding, not its label.
-- `MosaicShell::sync_typography` combines body size and Windows accessibility text enlargement once. GPUI Kit sets the effective body as `rem`; use `META_REM` and `TITLE_REM` for secondary roles. NSH receives the same ratio to the default body via `AppView::set_font_scale` on every surface. NSH logical text tokens stay unscaled. Never apply monitor DPI, app zoom or document zoom to this calculation.
+- `MosaicShell::sync_typography` combines `AppSettings.ui_font_size` and Windows accessibility text enlargement once. GPUI Kit sets the effective body as `rem`; use `META_REM` and `TITLE_REM` for secondary roles. NSH receives the same ratio to the default body via `AppView::set_font_scale` on every surface. NSH logical text tokens stay unscaled. Never apply monitor DPI, app zoom or document zoom to this calculation.
+- Apply and retry typography through the live preference path. Size steps, reset and font changes must reflow mounted controls without starting a new Settings session or applying an unsaved suffix.
 - Measure in the current window text style, including the installed family, verified Chinese-first fallback chain, `tnum` and the actual weight. Recompute on reflow; do not cache widths by label alone. Account for fixed icon geometry and rem-based internal gaps. Use the named-icon fallback before a line or its font metrics exceed the fixed caption strip. Keep full filenames recoverable outside it.
 
 ## Static Style Guards (`crates/mosaic-app/tests/style_guard.rs`)

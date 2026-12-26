@@ -18,15 +18,7 @@ fn mount_scaled(
 ) -> (Core<ApproxTextEngine>, MountBatch) {
     let window = Size::new(Points(width), Points(568.0));
     let mut app = Core::new(ApproxTextEngine, window);
-    // Like nsh-engine: the environment informs layout callbacks, the core scales glyphs.
-    app.set_font_scale(font_scale);
-    app.set_environment(Environment {
-        window,
-        font_scale,
-        os: Os::Windows,
-        idiom: Idiom::Desktop,
-        ..Default::default()
-    });
+    apply_font_scale(&mut app, window, font_scale);
     let mut access = nsh_core::access::Access::default();
     access.declared.host.push(channel.to_owned());
     app.set_access(access.into());
@@ -36,6 +28,18 @@ fn mount_scaled(
     app.mount_root(&root);
     let batch = app.commit().expect("surface mounted");
     (app, batch)
+}
+
+fn apply_font_scale(app: &mut Core<ApproxTextEngine>, window: Size<Points>, font_scale: f32) {
+    // Like nsh-engine: the environment informs layout callbacks, the core scales glyphs.
+    app.set_font_scale(font_scale);
+    app.set_environment(Environment {
+        window,
+        font_scale,
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        ..Default::default()
+    });
 }
 
 pub fn control(batch: &MountBatch, label: &str) -> Option<NodeId> {
@@ -57,7 +61,12 @@ pub fn text_contains(batch: &MountBatch, fragment: &str) -> bool {
 }
 
 /// Inspect the actual runs handed to the renderer, not their parent control or its theme.
-fn check_run(app: &Core<ApproxTextEngine>, batch: &MountBatch, label: &str, px: f32) {
+fn check_run(
+    app: &Core<ApproxTextEngine>,
+    batch: &MountBatch,
+    label: &str,
+    px: f32,
+) -> nsh_core::Measurement {
     let (id, style) = batch
         .items
         .iter()
@@ -78,6 +87,7 @@ fn check_run(app: &Core<ApproxTextEngine>, batch: &MountBatch, label: &str, px: 
         bounds.frame.size.height.0 + 1.0 >= style.line_height.0,
         "{label}: {bounds:?}"
     );
+    bounds
 }
 
 #[test]
@@ -135,6 +145,64 @@ fn commands_and_headings_reach_the_renderer_without_a_compact_discount() {
             );
             let about = app.commit().unwrap();
             check_run(&app, &about, "系统信息", 17.0 * scale);
+        }
+    }
+}
+
+#[test]
+fn typography_preview_reflows_in_place_and_keeps_the_logical_value_at_large_os_scale() {
+    use crate::settings_surface::{
+        SETTINGS_ACTION_CHANNEL, SETTINGS_STATE_EVENT, SettingsSurface, SettingsSurfaceState,
+    };
+    for width in [400.0, 480.0, 760.0, 761.0, 900.0, 1280.0] {
+        let (mut app, page) = mount(
+            Root::of::<SettingsSurface>(),
+            SETTINGS_ACTION_CHANNEL,
+            width,
+        );
+        let tab = control(&page, "字体与大小").unwrap();
+        app.component_event(tab, EventKind::Press, &EventPayload::None);
+        let details = app.commit().unwrap();
+        let decrease = control(&details, "减小字号").unwrap();
+        let increase = control(&details, "增大字号").unwrap();
+        let reset = control(&details, "恢复默认").unwrap();
+        check_run(&app, &details, "PDF 第 3 页，共 12 页", 15.0);
+        for (ui_font_size, scale) in [(14, 14.0 / 15.0), (20, 2.0), (15, 1.0)] {
+            let state = SettingsSurfaceState {
+                ui_font_size,
+                ..Default::default()
+            };
+            app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(state).unwrap());
+            apply_font_scale(&mut app, Size::new(Points(width), Points(568.0)), scale);
+            let update = app.commit().unwrap();
+            check_run(&app, &update, "字体与大小", 24.0 * scale);
+            let setting_label = check_run(&app, &update, "界面字号", 17.0 * scale);
+            check_run(&app, &update, "PDF 第 3 页，共 12 页", 15.0 * scale);
+            check_run(&app, &update, "报告_Q2_2026.pdf", 14.0 * scale);
+            check_run(&app, &update, &format!("{ui_font_size} px"), 14.0 * scale);
+            check_run(&app, &update, "恢复默认", 15.0 * scale);
+            let first = app.measure(decrease).unwrap();
+            let wrapped =
+                first.page.y.0 >= setting_label.page.y.0 + setting_label.frame.size.height.0;
+            if width == 400.0 {
+                assert!(wrapped, "insufficient label space at scale {scale}");
+            } else if !wrapped {
+                assert!(
+                    first.page.x.0 - setting_label.page.x.0 >= 120.0 + 16.0,
+                    "{width} at {scale}: {first:?}, {setting_label:?}"
+                );
+            }
+            for id in [tab, decrease, increase, reset] {
+                let bounds = app.measure(id).unwrap();
+                assert!(
+                    bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= width,
+                    "{width} at {scale}: {bounds:?}"
+                );
+                assert!(
+                    bounds.page.y.0 + bounds.frame.size.height.0 <= 568.0,
+                    "{width} at {scale}: {bounds:?}"
+                );
+            }
         }
     }
 }

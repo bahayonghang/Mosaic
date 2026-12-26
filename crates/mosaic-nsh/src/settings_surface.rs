@@ -1,4 +1,4 @@
-//! In-window Settings, including appearance, export naming and About.
+//! In-window Settings, including appearance, typography, export naming and About.
 //!
 //! Consumes exclusively `crate::ui::*` narrow wrapper primitives (zero direct `nsh_base` imports,
 //! zero raw colour literals) and communicates with the GPUI Kit Host Shell over `on_host_event`
@@ -6,8 +6,8 @@
 
 use mosaic_core::material::{BackdropPreference, supported_backdrops};
 use mosaic_core::settings::{
-    AppSettings, DEFAULT_EXPORT_SUFFIX, ExportSuffixError, format_export_filename_preview,
-    validate_and_normalize_export_suffix,
+    AppSettings, DEFAULT_EXPORT_SUFFIX, DEFAULT_UI_FONT_SIZE, ExportSuffixError, MAX_UI_FONT_SIZE,
+    MIN_UI_FONT_SIZE, format_export_filename_preview, validate_and_normalize_export_suffix,
 };
 use mosaic_core::theme::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeMode};
 use nsh_core::prelude::*;
@@ -18,7 +18,8 @@ use crate::ui::{
     should_collapse_settings_rail, ui_action_button, ui_button, ui_card, ui_divider,
     ui_external_link, ui_nav_rail, ui_nav_rail_item, ui_nav_tabs, ui_option_button,
     ui_option_group, ui_pixel_mark_lg, ui_scroll_canvas, ui_selectable_text, ui_setting_card,
-    ui_settings_back, ui_settings_error, ui_switch, ui_text, ui_text_input,
+    ui_settings_back, ui_settings_error, ui_step_button, ui_switch, ui_tabular_meta_text, ui_text,
+    ui_text_input,
 };
 
 /// Host-to-NSH event carrying the authoritative settings snapshot.
@@ -36,6 +37,7 @@ pub const MOSAIC_REPOSITORY_URL: &str = "https://github.com/bahayonghang/Mosaic"
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsCategory {
     Appearance,
+    Typography,
     Export,
     About,
 }
@@ -44,6 +46,7 @@ impl SettingsCategory {
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "外观",
+            Self::Typography => "字体与大小",
             Self::Export => "导出",
             Self::About => "关于",
         }
@@ -57,6 +60,7 @@ pub struct SettingsSurfaceState {
     pub theme: ThemeMode,
     pub backdrop: BackdropPreference,
     pub reduce_transparency: bool,
+    pub ui_font_size: u8,
     pub windows_build: Option<u32>,
     #[serde(default)]
     pub material_override_note: Option<String>,
@@ -88,6 +92,7 @@ impl SettingsSurfaceState {
             theme: settings.theme,
             backdrop: settings.backdrop,
             reduce_transparency: settings.reduce_transparency,
+            ui_font_size: settings.ui_font_size,
             windows_build,
             material_override_note,
             effective_material: "尚未检测".to_owned(),
@@ -134,6 +139,8 @@ pub enum SettingsSurfaceAction {
     SetTheme { theme: ThemeMode },
     SetBackdrop { backdrop: BackdropPreference },
     SetReduceTransparency { enabled: bool },
+    SetFontSize { size: u8 },
+    ResetTypography,
     Retry,
     OpenRepository,
     Exit { intent: SettingsExit },
@@ -279,6 +286,86 @@ const fn backdrop_label(pref: BackdropPreference) -> &'static str {
         BackdropPreference::Acrylic => "Acrylic",
         BackdropPreference::Solid => "纯色",
     }
+}
+
+fn typography_section(draft: Signal<SettingsDraftState>) -> View {
+    let size = computed(move || draft.with(|state| state.committed.ui_font_size));
+    let readout = computed(move || SharedString::from(format!("{} px", size.get())));
+    let step = move |delta: i8| {
+        // Use the latest local choice even when two presses precede the host reply.
+        let size = draft.with_untracked(|s| s.committed.ui_font_size.saturating_add_signed(delta));
+        if (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(&size) {
+            draft.update(|s| s.committed.ui_font_size = size);
+            post_settings_action(draft, SettingsSurfaceAction::SetFontSize { size });
+        }
+    };
+    let stepper = view()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .child(ui_step_button(
+            "−",
+            "减小字号",
+            move || size.get() == MIN_UI_FONT_SIZE,
+            move || step(-1),
+        ))
+        .child(
+            view()
+                .accessible(true)
+                .role(AccessibilityRole::Status)
+                // GPUI exposes a status by name, unlike interactive range controls.
+                .label(move || SharedString::from(format!("界面字号：{}", readout.get())))
+                .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+                .accessibility_value(move || {
+                    Some(nsh_core::AccessibilityValue {
+                        min: Some(MIN_UI_FONT_SIZE.into()),
+                        max: Some(MAX_UI_FONT_SIZE.into()),
+                        now: Some(size.get().into()),
+                        ..Default::default()
+                    })
+                })
+                .child(ui_tabular_meta_text(move || readout.get())),
+        )
+        .child(ui_step_button(
+            "+",
+            "增大字号",
+            move || size.get() == MAX_UI_FONT_SIZE,
+            move || step(1),
+        ));
+    let control = ui_setting_card(
+        "界面字号",
+        Some("只调整界面文字，不改变文档缩放。".into()),
+        view()
+            .flex_row()
+            .flex_wrap()
+            .max_w_full()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(stepper)
+            .child(ui_button(
+                "恢复默认",
+                UiButtonVariant::Secondary,
+                UiButtonSize::Sm,
+                move || {
+                    draft.update(|s| s.committed.ui_font_size = DEFAULT_UI_FONT_SIZE);
+                    post_settings_action(draft, SettingsSurfaceAction::ResetTypography);
+                },
+            )),
+    );
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SPACE_MD))
+        .child(control)
+        .child(
+            ui_card()
+                .w_full()
+                .p(px(SPACE_LG))
+                .gap(px(SPACE_SM))
+                .child(ui_text("预览", UiTextRole::Title))
+                .child(ui_selectable_text("PDF 第 3 页，共 12 页", UiTextRole::Body).w_full())
+                .child(ui_selectable_text("报告_Q2_2026.pdf", UiTextRole::Meta).w_full()),
+        )
 }
 
 fn about_section(draft: Signal<SettingsDraftState>) -> View {
@@ -781,6 +868,11 @@ fn settings_page(
             UiRailIcon::Appearance,
             appearance_tab,
         ),
+        (
+            SettingsCategory::Typography,
+            UiRailIcon::Typography,
+            element_ref(),
+        ),
         (SettingsCategory::Export, UiRailIcon::Export, element_ref()),
         (SettingsCategory::About, UiRailIcon::About, element_ref()),
     ] {
@@ -851,6 +943,10 @@ fn settings_page(
                 .child(when(
                     move || category.get() == SettingsCategory::Appearance,
                     build_appearance_section,
+                ))
+                .child(when(
+                    move || category.get() == SettingsCategory::Typography,
+                    move || typography_section(draft),
                 ))
                 .child(when(
                     move || category.get() == SettingsCategory::Export,
@@ -1038,6 +1134,74 @@ mod tests {
     }
 
     #[test]
+    fn typography_steps_one_pixel_announces_the_value_and_disables_only_the_limit() {
+        let (mut app, page) = mounted(900.0);
+        press(&mut app, control(&page, "字体与大小").unwrap());
+        let details = app.commit().unwrap();
+        let decrease = control(&details, "减小字号").unwrap();
+        let increase = control(&details, "增大字号").unwrap();
+        let reset = control(&details, "恢复默认").unwrap();
+        let assert_value = |batch: &MountBatch, size: u8| {
+            let expected = format!("{size} px");
+            assert!(text_contains(batch, &expected));
+            let announced = format!("界面字号：{expected}");
+            let status = batch.items.iter().find_map(|item| match item {
+                MountItem::ViewProps { props, .. }
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Status =>
+                {
+                    Some(&props.accessibility)
+                }
+                _ => None,
+            });
+            let status = status.expect("announce the changed size");
+            assert_eq!(status.label.as_deref(), Some(announced.as_str()));
+            assert_eq!(status.live_region, nsh_core::LiveRegion::Polite);
+            let value = status.value.as_ref().unwrap();
+            assert_eq!(value.now, Some(f32::from(size)));
+            assert_eq!((value.min, value.max), (Some(14.0), Some(20.0)));
+        };
+        let assert_stop = |batch: &MountBatch, button, enabled| {
+            assert!(
+                batch.items.iter().any(|item| matches!(item,
+                    MountItem::ViewProps { id, props }
+                        if *id == button
+                        && props.accessibility.role == nsh_core::AccessibilityRole::Button
+                        && props.focus_stop(true) == enabled
+                        && props.accessibility.state.disabled != enabled
+                )),
+                "expected {button:?} enabled: {enabled}"
+            );
+        };
+        assert_value(&details, 15);
+        for button in [decrease, increase, reset] {
+            assert_stop(&details, button, true);
+        }
+        for size in [14, 15, 16, 17, 18, 19, 20] {
+            let step = if size == 14 { decrease } else { increase };
+            press(&mut app, step);
+            let update = app.commit().unwrap();
+            assert_value(&update, size);
+            assert_eq!(
+                posts(&mut app),
+                [SettingsSurfaceAction::SetFontSize { size }]
+            );
+            if size == 15 {
+                assert_stop(&update, decrease, true);
+            }
+            if size == 14 || size == 20 {
+                assert_stop(&update, step, false);
+                app.component_event(step, EventKind::Press, &EventPayload::None);
+                assert!(posts(&mut app).is_empty(), "extra step at {size}");
+            }
+        }
+        press(&mut app, reset);
+        let restored = app.commit().unwrap();
+        assert_value(&restored, 15);
+        assert_stop(&restored, increase, true);
+        assert_eq!(posts(&mut app), [SettingsSurfaceAction::ResetTypography]);
+    }
+
+    #[test]
     fn escape_while_editing_offers_a_choice_and_escape_again_keeps_the_draft() {
         let (mut app, page) = mounted(900.0);
         press(&mut app, control(&page, "导出").unwrap());
@@ -1118,6 +1282,12 @@ mod tests {
         let appearance = control(&page, "外观").unwrap();
         assert!(app.component_event(appearance, EventKind::Focus, &EventPayload::None));
         let focused = app.commit().unwrap();
+        key(&mut app, &focused, "down");
+        let typography = app.commit().unwrap();
+        assert!(text_contains(&typography, "15 px"));
+        let size_tab = control(&page, "字体与大小").expect("second tab");
+        assert!(app.component_event(size_tab, EventKind::Focus, &EventPayload::None));
+        app.commit();
         key(&mut app, &focused, "down");
         let export = app.commit().unwrap();
         let input = control(&export, "导出文件名后缀").expect("export tab activated by Down");
@@ -1223,6 +1393,54 @@ mod tests {
                 intent: SettingsExit::Workbench
             }]
         );
+    }
+
+    #[test]
+    fn typography_failure_retry_and_reset_preserve_the_raw_suffix_and_its_validation() {
+        for (raw, invalid) in [("  _审阅?9  ", true), ("  _审阅9  ", false)] {
+            let (mut app, page) = mounted(760.0);
+            let export = control(&page, "导出").unwrap();
+            press(&mut app, export);
+            let input = control(&app.commit().unwrap(), "导出文件名后缀").unwrap();
+            app.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: raw.into(),
+                    count: 1,
+                },
+            );
+            app.commit();
+            press(&mut app, control(&page, "字体与大小").unwrap());
+            let details = app.commit().unwrap();
+            press(&mut app, control(&details, "增大字号").unwrap());
+            assert_eq!(
+                posts(&mut app),
+                [SettingsSurfaceAction::SetFontSize { size: 16 }]
+            );
+            let mut state = win11_state();
+            state.ui_font_size = 16;
+            state.write_failed = true;
+            app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+            let failed = app.commit().unwrap();
+            assert!(text_contains(&failed, "未能保存到本机"));
+            press(&mut app, control(&failed, "重试").unwrap());
+            assert_eq!(posts(&mut app), [SettingsSurfaceAction::Retry]);
+            state.write_failed = false;
+            app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(&state).unwrap());
+            app.commit();
+            press(&mut app, control(&details, "恢复默认").unwrap());
+            assert!(text_contains(&app.commit().unwrap(), "15 px"));
+            assert_eq!(posts(&mut app), [SettingsSurfaceAction::ResetTypography]);
+            state.ui_font_size = 15;
+            app.host_event(SETTINGS_STATE_EVENT, &serde_json::to_value(state).unwrap());
+            press(&mut app, export);
+            let back = app.commit().unwrap();
+            assert!(back.items.iter().any(|item| matches!(item,
+                    MountItem::InputValue { text, .. } if text == raw)));
+            assert_eq!(text_contains(&back, "保留字符"), invalid);
+            assert!(posts(&mut app).is_empty());
+        }
     }
 
     #[test]
@@ -1345,6 +1563,10 @@ mod tests {
             "clicking a previously inactive tab leaves it ready for the next arrow"
         );
         let focused = assert_hint(&mut app, export, InputModality::Keyboard, "导出");
+        key(&mut app, &focused, "up");
+        assert!(text_contains(&app.commit().unwrap(), "15 px"));
+        let size_tab = control(&page, "字体与大小").unwrap();
+        assert_hint(&mut app, size_tab, InputModality::Keyboard, "字体与大小");
         key(&mut app, &focused, "up");
         assert!(text_contains(&app.commit().unwrap(), "跟随系统"));
     }

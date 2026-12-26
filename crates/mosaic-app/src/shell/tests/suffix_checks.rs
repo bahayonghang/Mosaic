@@ -3,24 +3,16 @@ use std::{fs, path::Path};
 use gpui_kit::{
     Entity, EntityInputHandler as _, TestAppContext, VisualTestContext, test::TestWindowExt as _,
 };
-use mosaic_core::{settings::load_settings_from, theme::ThemeMode};
+use mosaic_core::{settings::load_settings_from, theme::ThemeMode, windows_os::query_text_scale};
 
 use crate::{shell::MosaicShell, toolbar::TOOLBAR_EXPORT_ID};
 
-use super::{wait_for_surface, workbench_window};
-
-fn keys(vcx: &mut VisualTestContext, keys: &[&str]) {
-    vcx.update(|window, cx| {
-        for key in keys {
-            window.press(key, cx);
-        }
-    });
-}
+use super::{keys, wait_for_surface, workbench_window};
 
 fn open_export(vcx: &mut VisualTestContext, preview: &str) {
     keys(vcx, &["ctrl-,"]);
     wait_for_surface(vcx, &["跟随系统"], &["导出文件名后缀"]);
-    keys(vcx, &["down"]);
+    keys(vcx, &["down", "down"]);
     wait_for_surface(vcx, &[preview], &["跟随系统"]);
     keys(vcx, &["tab"]);
 }
@@ -43,7 +35,9 @@ fn wait_for_prompt(vcx: &mut VisualTestContext) {
 
 fn edited_image(cx: &mut TestAppContext, dir: &Path) -> (Entity<MosaicShell>, VisualTestContext) {
     let image = dir.join("证书.png");
-    image::RgbaImage::new(8, 5).save(&image).unwrap();
+    image::RgbaImage::from_fn(8, 5, |x, y| image::Rgba([x as u8, y as u8, 110, 255]))
+        .save(&image)
+        .unwrap();
     let (shell, mut vcx) = workbench_window(cx, dir.join("settings.json"), 900., 600.);
     vcx.update(|window, cx| {
         shell.update(cx, |s, cx| s.import_paths_async(vec![image], window, cx));
@@ -243,6 +237,87 @@ fn export(vcx: &mut VisualTestContext, dir: &Path, name: &str, source: &[u8]) {
     assert_eq!(fs::read(dir.join("证书.png")).unwrap(), source);
 }
 
+pub(super) fn typography_and_export(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, mut vcx) = edited_image(cx, dir.path());
+    let source = fs::read(dir.path().join("证书.png")).unwrap();
+    export(&mut vcx, dir.path(), "证书_打码版.png", &source);
+    let before = image::open(dir.path().join("证书_打码版.png")).unwrap();
+    let transform = |cx: &mut gpui_kit::App| {
+        let vp = &shell.read(cx).viewport;
+        assert!(vp.is_fitted && vp.viewport_height > 0.);
+        (vp.zoom, vp.pan_x, vp.pan_y)
+    };
+    let original = cx.update(transform);
+    keys(&mut vcx, &["ctrl-,"]);
+    wait_for_surface(&mut vcx, &["跟随系统"], &[]);
+    keys(&mut vcx, &["down"]);
+    wait_for_surface(&mut vcx, &["15 px"], &[]);
+    keys(&mut vcx, &["tab", "tab"]);
+    for size in 16..=20 {
+        keys(&mut vcx, &["enter"]);
+        wait_for_surface(&mut vcx, &[&format!("{size} px")], &["重试"]);
+    }
+    keys(&mut vcx, &["escape"]);
+    wait_for_surface(&mut vcx, &["证书.png"], &["返回工作台"]);
+    assert_eq!(cx.update(transform), original);
+    export(&mut vcx, dir.path(), "证书_打码版_2.png", &source);
+    let after = image::open(dir.path().join("证书_打码版_2.png")).unwrap();
+    assert_eq!(after.as_bytes(), before.as_bytes());
+}
+
+pub(super) fn typography_retry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    fs::write(&path, r#"{"export_suffix":"_已保存"}"#).unwrap();
+    let (_, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
+    for (draft, preview, invalid) in [
+        ("  _隐A/9  ", "证书_隐A/9.jpg", true),
+        ("  _隐A9  ", "证书_隐A9.jpg", false),
+    ] {
+        open_export(&mut vcx, "证书_已保存.jpg");
+        replace(&mut vcx, draft);
+        wait_for_surface(&mut vcx, &[preview, draft], &[]);
+        keys(&mut vcx, &["shift-tab"]);
+        wait_for_surface(&mut vcx, &[preview], &[]);
+        keys(&mut vcx, &["up"]);
+        wait_for_surface(&mut vcx, &["15 px"], &[preview]);
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        keys(&mut vcx, &["tab", "tab", "enter"]);
+        wait_for_surface(&mut vcx, &["16 px", "未能保存到本机", "重试"], &[]);
+        vcx.update(|window, _| {
+            assert_eq!(window.rem_size(), gpui_kit::px(16. * query_text_scale()));
+        });
+        fs::remove_dir(&path).unwrap();
+        keys(&mut vcx, &["shift-tab", "shift-tab", "enter"]);
+        wait_for_surface(&mut vcx, &["16 px"], &["重试", "未能保存到本机"]);
+        let retried = load_settings_from(&path, None);
+        assert_eq!(retried.ui_font_size, 16);
+        assert_eq!(retried.export_suffix, "_已保存");
+
+        // Retry unmounts on success; the last tab stop is typography Reset.
+        keys(&mut vcx, &["shift-tab", "enter"]);
+        wait_for_surface(&mut vcx, &["15 px"], &["重试"]);
+        keys(&mut vcx, &["shift-tab", "shift-tab", "shift-tab"]);
+        wait_for_surface(&mut vcx, &["15 px"], &[]);
+        keys(&mut vcx, &["down"]);
+        if invalid {
+            wait_for_surface(&mut vcx, &[preview, draft, "保留字符"], &[]);
+        } else {
+            wait_for_surface(&mut vcx, &[preview, draft], &["保留字符"]);
+        }
+        let reset = load_settings_from(&path, None);
+        assert_eq!(reset.ui_font_size, 15);
+        assert_eq!(reset.export_suffix, "_已保存");
+        keys(&mut vcx, &["escape"]);
+        wait_for_prompt(&mut vcx);
+        keys(&mut vcx, &["tab", "tab", "enter"]);
+        wait_for_surface(&mut vcx, &["打开文件夹"], &["返回工作台"]);
+    }
+}
+
 pub(super) fn retry_exports(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
@@ -264,7 +339,7 @@ pub(super) fn retry_exports(cx: &mut TestAppContext) {
     wait_for_surface(&mut vcx, &["证书_新草稿.jpg"], &[]);
     keys(&mut vcx, &["shift-tab"]);
     wait_for_surface(&mut vcx, &["证书_新草稿.jpg"], &[]);
-    keys(&mut vcx, &["up"]);
+    keys(&mut vcx, &["up", "up"]);
     wait_for_surface(&mut vcx, &["跟随系统"], &["证书_新草稿.jpg"]);
     // Change a live preference after the failed suffix save, then retry only that write.
     keys(&mut vcx, &["shift-tab", "shift-tab", "space"]);
@@ -309,7 +384,7 @@ pub(super) fn retry_exports(cx: &mut TestAppContext) {
     fs::remove_dir(&path).unwrap();
     keys(&mut vcx, &["shift-tab", "shift-tab"]);
     wait_for_surface(&mut vcx, &["跟随系统"], &[]);
-    keys(&mut vcx, &["down"]);
+    keys(&mut vcx, &["down", "down"]);
     wait_for_surface(&mut vcx, &["证书_打码版.jpg"], &["证书_最终.jpg"]);
     keys(&mut vcx, &["tab", "tab"]);
     replace(&mut vcx, "  _最终  ");

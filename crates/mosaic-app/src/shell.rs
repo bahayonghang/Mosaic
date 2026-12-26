@@ -12,7 +12,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, RenderImage, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowAppearance,
     WindowBackgroundAppearance, div, prelude::FluentBuilder as _, px, relative, rems,
 };
@@ -33,7 +33,10 @@ use mosaic_core::{
         scale_op_to_render_space, scale_point_to_render_space, scale_radius_to_render_space,
         zoom_render_dimensions,
     },
-    settings::{AppSettings, SettingsStore, load_settings, validate_and_normalize_export_suffix},
+    settings::{
+        AppSettings, DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, SettingsStore,
+        load_settings, validate_and_normalize_export_suffix,
+    },
     theme::{BODY_PX, RADIUS_CARD, SPACE_SM, TITLE_LINE_HEIGHT, TITLE_REM},
     windows_os::{
         query_os_capabilities, query_text_scale, restore_dwm_default_corners, sync_dwm_dark_mode,
@@ -601,6 +604,7 @@ pub struct MosaicShell {
     active_tool: MosaicTool,
     viewport: ViewportState,
     viewport_cache: ViewportSessionCache,
+    last_editor_layout: Option<(Size<Pixels>, Pixels)>,
     toolbar_cache: ToolbarSessionCache,
     render_gen: RenderGeneration,
     space_pan: SpacePanState,
@@ -659,7 +663,7 @@ impl MosaicShell {
         cjk_fallbacks: Vec<String>,
         mono_font: String,
         font_probe_summary: String,
-        preferences: fn(Option<u32>) -> AppSettings,
+        preferences: impl FnOnce(Option<u32>) -> AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -860,6 +864,7 @@ impl MosaicShell {
             active_tool: MosaicTool::Rect,
             viewport: ViewportState::default(),
             viewport_cache: ViewportSessionCache::new(),
+            last_editor_layout: None,
             toolbar_cache,
             render_gen: RenderGeneration::new(),
             space_pan: SpacePanState::new(),
@@ -943,7 +948,7 @@ impl MosaicShell {
         self.push_settings_surface_state(cx);
     }
 
-    fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_live_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.material.theme = self.settings.theme;
         self.material.backdrop = self.settings.backdrop;
         self.material.in_app_reduce_transparency = self.settings.reduce_transparency;
@@ -1026,6 +1031,7 @@ impl MosaicShell {
 
     fn ensure_active_document_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_transient_interaction(cx);
+        self.last_editor_layout = None;
         let Some(doc) = self.workspace.active_document() else {
             self.viewport.set_document(0, 0, 0);
             return;
@@ -2388,16 +2394,26 @@ impl MosaicShell {
                 }
                 SettingsSurfaceAction::SetTheme { theme } => {
                     self.settings.theme = theme;
-                    self.apply_appearance(window, cx);
+                    self.apply_live_settings(window, cx);
                 }
                 SettingsSurfaceAction::SetBackdrop { backdrop } => {
                     self.settings.backdrop = backdrop;
                     self.material.runtime_backdrop_error = None;
-                    self.apply_appearance(window, cx);
+                    self.apply_live_settings(window, cx);
                 }
                 SettingsSurfaceAction::SetReduceTransparency { enabled } => {
                     self.settings.reduce_transparency = enabled;
-                    self.apply_appearance(window, cx);
+                    self.apply_live_settings(window, cx);
+                }
+                SettingsSurfaceAction::SetFontSize { size } => {
+                    if (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(&size) {
+                        self.settings.ui_font_size = size;
+                        self.apply_live_settings(window, cx);
+                    }
+                }
+                SettingsSurfaceAction::ResetTypography => {
+                    self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE;
+                    self.apply_live_settings(window, cx);
                 }
                 SettingsSurfaceAction::Retry => self.persist_settings(cx),
                 SettingsSurfaceAction::OpenRepository => cx.open_url(MOSAIC_REPOSITORY_URL),
@@ -2613,20 +2629,14 @@ impl MosaicShell {
             resolved: resolved.clone(),
             cjk_fallbacks: self.cjk_fallbacks.clone(),
         });
-        self.sync_typography(BODY_PX, query_text_scale(), window, cx);
+        self.sync_typography(query_text_scale(), window, cx);
     }
 
     /// The native window converts logical coordinates to device pixels. Only
     /// combine text preferences here; never feed DPI or document zoom into rem.
-    fn sync_typography(
-        &self,
-        body_px: f32,
-        os_scale: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_typography(&self, os_scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let resolved = &self.resolved;
-        let effective_body = body_px * os_scale;
+        let effective_body = f32::from(self.settings.ui_font_size) * os_scale;
         apply_to_gpui_theme(resolved, &self.ui_font, &self.mono_font, effective_body, cx);
 
         let nsh_theme = to_nsh_theme(
@@ -2970,6 +2980,13 @@ impl Render for MosaicShell {
                     .child(div().flex_1().min_h_0())
                     .into_any_element()
             } else {
+                // Settings temporarily unmounts the editor. A new text size can change the
+                // canvas height on return, but only a real resize should trigger auto-fit.
+                let layout = (window.viewport_size(), window.rem_size());
+                let text_reflow = self
+                    .last_editor_layout
+                    .replace(layout)
+                    .is_some_and(|(size, rem)| size == layout.0 && rem != layout.1);
                 let sw_resize = shell_weak.clone();
                 let sw_wheel = shell_weak.clone();
                 let sw_pan = shell_weak.clone();
@@ -2994,8 +3011,12 @@ impl Render for MosaicShell {
                         focus_handle: Some(self.viewport_focus.clone()),
                         on_resize: Some(Rc::new(move |w, h, window, cx| {
                             let _ = sw_resize.update(cx, |s, cx| {
-                                s.viewport.on_viewport_resize(w, h);
-                                s.maybe_render_active_pdf_page(window, cx);
+                                if text_reflow {
+                                    s.viewport.update_extents(w, h);
+                                } else {
+                                    s.viewport.on_viewport_resize(w, h);
+                                    s.maybe_render_active_pdf_page(window, cx);
+                                }
                                 cx.notify();
                             });
                         })),
@@ -3287,7 +3308,7 @@ mod tests {
                     vec!["Microsoft YaHei UI".into()],
                     "Consolas".into(),
                     "字体测试".into(),
-                    super::AppSettings::default_for_os,
+                    |build| mosaic_core::settings::load_settings_from(&path, build),
                     window,
                     cx,
                 );
@@ -3301,6 +3322,80 @@ mod tests {
         vcx.simulate_accessibility_activation();
         wait_for_surface(&mut vcx, &["拖入图片、PDF 或文件夹"], &[]);
         (entity.unwrap(), vcx)
+    }
+
+    fn keys(vcx: &mut gpui_kit::VisualTestContext, keys: &[&str]) {
+        vcx.update(|window, cx| {
+            for key in keys {
+                window.press(key, cx);
+            }
+        });
+    }
+
+    fn check_typography_restart(cx: &mut TestAppContext, glyphs: &super::glyphs::Glyphs) {
+        use mosaic_core::settings::load_settings_from;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"ui_font_size":20}"#).unwrap();
+        let scale = super::query_text_scale();
+        let open = |vcx: &mut gpui_kit::VisualTestContext, size: u8| {
+            keys(vcx, &["ctrl-,"]);
+            wait_for_surface(vcx, &["跟随系统"], &[]);
+            keys(vcx, &["down"]);
+            wait_for_surface(
+                vcx,
+                &["减小字号", "增大字号", "恢复默认", &format!("{size} px")],
+                &["跟随系统"],
+            );
+        };
+        let (shell, mut vcx) = workbench_window(cx, path.clone(), 900., 600.);
+        vcx.update(|window, _| assert_eq!(window.rem_size(), px(20. * scale)));
+        // Re-enter at the lower boundary. Tab must skip Decrease.
+        for (start, steps) in [
+            (20, [19, 18, 17, 16, 15, 14]),
+            (14, [15, 16, 17, 18, 19, 20]),
+        ] {
+            open(&mut vcx, start);
+            keys(&mut vcx, &["tab"]);
+            for size in steps {
+                keys(&mut vcx, &["enter"]);
+                wait_for_surface(&mut vcx, &[&format!("{size} px")], &["重试"]);
+                assert_eq!(load_settings_from(&path, None).ui_font_size, size);
+                vcx.update(|window, _| {
+                    assert_eq!(window.rem_size(), px(f32::from(size) * scale));
+                });
+            }
+            keys(&mut vcx, &["escape"]);
+            wait_for_surface(&mut vcx, &["打开文件夹"], &["返回工作台"]);
+            glyphs.assert_painted("打开文件夹", f32::from(steps[5]) * scale);
+        }
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.refresh_os_and_sync(window, cx, false));
+            window.render_frame(cx);
+            assert_eq!(window.rem_size(), px(20. * scale));
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.sync_typography(1.5, window, cx));
+            window.render_frame(cx);
+            assert_eq!(window.rem_size(), px(30.));
+        });
+        open(&mut vcx, 20);
+        wait_for_surface(
+            &mut vcx,
+            &["PDF 第 3 页，共 12 页", "报告_Q2_2026.pdf"],
+            &[],
+        );
+        glyphs.assert_painted("字体与大小", 48.);
+        glyphs.assert_painted("PDF 第 3 页，共 12 页", 30.);
+        glyphs.assert_painted("报告_Q2_2026.pdf", 28.);
+        // At the upper boundary the second Tab must skip Increase and reach Reset.
+        keys(&mut vcx, &["tab", "tab", "space"]);
+        wait_for_surface(&mut vcx, &["15 px"], &["重试"]);
+        vcx.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
+        let (_, mut restarted) = workbench_window(cx, path, 900., 600.);
+        restarted.update(|window, _| assert_eq!(window.rem_size(), px(15. * scale)));
+        open(&mut restarted, 15);
     }
 
     fn check_settings_launcher(
@@ -3491,7 +3586,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         wait_for_surface(&mut vcx, &["跟随系统"], &[]);
-        vcx.update(|window, cx| window.press("down", cx));
+        keys(&mut vcx, &["down", "down"]);
         wait_for_surface(&mut vcx, &["证书_已保存.jpg"], &[]);
         vcx.update(|window, cx| {
             window.press("tab", cx);
@@ -3584,8 +3679,10 @@ mod tests {
         });
         assert_eq!(cx.opened_url(), None);
         wait_for_surface(vcx, &["跟随系统"], &["导出文件名后缀"]);
-        vcx.update(|window, cx| window.press("down", cx));
-        wait_for_surface(vcx, &["导出文件名后缀", "恢复默认"], &["跟随系统"]);
+        keys(vcx, &["down"]);
+        wait_for_surface(vcx, &["字体与大小", "15 px"], &["跟随系统"]);
+        keys(vcx, &["down"]);
+        wait_for_surface(vcx, &["导出文件名后缀", "恢复默认"], &["15 px"]);
         vcx.update(|window, cx| window.press("down", cx));
         wait_for_surface(
             vcx,
@@ -3816,23 +3913,34 @@ mod tests {
                     "the enabled Export button must paint the same primary as Settings"
                 );
             }
+            let tool = shell.read(cx).active_tool;
             let overflow = window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some();
             if overflow {
                 window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
             }
-            for slider in [TOOLBAR_BLOCK_TRACK_ID, TOOLBAR_BRUSH_TRACK_ID] {
+            for (slider, increase, expected) in [
+                (
+                    TOOLBAR_BLOCK_TRACK_ID,
+                    crate::toolbar::TOOLBAR_BLOCK_INC_ID,
+                    tool != MosaicTool::Hand,
+                ),
+                (
+                    TOOLBAR_BRUSH_TRACK_ID,
+                    crate::toolbar::TOOLBAR_BRUSH_INC_ID,
+                    tool == MosaicTool::Brush,
+                ),
+            ] {
+                if !expected {
+                    assert!(window.try_find(slider).is_none());
+                    continue;
+                }
                 assert!(window.find(slider).visible());
                 let b = window.find(slider).bounds();
                 assert!(b.left() >= pane.left() && b.right() <= pane.right());
+                assert_eq!(window.find(increase).disabled(), Some(true));
             }
             assert_eq!(shell.read(cx).active_sizes(), MosaicSizes::clamped(96, 400));
-            for id in [
-                crate::toolbar::TOOLBAR_BLOCK_INC_ID,
-                crate::toolbar::TOOLBAR_BRUSH_INC_ID,
-            ] {
-                assert_eq!(window.find(id).disabled(), Some(true));
-            }
-            if !pdf && width == 900. && sidebar == 420. && em == 15. {
+            if tool == MosaicTool::Brush && !pdf && width == 900. && sidebar == 420. && em == 15. {
                 check_keyboard_reflow(shell, window, cx);
             } else if overflow {
                 window.press("escape", cx);
@@ -3969,6 +4077,19 @@ mod tests {
                 }
                 window.press("down", cx);
             });
+            wait_for_surface(vcx, &["19 px"], &["跟随系统"]);
+            keys(vcx, &["tab", "tab", "enter"]);
+            wait_for_surface(vcx, &["20 px"], &["19 px"]);
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| s.sync_typography(1.5, window, cx));
+                window.render_frame(cx);
+                assert_eq!(window.rem_size(), px(30.));
+            });
+            keys(vcx, &["escape"]);
+            wait_for_surface(vcx, &["本页已打码"], &["返回工作台"]);
+            keys(vcx, &["ctrl-,"]);
+            wait_for_surface(vcx, &["跟随系统"], &["本页已打码"]);
+            keys(vcx, &["down", "down"]);
             wait_for_surface(vcx, &["导出文件名后缀"], &["跟随系统"]);
             assert!(!vcx.simulate_close());
             wait_for_surface(vcx, &["退出 Mosaic？", "取消", "仍然退出"], &["返回工作台"]);
@@ -4112,6 +4233,7 @@ mod tests {
             gpui_kit::base::set_popups_beyond_window(false, cx);
             Root::register_plugin::<MosaicRootPlugin>(cx, MosaicRootPlugin::build);
         });
+        check_typography_restart(cx, &glyphs);
         for (width, height) in [(900., 600.), (1280., 800.)] {
             let dir = tempfile::tempdir().unwrap();
             let (shell, mut vcx) =
@@ -4130,7 +4252,7 @@ mod tests {
             }
             check_settings_launcher(&shell, &mut vcx);
             vcx.update(|window, cx| {
-                shell.update(cx, |s, cx| s.sync_typography(15., 1., window, cx));
+                shell.update(cx, |s, cx| s.sync_typography(1., window, cx));
                 window.render_frame(cx);
                 assert_eq!(window.rem_size(), px(15.));
                 assert!(window.find("titlebar-settings-trigger").visible());
@@ -4157,14 +4279,17 @@ mod tests {
                         cx.notify();
                     });
                     for (body, os, em, meta) in [
-                        (14., 1., 14., 13.066667),
-                        (15., 1., 15., 14.),
-                        (20., 1., 20., 18.666667),
-                        (15., 1.5, 22.5, 21.),
-                        (20., 2.25, 45., 42.),
-                        (20., 1.5, 30., 28.),
+                        (14, 1., 14., 13.066667),
+                        (15, 1., 15., 14.),
+                        (20, 1., 20., 18.666667),
+                        (15, 1.5, 22.5, 21.),
+                        (20, 2.25, 45., 42.),
+                        (20, 1.5, 30., 28.),
                     ] {
-                        shell.update(cx, |s, cx| s.sync_typography(body, os, window, cx));
+                        shell.update(cx, |s, cx| {
+                            s.settings.ui_font_size = body;
+                            s.sync_typography(os, window, cx);
+                        });
                         for sidebar in [0., 240., 420.] {
                             shell.update(cx, |s, cx| {
                                 if sidebar == 0. {
@@ -4185,7 +4310,15 @@ mod tests {
                                 em,
                                 pdf.then_some(long_name.as_str()),
                             );
-                            check_chrome(&shell, window, cx, width, sidebar, em, pdf);
+                            for (id, tool) in [
+                                (crate::toolbar::TOOLBAR_TOOL_RECT_ID, MosaicTool::Rect),
+                                (crate::toolbar::TOOLBAR_TOOL_HAND_ID, MosaicTool::Hand),
+                                (TOOLBAR_TOOL_BRUSH_ID, MosaicTool::Brush),
+                            ] {
+                                window.click(id, cx);
+                                assert_eq!(shell.read(cx).active_tool, tool);
+                                check_chrome(&shell, window, cx, width, sidebar, em, pdf);
+                            }
                             glyphs.assert_painted("导出", em);
                             glyphs.assert_painted("适应", em);
                             glyphs.assert_painted("400", meta);
@@ -4216,10 +4349,11 @@ mod tests {
                     }
                 }
             });
-            for em in [15., 30.] {
+            for (body, os, em) in [(15, 1., 15.), (20, 1.5, 30.), (19, 1., 19.)] {
                 vcx.update(|window, cx| {
                     shell.update(cx, |s, cx| {
-                        s.sync_typography(15., em / 15., window, cx);
+                        s.settings.ui_font_size = body;
+                        s.sync_typography(os, window, cx);
                         s.toast = Some(super::ShellToast::export_success("合成示例.jpg".into()));
                         cx.notify();
                     });
@@ -4264,6 +4398,8 @@ mod tests {
         suffix_checks::guard_and_refresh(cx);
         suffix_checks::ime(cx);
         suffix_checks::retry_exports(cx);
+        suffix_checks::typography_retry(cx);
+        suffix_checks::typography_and_export(cx);
     }
 
     fn make_asymmetric_source(width: u32, height: u32) -> Arc<SourceImage> {

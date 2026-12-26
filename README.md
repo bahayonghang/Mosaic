@@ -8,7 +8,7 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 
 - **纯 Rust 原生桌面架构（Host Shell + Embedded NSH Surfaces）**：
   - **Host Shell**（`gpui-kit` on `gpui-fast`）：负责 Windows 窗口、原生文件对话框（`rfd`）、未导出关闭确认和不透明的打码视口。`32px` 标题栏显示当前文件名与未导出标记，保留 Windows 11 贴靠布局。打开文件后，工具栏默认高 `48px`，空间不足时从「更多编辑操作」调整大小或旋转图片。点击「导出」或按 `Ctrl+S` 导出当前文档，点击旁边的箭头可选「另存为」或「全部导出」。底部状态栏横跨窗口，默认高 `32px`。
-  - **Embedded NSH Surfaces**（纯 Rust `nsh-platform-gpui`，关闭 QuickJS）：通过自有窄 UI 封装层（`crates/mosaic-nsh/src/ui.rs` 封装 `nsh/base`）承载空状态、**文件夹树（Folder Tree）**侧栏、统一设置页与模态确认对话框。点击标题栏「设置」或按 `Ctrl+,` 进入「外观」；在「关于」查看版本、Windows 和字体信息。
+  - **Embedded NSH Surfaces**（纯 Rust `nsh-platform-gpui`，关闭 QuickJS）：通过自有窄 UI 封装层（`crates/mosaic-nsh/src/ui.rs` 封装 `nsh/base`）承载空状态、**文件夹树（Folder Tree）**侧栏、统一设置页与模态确认对话框。点击标题栏「设置」或按 `Ctrl+,` 进入「外观」；在「字体与大小」实时调整界面字号（14–20 逻辑像素，默认 15），在「关于」查看版本、Windows 和字体信息。
 - **高效打码与直接 RGBA 非覆盖导出**：
   - 支持 `JPG`、`JPEG`、`PNG`、`WebP`、`BMP` 与 `PDF` 单文件、多选及文件夹递归拖放导入；图片解码支持 EXIF 方向归一化与 `16384×16384`（约 2.68 亿像素）面积上限预检。
   - 确定性 `(0, 0)` 网格对齐脏区（Dirty Region）并行 CPU 马赛克引擎（`rayon`），支持矩形（`R`）、画笔（`B`、`[`/`]`）、抓手（`H`/`Space`/中键）、`5%–800%` 缩放、按页独立撤销/重做与图片 90° 旋转。

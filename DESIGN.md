@@ -220,7 +220,7 @@ GPUI Kit and Embedded NSH both apply the default roles below to rendered control
 
 ## Mosaic workbench redesign
 
-**Implemented:** adaptive workbench, Windows PixelMark resources and one Settings page (外观 / 导出 / 关于). Add 字体与大小 only with working controls.
+**Implemented:** adaptive workbench, Windows PixelMark resources and one Settings page (外观 / 字体与大小 / 导出 / 关于). The live body size steps from 14 to 20 logical pixels before system text enlargement; reset returns to 15.
 The Settings session now protects the export suffix across navigation and prompts before returning or closing.
 
 The 2026-12-26 design review set the following targets, including the typography tokens above. They are **not** a runtime verification record. The migration build uses 13 px body / 12 px metadata, a 40 px command bar, a 28 px status bar and separate Settings, About and appearance flyout surfaces. Prior Windows results below apply only to that build.

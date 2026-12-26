@@ -19,6 +19,11 @@ use crate::theme::ThemeMode;
 /// Current persisted settings schema version (`#3` AC1).
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
+/// Logical body and command pixels, before Windows accessibility scaling.
+pub const DEFAULT_UI_FONT_SIZE: u8 = crate::theme::BODY_PX as u8;
+pub const MIN_UI_FONT_SIZE: u8 = 14;
+pub const MAX_UI_FONT_SIZE: u8 = 20;
+
 /// Default filename suffix appended during Non-Overwriting Export (`#3` AC1 / `guide.md`).
 pub const DEFAULT_EXPORT_SUFFIX: &str = "_打码版";
 
@@ -73,6 +78,11 @@ pub struct AppSettings {
     pub backdrop: BackdropPreference,
     #[serde(default)]
     pub reduce_transparency: bool,
+    #[serde(
+        default = "default_ui_font_size",
+        deserialize_with = "read_ui_font_size"
+    )]
+    pub ui_font_size: u8,
     /// Unknown top-level JSON fields preserved verbatim across load/save round-trips.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -84,6 +94,19 @@ const fn default_schema_version() -> u32 {
 
 fn default_export_suffix() -> String {
     DEFAULT_EXPORT_SUFFIX.to_owned()
+}
+
+const fn default_ui_font_size() -> u8 {
+    DEFAULT_UI_FONT_SIZE
+}
+
+// Consume the entire value, even a wrong-typed object, without rejecting sibling settings.
+fn read_ui_font_size<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
+    Ok(serde_json::Value::deserialize(de)?
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|px| (MIN_UI_FONT_SIZE..=MAX_UI_FONT_SIZE).contains(px))
+        .unwrap_or(DEFAULT_UI_FONT_SIZE))
 }
 
 impl Default for AppSettings {
@@ -102,6 +125,7 @@ impl AppSettings {
             theme: ThemeMode::System,
             backdrop: default_backdrop_for_os(windows_build),
             reduce_transparency: false,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             extra: BTreeMap::new(),
         }
     }
@@ -114,6 +138,11 @@ struct RawAppSettings {
     theme: Option<ThemeMode>,
     backdrop: Option<BackdropPreference>,
     reduce_transparency: Option<bool>,
+    #[serde(
+        default = "default_ui_font_size",
+        deserialize_with = "read_ui_font_size"
+    )]
+    ui_font_size: u8,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -163,6 +192,7 @@ pub fn load_settings_from(path: &Path, windows_build: Option<u32>) -> AppSetting
             .backdrop
             .unwrap_or_else(|| default_backdrop_for_os(windows_build)),
         reduce_transparency: raw.reduce_transparency.unwrap_or(false),
+        ui_font_size: raw.ui_font_size,
         extra: raw.extra,
     }
 }
@@ -341,6 +371,49 @@ mod tests {
     }
 
     #[test]
+    fn font_size_repairs_only_the_invalid_preference_on_next_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = json!({
+            "schema_version": 1, "export_suffix": "_正式", "theme": "dark",
+            "backdrop": "mica_alt", "reduce_transparency": true,
+            "unknown": {"next": [true, "文"]}
+        });
+        let mut input = original.clone();
+        let malformed = [
+            json!(null),
+            json!("20"),
+            json!(19.5),
+            json!(-1),
+            json!(13),
+            json!(21),
+            json!(256),
+            json!(false),
+            json!([18]),
+            json!({"px": 16}),
+        ];
+        for (candidate, expected_size) in std::iter::once((None, 15))
+            .chain(malformed.into_iter().map(|bad| (Some(bad), 15)))
+            .chain((14..=20).map(|px| (Some(json!(px)), px)))
+        {
+            if let Some(value) = candidate {
+                input["ui_font_size"] = value;
+            }
+            fs::write(&path, input.to_string()).unwrap();
+            let live = load_settings_from(&path, None);
+            super::SettingsStore::at(path.clone())
+                .persist(&live)
+                .unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut expected = original.clone();
+            expected["ui_font_size"] = json!(expected_size);
+            assert_eq!(saved, expected, "input: {input}");
+            assert_eq!(load_settings_from(&path, None), live);
+        }
+    }
+
+    #[test]
     fn retry_persists_latest_live_choices_but_not_a_failed_suffix() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -354,12 +427,14 @@ mod tests {
         fs::rename(&path, &previous).unwrap();
         fs::create_dir(&path).unwrap();
         settings.theme = ThemeMode::Light;
+        settings.ui_font_size = 14;
         assert!(store.persist(&settings).is_err());
         assert!(store.save_suffix(&mut settings, "_草稿").is_err());
         assert_eq!(settings.export_suffix, "_原有");
         settings.theme = ThemeMode::Dark;
         settings.backdrop = BackdropPreference::MicaAlt;
         settings.reduce_transparency = true;
+        settings.ui_font_size = 20;
         assert!(store.persist(&settings).is_err());
 
         fs::remove_dir(&path).unwrap();

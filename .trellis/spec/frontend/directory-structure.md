@@ -14,7 +14,7 @@ crates/mosaic-nsh/
     ui.rs                    app-owned narrow semantic UI wrapper over nsh/base (sole nsh_base style gate)
     empty_state.rs           EmptyStateSurface (PixelMark, drop guidance, Open Files / Open Folder)
     folder_tree.rs           FolderTreeSurface (nested tree, 3px terracotta pill, counts, unexported dots)
-    settings_surface.rs      SettingsSurface (appearance, export suffix and About diagnostics)
+    settings_surface.rs      SettingsSurface (appearance, typography, export suffix and About diagnostics)
     confirm_dialog.rs        ConfirmDialogSurface (RemoveDocument, ResetWorkspace, CloseWindow with tabular-nums)
 ```
 
