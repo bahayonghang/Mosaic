@@ -1,327 +1,98 @@
 # Cross-Layer Thinking Guide
 
-> **Purpose**: Think through data flow across layers before implementing.
+> **Purpose**: Trace data flow, focus ownership, theme projection, coordinate spaces, and runtime dependencies across Mosaic's Rust desktop layers before implementing.
 
 ---
 
-## The Problem
+## Mosaic Layer Topology
 
-**Most bugs happen at layer boundaries**, not within layers.
-
-Common cross-layer bugs:
-
-- API returns format A, frontend expects format B
-- Database stores X, service transforms to Y, but loses data
-- Multiple layers implement the same logic differently
-
----
-
-## Before Implementing Cross-Layer Features
-
-### Step 1: Map the Data Flow
-
-Draw out how data moves:
-
-```
-Source → Transform → Store → Retrieve → Transform → Display
-```
-
-For each arrow, ask:
-
-- What format is the data in?
-- What could go wrong?
-- Who is responsible for validation?
-
-### Step 2: Identify Boundaries
-
-| Boundary              | Common Issues                     |
-| --------------------- | --------------------------------- |
-| API ↔ Service         | Type mismatches, missing fields   |
-| Service ↔ Database    | Format conversions, null handling |
-| Backend ↔ Frontend    | Serialization, date formats       |
-| Component ↔ Component | Props shape changes               |
-
-### Step 3: Define Contracts
-
-For each boundary:
-
-- What is the exact input format?
-- What is the exact output format?
-- What errors can occur?
-
----
-
-## Common Cross-Layer Mistakes
-
-### Mistake 1: Implicit Format Assumptions
-
-**Bad**: Assuming date format without checking
-
-**Good**: Explicit format conversion at boundaries
-
-### Mistake 2: Scattered Validation
-
-**Bad**: Validating the same thing in multiple layers
-
-**Good**: Validate once at the entry point
-
-### Mistake 3: Leaky Abstractions
-
-**Bad**: Component knows about database schema
-
-**Good**: Each layer only knows its neighbors
-
-### Mistake 4: Every Consumer Parses The Same Payload
-
-**Bad**: A command reads JSONL events and casts fields inline:
-
-```typescript
-const thread = (ev as { thread?: string }).thread;
-const labels = (ev as { labels?: string[] }).labels;
+```text
+Windows OS / DWM / Filesystem / Bundled pdfium.dll
+                      │
+                      ▼
+       crates/mosaic-core (Headless Domain)
+  Workspace · Import · Mosaic · Export · PDF · Settings
+  ThemeTokens · R1 Material · OverlayStack · Win32/DWM
+                      │
+                      ▼
+     crates/mosaic-app (GPUI Kit Host Shell)
+  MosaicShell · MosaicRootPlugin · theme_bridge · TitleBar
+  Toolbar · Viewport · StatusBar · PageNav · Shortcuts/Guards
+                      │
+        AppView::host().send() / host().handle()
+                      ▼
+   crates/mosaic-nsh (Embedded Pure-Rust NSH Surfaces)
+  narrow ui.rs wrapper -> EmptyState · FolderTree · Settings · About · ConfirmDialog
 ```
 
-This looks local, but it means every consumer owns a private version of the
-event contract. The next field change will update one command and miss another.
+---
 
-**Good**: Decode once at the event boundary, then export typed projections:
+## Boundary 1: GPUI Host Shell ↔ Embedded NSH (`HostChannel`)
 
-```typescript
-if (!isThreadEvent(ev)) return false;
-return ev.thread === filter.thread;
-```
+Every embedded surface (`EmptyStateSurface`, `FolderTreeSurface`, `SettingsSurface`, `AboutSurface`, `ConfirmDialogSurface`) runs inside `nsh_platform_gpui::AppView` via `NshApp::Rust(NshRoot::of::<Surface>())` with QuickJS disabled.
 
-**Rule**: For append-only logs, JSON streams, RPC payloads, or config files,
-create one owner for:
+### Contract Checklist
 
-- event / payload type definitions
-- type guards and normalization from `unknown`
-- metadata projections used by UI commands
-- reducers that replay state from the source of truth
-
-Rendering code may format fields, but it must not redefine the payload contract.
+- [ ] Define channel/event string constants and typed `Serialize`/`Deserialize` payloads in the owning `crates/mosaic-nsh/src/<surface>.rs` module (never inline raw JSON keys in `shell.rs`).
+- [ ] Push authoritative state from Host Shell via `view.read(cx).host().send(EVENT, serde_json::to_value(snapshot))` and consume via `on_host_event(EVENT, ...)` updating an NSH `signal(...)`.
+- [ ] Emit user intent from NSH via `host_post(CHANNEL, payload)` and register `view.read(cx).host().handle(CHANNEL, ...)` in `MosaicShell::new`, forwarding parsed `NshShellEvent` variants across the `mpsc` bridge to `MosaicShell::handle_nsh_event` on the GPUI main task.
+- [ ] Keep NSH components one-time-execution safe: bind all reactive state and `theme().*` lookups inside closures (`move || ...`).
+- [ ] Never call `PointerEvents::None` inside `.style_when(...)` (caught by `style_guard.rs`).
+- [ ] Add a JSON round-trip unit test for every state struct and action enum variant.
 
 ---
 
-## Checklist for Cross-Layer Features
+## Boundary 2: Single-Source Theme & Material Propagation
 
-Before implementation:
+Colour, typography, and Windows **Material Tier** decisions start in `mosaic-core` and must project identically into four targets:
 
-- [ ] Mapped the complete data flow
-- [ ] Identified all layer boundaries
-- [ ] Defined format at each boundary
-- [ ] Decided where validation happens
+1. **`ActiveMaterialGlobal` + `MosaicRootPlugin`** (`root_plugin.rs`): switches root background between `transparent_black()` (Windows 11 translucent tiers) and solid `window_bg` (opaque/OLED/High Contrast/Win10), and applies verified DirectWrite CJK `FontFallbacks` + `tnum`.
+2. **GPUI Kit Global `Theme`** (`theme_bridge::apply_to_gpui_theme`): updates `theme.mode` first so mode reload never overwrites semantic tokens, clears shadows (`theme.shadow = false`), and projects opaque `popover` / `title_bar` / `selection`.
+3. **Every Embedded NSH `AppView`** (`theme_bridge::to_nsh_theme` + `to_nsh_appearance`): syncs appearance, `NshTheme` tokens, and `build_nsh_sans_stack` across all 5 embedded views.
+4. **Win32 DWM Attributes** (`windows_os.rs`): calls `sync_dwm_dark_mode` at all 4 lifecycle moments (before first frame, system appearance callback + deferred post-GPUI re-sync, window activation, settings change), verifies `DWMWA_SYSTEMBACKDROP_TYPE` via `verify_dwm_backdrop` (feeding `runtime_backdrop_error` back into `resolve_material` on failure), and restores default corners (`restore_dwm_default_corners`) after leaving `Acrylic`.
 
-After implementation:
+### Contract Checklist
 
-- [ ] Tested with edge cases (null, empty, invalid)
-- [ ] Verified error handling at each boundary
-- [ ] Checked data survives round-trip
-- [ ] Checked that consumers import shared decoders / projections instead of
-      casting payload fields locally
-- [ ] Checked that derived state points back to the source event identifier
-      (`seq`, `id`, `version`) instead of inventing a second cursor
+- [ ] Never add a raw colour literal outside `crates/mosaic-core/src/theme.rs`.
+- [ ] Never construct `Hsla` outside `crates/mosaic-app/src/theme_bridge.rs`.
+- [ ] Re-run both contrast tests (`mosaic-core`) and `crates/mosaic-app/tests/style_guard.rs` after any visual change.
 
 ---
 
-## Cross-Platform Template Consistency
+## Boundary 3: Coordinate Spaces (Unrotated Source vs Display Rotation vs Zoomed PDF)
 
-In Trellis, command templates (e.g., `record-session.md`) exist in **multiple platforms** with identical or near-identical content. This is a cross-layer boundary.
+Bugs commonly appear when editing, preview, and export disagree on coordinate space:
 
-### Checklist: After Modifying Any Command Template
+- **Stored `MosaicOp`s** always live in **unrotated source raster pixels** (for images) or **canonical `200 DPI` (capped at `8192px` longest side) page pixels** (for PDFs).
+- **Image rotation (`0°/90°/180°/270°`)** never mutates stored `MosaicOp`s or `MosaicSurfaceBuffer`:
+  - `viewport.rs` applies rotation to display dimensions, hit-testing / pointer inverse-transform, rect preview, and `build_gpui_render_image_rotated`.
+  - `status_bar.rs` displays `ViewportState::display_dimensions()`.
+  - `export.rs` calls `rotate_rgba_cw` on the composited RGBA buffer immediately before encoding.
+- **PDF zoom-aware rendering**:
+  - `pdf.rs` computes zoomed raster size via `zoom_render_dimensions(canonical_w, canonical_h, zoom)` (clamped to `8192px`) and maps stored canonical ops/points/radii into render space via `scale_op_to_render_space`, `scale_point_to_render_space`, `scale_radius_to_render_space`, and `scale_block_size_to_render_space`.
+  - **Redacted Page Replacement** exports directly at canonical `200 DPI` (capped at `8192px`), matching stored op coordinates 1:1.
 
-- [ ] Find all platforms with the same command: `find src/templates/*/commands/trellis/ -name "<command>.*"`
-- [ ] Update all platform copies (Markdown `.md` and TOML `.toml`)
-- [ ] For Gemini TOML: adapt line continuations (`\\` vs `\`) and triple-quoted strings
-- [ ] Run `/trellis:check-cross-layer` to verify nothing was missed
+### Contract Checklist
 
-**Real-world example**: Updated `record-session.md` in Claude to use `--mode record`, but forgot iFlow, Kilo, OpenCode, and Gemini — caught by cross-layer check.
-
----
-
-## Generated Runtime Template Upgrade Consistency
-
-Some generated files are both documentation and runtime input. In Trellis,
-`.trellis/workflow.md` is parsed by `get_context.py`, `workflow_phase.py`,
-SessionStart filters, and per-turn hooks. Template changes must be validated
-against both fresh init and upgrade paths.
-
-### Checklist: After Modifying A Runtime-Parsed Template
-
-- [ ] Identify every runtime parser that reads the template, not just the file
-      writer that installs it
-- [ ] Check whether relevant syntax lives outside obvious managed regions
-      such as tag blocks
-- [ ] Verify fresh `init` output and a versioned `update` scenario that writes
-      the older `.trellis/.version`
-- [ ] Add an upgrade regression using an older pristine template fixture, then
-      assert the installed file reaches the current packaged shape
-- [ ] Update the backend spec that owns the runtime contract
+- [ ] Verify pointer-to-source transforms for all four rotations (`0`, `90`, `180`, `270`).
+- [ ] Verify dirty-region incremental composites match `render_full_reference` pixel-for-pixel.
+- [ ] Verify edited PDF pages export with zero extractable original text while unedited pages keep vector text and bookmarks.
 
 ---
 
-## Versioned Documentation Boundary
+## Boundary 4: Overlay Suppression, Shortcuts & Focus Restoration
 
-Versioned documentation is a cross-layer boundary: source paths, `docs.json`
-version routing, and the rendered version selector must all describe the same
-release line.
+Input passes through multiple layers (`Window` → `OverlayInputGuard` → `PageNav` / text inputs → `shortcuts::route_key_down` → `Viewport` / `SidebarHostState`):
 
-### Checklist: Before Editing Versioned Docs
-
-- [ ] Identify the target release line: stable, beta, or RC
-- [ ] Verify the edited MDX path matches that line:
-  - stable: `docs-site/{start,advanced,...}` and `docs-site/zh/{start,advanced,...}`
-  - beta: `docs-site/beta/**` and `docs-site/zh/beta/**`
-  - RC: `docs-site/rc/**` and `docs-site/zh/rc/**`
-- [ ] Verify `docs.json` navigation points the version label to the same paths
-- [ ] Grep the opposite tree for release-line-specific terms before committing
-- [ ] Treat beta content appearing under root release paths as a source-path bug,
-      not a rendering bug
-
-**Real-world example**: A beta-only task workflow change documented
-`prd.md` + `design.md` + `implement.md`, task-creation consent, and Codex
-mode banners under root `start/` and `advanced/` paths. The docs site then
-served 0.6 beta behavior under the Release selector. The fix was to restore root
-release docs, move the 0.6 content to `beta/` and `zh/beta/`, and add a grep
-audit for beta markers against the root release tree.
-
-**Real-world example**: Codex inline mode changed workflow platform markers from
-`[Codex]` / `[Kilo, Antigravity, Windsurf]` to `[codex-sub-agent]` /
-`[codex-inline, Kilo, Antigravity, Windsurf]`. Fresh init was correct, but
-`trellis update` only merged `[workflow-state:*]` blocks and preserved stale
-markers outside those blocks. Result: upgraded projects got new hook scripts
-but old workflow routing, so `get_context.py --mode phase --platform codex`
-could return empty Phase 2.1 detail.
+- [ ] Gate both keyboard shortcuts and `.can_drop(...)` through the shared `OverlayStack` (`overlay_active`).
+- [ ] Ensure `Escape` dismisses only the topmost layer (`ConfirmDialog` before `About` before `Settings`), and restores focus to `titlebar-settings-trigger` when returning to the base workspace.
+- [ ] Ensure `Space` pan activates only when focus is on `root_focus`, `viewport_focus`, or `None` (never inside buttons, sliders, popovers, or inputs), and resets on key release, blur, overlay open, and window deactivation.
+- [ ] Ensure `PageNav` `Escape` cancels drafts without triggering a blur-commit page jump.
+- [ ] Cover every new interaction edge case with a Seam 3 `#[gpui_kit::test]` headless test.
 
 ---
 
-## Mode-Detection Probe Checklist
+## Boundary 5: Export Lock, Version Snapshots & Bundled Packaging
 
-When a CLI auto-detects a mode by probing a remote resource (e.g., checking if `index.json` exists to decide marketplace vs direct download):
-
-### Before implementing:
-
-- [ ] Probe runs in **ALL** code paths that use the result (interactive, `-y`, `--flag` combos)
-- [ ] 404 vs transient error are distinguished — don't treat both as "not found"
-- [ ] Transient errors **abort or retry**, never silently switch modes
-- [ ] Shared state (caches, prefetched data) is **reset** when context changes (e.g., user switches source)
-- [ ] **Shortcut paths** (e.g., `--template` skipping picker) must have the same error-handling quality as the probed path — check that downstream functions don't call catch-all wrappers
-
-### After implementing:
-
-- [ ] Trace every path from probe result to the mode-decision branch — no fallthrough
-- [ ] External format contracts (giget URI, raw URLs) are tested or at least documented as comments
-- [ ] Metadata reads consume a complete response or use a streaming parser — never parse a fixed-size prefix as full JSON
-- [ ] When reconstructing a composite identifier from parsed parts, verify **all** fields are included and in the **correct position** (e.g., `provider:repo/path#ref` not `provider:repo#ref/path`)
-- [ ] Verify that **action functions** called after a shortcut don't internally use the old catch-all fetch — they must use the probe-quality variant when error distinction matters
-
-**Real-world example**: Custom registry flow had 8 bugs across 3 review rounds: (1) probe only ran in interactive mode, (2) transient errors fell through to wrong mode, (3) giget URI had `#ref` in wrong position, (4) prefetched templates leaked across source switches, (5) `--template` shortcut bypassed probe but `downloadTemplateById` internally used catch-all `fetchTemplateIndex`, turning timeouts into "Template not found".
-
-**Real-world example**: Agent-session update hints fetched npm `latest` metadata with `response.read(4096)` and then parsed it as complete JSON. The `@mindfoldhq/trellis` package metadata exceeded 4 KB, so the JSON was truncated, parse failed silently, and the first session injection showed no update hint. Fix: read the complete response before parsing, and add a regression where `version` is followed by an 8 KB metadata tail.
-
----
-
-## Cross-Platform Template Consistency
-
-In Trellis, command templates (e.g., `record-session.md`) exist in **multiple platforms** with identical or near-identical content. This is a cross-layer boundary.
-
-### Checklist: After Modifying Any Command Template
-
-- [ ] Find all platforms with the same command: `find src/templates/*/commands/trellis/ -name "<command>.*"`
-- [ ] Update all platform copies (Markdown `.md` and TOML `.toml`)
-- [ ] For Gemini TOML: adapt line continuations (`\\` vs `\`) and triple-quoted strings
-- [ ] Run `/trellis:check-cross-layer` to verify nothing was missed
-
-**Real-world example**: Updated `record-session.md` in Claude to use `--mode record`, but forgot iFlow, Kilo, OpenCode, and Gemini — caught by cross-layer check.
-
----
-
-## Generated Runtime Template Upgrade Consistency
-
-Some generated files are both documentation and runtime input. In Trellis,
-`.trellis/workflow.md` is parsed by `get_context.py`, `workflow_phase.py`,
-SessionStart filters, and per-turn hooks. Template changes must be validated
-against both fresh init and upgrade paths.
-
-### Checklist: After Modifying A Runtime-Parsed Template
-
-- [ ] Identify every runtime parser that reads the template, not just the file
-  writer that installs it
-- [ ] Check whether relevant syntax lives outside obvious managed regions
-  such as tag blocks
-- [ ] Verify fresh `init` output and a versioned `update` scenario that writes
-  the older `.trellis/.version`
-- [ ] Add an upgrade regression using an older pristine template fixture, then
-  assert the installed file reaches the current packaged shape
-- [ ] Update the backend spec that owns the runtime contract
-
-**Real-world example**: Codex inline mode changed workflow platform markers from
-`[Codex]` / `[Kilo, Antigravity, Windsurf]` to `[codex-sub-agent]` /
-`[codex-inline, Kilo, Antigravity, Windsurf]`. Fresh init was correct, but
-`trellis update` only merged `[workflow-state:*]` blocks and preserved stale
-markers outside those blocks. Result: upgraded projects got new hook scripts
-but old workflow routing, so `get_context.py --mode phase --platform codex`
-could return empty Phase 2.1 detail.
-
----
-
-## Mode-Detection Probe Checklist
-
-When a CLI auto-detects a mode by probing a remote resource (e.g., checking if `index.json` exists to decide marketplace vs direct download):
-
-### Before implementing:
-- [ ] Probe runs in **ALL** code paths that use the result (interactive, `-y`, `--flag` combos)
-- [ ] 404 vs transient error are distinguished — don't treat both as "not found"
-- [ ] Transient errors **abort or retry**, never silently switch modes
-- [ ] Shared state (caches, prefetched data) is **reset** when context changes (e.g., user switches source)
-- [ ] **Shortcut paths** (e.g., `--template` skipping picker) must have the same error-handling quality as the probed path — check that downstream functions don't call catch-all wrappers
-
-### After implementing:
-- [ ] Trace every path from probe result to the mode-decision branch — no fallthrough
-- [ ] External format contracts (giget URI, raw URLs) are tested or at least documented as comments
-- [ ] Metadata reads consume a complete response or use a streaming parser — never parse a fixed-size prefix as full JSON
-- [ ] When reconstructing a composite identifier from parsed parts, verify **all** fields are included and in the **correct position** (e.g., `provider:repo/path#ref` not `provider:repo#ref/path`)
-- [ ] Verify that **action functions** called after a shortcut don't internally use the old catch-all fetch — they must use the probe-quality variant when error distinction matters
-
-**Real-world example**: Custom registry flow had 8 bugs across 3 review rounds: (1) probe only ran in interactive mode, (2) transient errors fell through to wrong mode, (3) giget URI had `#ref` in wrong position, (4) prefetched templates leaked across source switches, (5) `--template` shortcut bypassed probe but `downloadTemplateById` internally used catch-all `fetchTemplateIndex`, turning timeouts into "Template not found".
-
-**Real-world example**: Agent-session update hints fetched npm `latest` metadata with `response.read(4096)` and then parsed it as complete JSON. The `@mindfoldhq/trellis` package metadata exceeded 4 KB, so the JSON was truncated, parse failed silently, and the first session injection showed no update hint. Fix: read the complete response before parsing, and add a regression where `version` is followed by an 8 KB metadata tail.
-
----
-
-## When to Create Flow Documentation
-
-Create detailed flow docs when:
-
-- Feature spans 3+ layers
-- Multiple teams are involved
-- Data format is complex
-- Feature has caused bugs before
-
----
-
-## Event Log / Projection Boundary
-
-Append-only logs are cross-layer contracts. A single event travels through:
-
-```
-CLI input → event writer → events.jsonl → reader → filter → reducer → display
-```
-
-### Checklist: After Adding A New Event Kind Or Field
-
-- [ ] Add the event kind to the central event taxonomy
-- [ ] Add a typed event variant or type guard at the event layer
-- [ ] Add normalization helpers for array/object fields that come from
-      user input or JSON
-- [ ] Keep `seq` / `id` assignment in the event writer only
-- [ ] Make filters and reducers consume the typed event guard, not local casts
-- [ ] Make display code consume reducer output or typed events, not raw JSON
-- [ ] Add at least one regression that proves history replay and live filtering
-      use the same filter model
-
-**Real-world example**: Thread channels added `kind: "thread"`, `description`,
-`context`, labels, and `lastSeq`. The first implementation replayed thread
-state correctly, but several commands still re-parsed event payload fields with
-local casts. The fix was to make the core event layer own `ThreadChannelEvent`
-and `isThreadEvent`, make `reduceChannelMetadata` the only channel metadata
-projection, and make `reduceThreads` the only thread replay reducer.
+- **Export lifecycle**: Capture each document's `doc.version` **before** spawning background export work and pass it to `mark_exported_version(snapshot_version)` on completion so mid-export edits never lose **Unexported State**. Mirror `export_in_progress` into `ToolbarProps::export_in_progress` and `FolderTreeSurfaceState::export_busy`.
+- **PDFium pin & Windows packaging**: `scripts/fetch_pdfium.py` is the single source of truth for the pinned `chromium/8179` archives and SHA-256 digests (`target/pdfium/win-<arch>/MANIFEST.json`). `scripts/package_windows.py` invokes `fetch_pdfium.py`, verifies `MANIFEST.json`, bundles `pdfium.dll` directly beside `mosaic-app.exe` via `Packager.toml`, and verifies `mosaic-core/src/pdf.rs` resolves `<exe_dir>/pdfium.dll` without `PATH`.
