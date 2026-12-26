@@ -1,7 +1,6 @@
 # Mosaic Windows desktop packaging configuration for `cargo-packager` (0.11.8).
-# Bundles `target/release/mosaic-app.exe`, application icons, and the pinned
-# SHA-256-verified `pdfium.dll` directly in the application install directory
-# beside `mosaic-app.exe` (zero WebView2 or external `PATH` dependency).
+# Installs `mosaic-app.exe` (embedded PixelMark) beside the SHA-256-verified
+# `pdfium.dll` with no WebView2 or external `PATH` dependency.
 
 name = "mosaic-app"
 product-name = "Mosaic"
@@ -19,6 +18,8 @@ out-dir = "target/release/packager"
 binaries-dir = "target/release"
 formats = ["nsis", "wix"]
 
+# WiX embeds this ICO for ARPPRODUCTICON and the Start Menu shortcut. Its desktop
+# shortcut and both NSIS shortcuts inherit icon index 0 from the installed EXE.
 icons = [
     "assets/icons/icon.ico",
     "assets/icons/icon.png",

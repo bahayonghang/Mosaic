@@ -64,6 +64,13 @@ fetch-pdfium *args:
 build:
     cargo build --release -p mosaic-app
 
+# 校验 PixelMark 源图、检查器和已构建的 debug / release 可执行文件
+[group('quality')]
+check-pixelmark:
+    cargo test --locked -p mosaic-core --test pixel_mark
+    python -B scripts/test_pixelmark.py
+    python -B scripts/check_pixelmark.py
+
 # 构建并校验 Windows NSIS（简体中文向导）与 MSI 安装包（内置锁定版本 pdfium.dll）
 [group('package')]
 package *args:

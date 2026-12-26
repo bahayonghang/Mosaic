@@ -651,6 +651,24 @@ impl MosaicShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        let sub_icons = {
+            let apply = |window: &Window| {
+                if let Some(hwnd) = window_hwnd(window)
+                    && let Err(error) = mosaic_core::windows_os::set_window_icons(hwnd)
+                {
+                    log::warn!("无法设置窗口图标：{error}");
+                }
+            };
+            apply(window);
+            let mut scale = window.scale_factor();
+            cx.observe_window_bounds(window, move |_, window, _| {
+                if window.scale_factor() != scale {
+                    scale = window.scale_factor();
+                    apply(window);
+                }
+            })
+        };
         let system_dark = is_window_appearance_dark(window.appearance());
         let os = query_os_capabilities(system_dark);
         let settings = load_settings(os.windows_build);
@@ -901,6 +919,8 @@ impl MosaicShell {
             about_view,
             confirm_dialog_view,
             _subscriptions: vec![
+                #[cfg(windows)]
+                sub_icons,
                 sub_appearance,
                 sub_activation,
                 sub_root_blur,

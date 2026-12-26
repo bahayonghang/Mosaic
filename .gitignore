@@ -10,6 +10,9 @@ ref/
 # Rust / Cargo
 /target
 
+# Python packaging helpers
+/scripts/__pycache__/
+
 # Node / Vite
 node_modules
 dist

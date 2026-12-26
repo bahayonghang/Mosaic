@@ -18,8 +18,9 @@ rayon.workspace = true
 same-file.workspace = true
 
 [dev-dependencies]
+image = { workspace = true, features = ["ico"] }
 lopdf.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_HiDpi"] }

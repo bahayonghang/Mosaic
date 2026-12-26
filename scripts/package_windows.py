@@ -2,10 +2,9 @@
 """Build and verify Windows NSIS (Simplified Chinese) and MSI installers for Mosaic.
 
 Reuses `scripts/fetch_pdfium.py` and `target/pdfium/win-<arch>/MANIFEST.json` without
-duplicating PDFium pin constants, bundles `mosaic-app.exe` + icons + verified
-`pdfium.dll` directly side-by-side in the install directory via `cargo-packager`,
-inspects generated installer payloads, and executes an isolated staging smoke check
-with zero `PATH` dependency.
+duplicating PDFium pin constants. Verify PixelMark in the release EXE, installer
+associations and extracted programs, require the pinned `pdfium.dll` beside both
+packaged executables, and smoke-test PDFium staging without `PATH`.
 """
 
 from __future__ import annotations
@@ -23,6 +22,8 @@ import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import check_pixelmark
 
 FORMAT_ALIASES: dict[str, str] = {
     "nsis": "nsis",
@@ -110,6 +111,11 @@ def load_packager_config(root: Path) -> dict:
     if not config_path.is_file():
         raise SystemExit("Missing root `Packager.toml`.")
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+
+    icon = check_pixelmark.ICO
+    if ({(root / p).resolve() for p in config.get("icons", [])} != {icon, icon.with_suffix(".png")}
+            or (root / config.get("nsis", {}).get("installer-icon", "")).resolve() != icon):
+        raise SystemExit("Packager.toml must select the reviewed PixelMark ICO and PNG assets.")
 
     resources = config.get("resources", [])
     has_root_pdfium = any(
@@ -290,6 +296,20 @@ def parse_pe_imported_dlls(pe_path: Path) -> list[str]:
     return imported
 
 
+def verify_payload(
+    exe: Path, frames: dict[int, bytes], expected_exe_sha: str, expected_dll_sha: str
+) -> int:
+    dll = exe.with_name("pdfium.dll")
+    if not exe.is_file() or not dll.is_file():
+        raise SystemExit(f"Installer must place pdfium.dll directly beside {exe.name}.")
+    if sha256_file(dll) != expected_dll_sha:
+        raise SystemExit("Bundled pdfium.dll differs from the pinned library.")
+    group = check_pixelmark.verify_executable(exe, frames)
+    if sha256_file(exe) != expected_exe_sha:
+        raise SystemExit(f"Packaged {exe.name} differs from the verified release build.")
+    return group
+
+
 def verify_nsis_installer(
     root: Path,
     out_dir: Path,
@@ -297,6 +317,8 @@ def verify_nsis_installer(
     arch: str,
     main_bin_name: str,
     expected_dll_sha: str,
+    frames: dict[int, bytes],
+    expected_exe_sha: str,
 ) -> dict[str, object]:
     if not installer_path.is_file() or installer_path.stat().st_size == 0:
         raise SystemExit(
@@ -317,54 +339,38 @@ def verify_nsis_installer(
     if 'CreateDirectory "$INSTDIR\\' in nsi_text:
         raise SystemExit("NSIS script unexpectedly creates nested resource subdirectories in `$INSTDIR`.")
 
-    extracted_proof = "installer.nsi verified"
+    check_pixelmark.verify_nsis(nsi_text)
+    setup_group = check_pixelmark.verify_executable(installer_path, frames, installer=True)
     seven_zip = shutil.which("7z")
-    if seven_zip:
-        listing = subprocess.run(
-            [seven_zip, "l", "-slt", str(installer_path)],
-            capture_output=True,
-            text=True,
+    if not seven_zip:
+        raise SystemExit("NSIS verification requires 7z on PATH to inspect the packaged program.")
+    exe_name = f"{main_bin_name}.exe"
+    listing = run_checked(
+        [seven_zip, "l", "-slt", str(installer_path)], cwd=root,
+        label="Inspect NSIS archive root", capture=True,
+    )
+    archive_paths = {
+        line.removeprefix("Path = ").strip() for line in listing.stdout.splitlines()
+        if line.startswith("Path = ")
+    }
+    if not {exe_name, "pdfium.dll"} <= archive_paths:
+        raise SystemExit(f"NSIS archive root is missing `{exe_name}` or `pdfium.dll`.")
+    with tempfile.TemporaryDirectory(prefix="mosaic-nsis-inspect-") as tmp:
+        run_checked(
+            [seven_zip, "x", "-y", f"-o{tmp}", str(installer_path), exe_name, "pdfium.dll"],
+            cwd=root, label="Extract NSIS application and PDFium", capture=True,
         )
-        if listing.returncode != 0:
-            raise SystemExit(f"7z inspection of NSIS installer failed:\n{listing.stderr}")
-
-        archive_paths = [
-            line.split(" = ", 1)[1].strip().replace("\\", "/")
-            for line in listing.stdout.splitlines()
-            if line.startswith("Path = ")
-        ]
-        exe_name = f"{main_bin_name}.exe"
-        if exe_name not in archive_paths or "pdfium.dll" not in archive_paths:
-            raise SystemExit(
-                f"NSIS archive root is missing `{exe_name}` or `pdfium.dll`. "
-                f"Found paths: {archive_paths[:20]}"
-            )
-
-        with tempfile.TemporaryDirectory(prefix="mosaic-nsis-inspect-") as tmp:
-            extract = subprocess.run(
-                [seven_zip, "x", "-y", f"-o{tmp}", str(installer_path), exe_name, "pdfium.dll"],
-                capture_output=True,
-                text=True,
-            )
-            if extract.returncode != 0:
-                raise SystemExit(f"7z extraction from NSIS installer failed:\n{extract.stderr}")
-            extracted_dll = Path(tmp) / "pdfium.dll"
-            extracted_exe = Path(tmp) / exe_name
-            if not extracted_exe.is_file() or not extracted_dll.is_file():
-                raise SystemExit("NSIS root extraction did not produce side-by-side exe and pdfium.dll.")
-            actual_sha = sha256_file(extracted_dll)
-            if actual_sha != expected_dll_sha:
-                raise SystemExit(
-                    f"NSIS bundled `pdfium.dll` SHA-256 mismatch: expected {expected_dll_sha}, got {actual_sha}"
-                )
-            extracted_proof = f"7z root extract verified (pdfium.dll sha256={actual_sha[:12]}... beside {exe_name})"
+        payload_group = verify_payload(Path(tmp) / exe_name, frames, expected_exe_sha, expected_dll_sha)
 
     return {
         "format": "nsis",
         "path": rel_posix(installer_path, root),
         "size_bytes": installer_path.stat().st_size,
         "sha256": sha256_file(installer_path),
-        "pdfium_placement_proof": extracted_proof,
+        "pdfium_placement_proof": f"7z root extract verified (pdfium.dll beside {exe_name})",
+        "installer_icon_group": setup_group,
+        "packaged_icon_group": payload_group,
+        "icon_references": "NSIS DisplayIcon, Start Menu and desktop shortcuts",
     }
 
 
@@ -375,6 +381,8 @@ def verify_msi_installer(
     arch: str,
     main_bin_name: str,
     expected_dll_sha: str,
+    frames: dict[int, bytes],
+    expected_exe_sha: str,
 ) -> dict[str, object]:
     if not installer_path.is_file() or installer_path.stat().st_size == 0:
         raise SystemExit(
@@ -419,57 +427,31 @@ def verify_msi_installer(
     if nested_dirs:
         raise SystemExit("WiX INSTALLDIR unexpectedly contains nested resource `<Directory>` elements.")
 
-    msi_proof = "main.wxs INSTALLDIR direct Component verified"
+    check_pixelmark.verify_msi(installer_path)
     msiexec = shutil.which("msiexec")
-    if msiexec and os.name == "nt":
-        with tempfile.TemporaryDirectory(prefix="mosaic-msi-inspect-") as tmp:
-            extract_dir = Path(tmp) / "admin"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(
-                [
-                    msiexec,
-                    "/a",
-                    str(installer_path.resolve()),
-                    "/qn",
-                    f"TARGETDIR={extract_dir.resolve()}",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                raise SystemExit(
-                    f"msiexec administrative extract verification failed (rc={proc.returncode}): "
-                    f"{proc.stderr.strip()}"
-                )
-            found_exes = list(extract_dir.rglob(exe_name))
-            if len(found_exes) != 1:
-                raise SystemExit(
-                    f"Expected exactly 1 `{exe_name}` in MSI administrative layout, found {len(found_exes)}."
-                )
-            install_subdir = found_exes[0].parent
-            extracted_dll = install_subdir / "pdfium.dll"
-            if not extracted_dll.is_file():
-                raise SystemExit(
-                    f"MSI administrative layout does NOT place `pdfium.dll` beside `{exe_name}` "
-                    f"(dir contents: {[p.name for p in install_subdir.iterdir()]})"
-                )
-            actual_sha = sha256_file(extracted_dll)
-            if actual_sha != expected_dll_sha:
-                raise SystemExit(
-                    f"MSI bundled `pdfium.dll` SHA-256 mismatch: expected {expected_dll_sha}, got {actual_sha}"
-                )
-            rel_layout = install_subdir.relative_to(extract_dir).as_posix()
-            msi_proof = (
-                f"msiexec /a layout verified (`{rel_layout}/{exe_name}` + "
-                f"`{rel_layout}/pdfium.dll`, sha256={actual_sha[:12]}...)"
-            )
+    if not msiexec:
+        raise SystemExit("MSI verification requires msiexec for administrative extraction.")
+    with tempfile.TemporaryDirectory(prefix="mosaic-msi-inspect-") as tmp:
+        extract_dir = Path(tmp) / "admin"
+        extract_dir.mkdir()
+        run_checked(
+            [msiexec, "/a", str(installer_path.resolve()), "/qn", f"TARGETDIR={extract_dir}"],
+            cwd=root, label="Extract MSI administrative layout", capture=True,
+        )
+        found_exes = list(extract_dir.rglob(exe_name))
+        if len(found_exes) != 1:
+            raise SystemExit(f"Expected exactly 1 `{exe_name}` in MSI layout, found {len(found_exes)}.")
+        payload_group = verify_payload(found_exes[0], frames, expected_exe_sha, expected_dll_sha)
+        rel_layout = found_exes[0].parent.relative_to(extract_dir).as_posix()
 
     return {
         "format": "msi",
         "path": rel_posix(installer_path, root),
         "size_bytes": installer_path.stat().st_size,
         "sha256": sha256_file(installer_path),
-        "pdfium_placement_proof": msi_proof,
+        "pdfium_placement_proof": f"msiexec /a verified ({rel_layout}/pdfium.dll beside {exe_name})",
+        "packaged_icon_group": payload_group,
+        "icon_references": "MSI ARPPRODUCTICON stream, Start Menu and desktop shortcuts",
     }
 
 
@@ -612,6 +594,9 @@ def main(argv: list[str] | None = None) -> int:
     exe_path, release_dll = step2_build_and_stage_release(
         root, manifest, verified_dll, skip_build=args.skip_build
     )
+    frames = check_pixelmark.verify_source()
+    release_group = check_pixelmark.verify_executable(exe_path, frames)
+    exe_sha = sha256_file(exe_path)
     step3_run_cargo_packager(root, packager_formats)
 
     verified_artifacts: list[dict[str, object]] = []
@@ -619,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
         nsis_path = out_dir / f"{main_bin_name}_{version}_{arch}-setup.exe"
         verified_artifacts.append(
             verify_nsis_installer(
-                root, out_dir, nsis_path, arch, main_bin_name, expected_dll_sha
+                root, out_dir, nsis_path, arch, main_bin_name, expected_dll_sha, frames, exe_sha
             )
         )
     if "wix" in packager_formats:
@@ -629,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
             msi_path = out_dir / f"{main_bin_name}_{version}_{arch}_{lang}.msi"
             verified_artifacts.append(
                 verify_msi_installer(
-                    root, out_dir, msi_path, arch, main_bin_name, expected_dll_sha
+                    root, out_dir, msi_path, arch, main_bin_name, expected_dll_sha, frames, exe_sha
                 )
             )
 
@@ -641,6 +626,9 @@ def main(argv: list[str] | None = None) -> int:
         "arch": arch,
         "pdfium_tag": manifest.get("tag"),
         "pdfium_dll_sha256": expected_dll_sha,
+        "release_exe_sha256": exe_sha,
+        "release_icon_group": release_group,
+        "pixelmark_sizes": list(frames),
         "installers": verified_artifacts,
         "isolated_smoke": smoke_summary,
     }

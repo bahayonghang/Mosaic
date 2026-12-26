@@ -24,8 +24,9 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 
 - **操作系统**：Windows 10 及以上（Windows 11 `>= 22621` 支持 Mica / Mica Alt / Acrylic，Windows 10 自动使用 Opaque 纯色分层；独立原生可执行程序，无浏览器运行库或系统 `PATH` 依赖）
 - **工具链**：[Rust](https://www.rust-lang.org/tools/install) `>= 1.100`（仓库内由 `rust-toolchain.toml` 自动选定，Windows 需 MSVC 构建工具）
-- **辅助脚本**：Python 3（执行 `scripts/fetch_pdfium.py` 与 `scripts/package_windows.py`，仅使用标准库）
-- **可选工具**：[just](https://github.com/casey/just)（任务运行器；无 `just` 时可直接执行下表等价命令）与 `cargo-packager`（构建 Windows NSIS / MSI 安装包）
+- **辅助脚本**：Python 3.11 及以上（仅使用标准库）
+- **打包工具**：`cargo-packager 0.11.8`。校验 NSIS 需要 `7z`，校验 MSI 需要 Windows Installer（`msiexec`）。这些工具只在打包时使用。
+- **可选工具**：[just](https://github.com/casey/just)（无 `just` 时可直接执行下表等价命令）
 
 首次在本地运行 PDF 功能、完整测试套件或打包前，请先执行 `just fetch-pdfium` 拉取并校验版本锁定的 `pdfium.dll`（部署到 gitignored `target/`，不提交入库）。
 
@@ -46,11 +47,20 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 | `just test` | 运行全量 Rust 单元、对比度、样式守卫与无头 UI 测试 | `cargo test --workspace` |
 | `just ci` | 提交前全量质量门禁（`fmt-check` + `clippy` + `test`） | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
 | `just build` | 构建 release 桌面可执行文件 | `cargo build --release -p mosaic-app` |
+| `just check-pixelmark` | 校验源图、检查器和已构建的 debug / release 程序图标 | `cargo test --locked -p mosaic-core --test pixel_mark`、`python -B scripts/test_pixelmark.py`、`python -B scripts/check_pixelmark.py` |
 | `just package` | 构建并校验 Windows NSIS 与 MSI 安装包（内置 `pdfium.dll`） | `python scripts/package_windows.py` |
 | `just package-nsis` | 仅构建简体中文向导 NSIS 安装包 | `python scripts/package_windows.py --formats nsis` |
 | `just package-msi` | 仅构建 Windows MSI 安装包 | `python scripts/package_windows.py --formats msi` |
 | `just tree-gpui` | 校验 `gpui-fast` 仅解析出单一版本实例 | `cargo tree -i gpui-fast` |
 | `just bench-24mp` | 运行 24 MP（`6000×4000`）脏区性能/内存与多页 PDF 基准 | `cargo test --release -p mosaic-core --test perf_24mp -- --nocapture` |
+
+### Windows 图标校验
+
+先运行 `cargo build -p mosaic-app` 和 `just build`，再运行 `just check-pixelmark`。该命令检查源图中 4×4 方格的间距、浅深背景对比度和中央四格的陶土色，并逐一核对两个程序默认图标组实际选中的 16、20、24、32、40、48、64、256 px 图像。
+
+`just package --skip-build` 使用现有 release 程序打包。脚本检查 NSIS 安装程序图标及生成脚本中的快捷方式和“已安装的应用”图标引用，读取 MSI 数据库中的产品图标与快捷方式关联，再解出两个安装包，核对程序和同目录的 `pdfium.dll`。这些检查不启动应用，也不代表已验证任务栏或固定项。
+
+实机验收时，分别从 debug 和 release 程序直接启动。在获准的隔离账户或虚拟机中，分别全新安装 NSIS 和 MSI，从安装目录、开始菜单和桌面快捷方式启动，再从安装目标新建固定项并启动。记录每次的版本、启动来源和实际目标，在浅色和深色任务栏、125% 和 150% 缩放下检查标题栏、任务栏、Alt+Tab、窗口分组、标题栏按钮和贴靠布局。旧固定项与新目标分开记录，不清空系统图标缓存。无法验证的组合标为 `unverified` 并注明原因。
 
 ## 仓库目录
 

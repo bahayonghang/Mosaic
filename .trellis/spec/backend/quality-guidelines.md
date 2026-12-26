@@ -15,6 +15,7 @@ just ci                          # cargo fmt --all -- --check + clippy -D warnin
 just tree-gpui                   # assert single gpui-fast version instance in dependency graph
 just bench-24mp                  # cargo test --release -p mosaic-core --test perf_24mp -- --nocapture
 just build                       # cargo build --release -p mosaic-app
+just check-pixelmark             # after cargo build -p mosaic-app and just build; no app launch
 just package                     # python scripts/package_windows.py (NSIS + MSI with bundled pdfium.dll)
 just package-nsis                # Simplified Chinese NSIS installer only
 just package-msi                 # Windows MSI installer only
@@ -36,3 +37,6 @@ just package-msi                 # Windows MSI installer only
   - Peak working memory: `allocated_working_bytes() <= 2.5 × source_bytes` (`2.00×` baseline).
   - Multi-page PDF open + zoom-aware render + Redacted Page Replacement timing verified on a deterministic 5-page `lopdf` fixture.
 - **Reproducible Windows packaging**: `scripts/package_windows.py` reuses `scripts/fetch_pdfium.py` and `MANIFEST.json` (never duplicating pin constants), builds release `mosaic-app.exe`, runs `cargo-packager` against `Packager.toml`, outputs installers inside gitignored `target/release/packager/`, and verifies `pdfium.dll` sits directly beside `mosaic-app.exe` with matching SHA-256 and zero `PATH` dependency.
+- **Windows identity**: `cargo run -p mosaic-core --example pixel_mark` regenerates Windows artwork from `PIXEL_MARK_TILES` and the theme palette. Review all sizes on both backgrounds before changing the ICO/PNG fingerprints in `scripts/check_pixelmark.py`. Keep group 1 first in `mosaic-app` so Explorer index 0, GPUI and both `WM_SETICON` roles agree. `just check-pixelmark` checks the source, fixtures and both built profiles.
+- **Per-monitor icons**: assign both window icon roles at creation and when the monitor scale changes. Move a live window between 125% and 150% displays and compare `WM_GETICON` small/large images with the 20/40 and 24/48 px source frames, respectively.
+- **Installer evidence**: Require `7z` for NSIS and `msiexec /a` for MSI; neither inspection may silently skip extraction. Check the installed payload against the release EXE, the NSIS default icon group and generated shortcut/DisplayIcon instructions, and the compiled MSI `ARPPRODUCTICON` stream, shortcut target and icon associations. Extraction does not test a live window or a pin. Use the [README procedure](../../../README.md#windows-图标校验) for native checks and record unavailable cases as `unverified`.

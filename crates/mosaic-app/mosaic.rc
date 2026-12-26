@@ -1,0 +1,2 @@
+// gpui-fast-windows loads group 1 when registering the window class.
+1 ICON "../../assets/icons/icon.ico"

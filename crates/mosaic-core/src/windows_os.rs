@@ -29,6 +29,42 @@ pub fn query_os_capabilities(system_dark_mode: bool) -> OsCapabilities {
     }
 }
 
+/// Select both shell icons for the current DPI on the thread that owns the live HWND.
+/// Group 1 is also the window class icon selected by gpui-fast-windows.
+#[cfg(windows)]
+pub fn set_window_icons(hwnd: isize) -> std::io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::{
+                ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON,
+                SendMessageW, WM_SETICON,
+            },
+        },
+    };
+
+    let hwnd = hwnd as HWND;
+    // SAFETY: the caller supplies a live HWND. Null selects the current module;
+    // MAKEINTRESOURCE(1) names our linked icon group. LR_SHARED keeps the handles
+    // valid for the window's lifetime and forbids destroying them ourselves.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let group = std::ptr::without_provenance(1);
+        let dpi = GetDpiForWindow(hwnd);
+        for (role, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let px = GetSystemMetricsForDpi(metric, dpi);
+            let icon = LoadImageW(module, group, IMAGE_ICON, px, px, LR_SHARED);
+            if icon.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            SendMessageW(hwnd, WM_SETICON, role as usize, icon as isize);
+        }
+    }
+    Ok(())
+}
+
 /// Synchronizes `DWMWA_USE_IMMERSIVE_DARK_MODE` on the given `HWND` (`gpui-windows.md` §1).
 ///
 /// Must be called unconditionally at four lifecycle moments:

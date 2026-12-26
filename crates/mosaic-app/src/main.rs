@@ -39,6 +39,8 @@ use crate::{
     shell::{MosaicShell, to_gpui_background_appearance},
 };
 
+const APP_ID: &str = "io.mosaic.desktop";
+
 /// Clamps `900×600` minimum window bounds against the primary display's visible work area
 /// (`gpui-windows.md` §1) so small or high-DPI monitors never trap the window off-screen.
 pub fn resolve_window_min_size(visible_bounds: Option<Bounds<Pixels>>) -> Size<Pixels> {
@@ -116,6 +118,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
+            cx.set_app_identity(APP_ID, "Mosaic");
             gpui_kit::init(cx);
             gpui_kit::base::set_popups_beyond_window(false, cx);
             LayoutDirection::Ltr.set_global(cx);
@@ -172,7 +175,7 @@ fn main() {
                 window_background: to_gpui_background_appearance(initial_resolved.backdrop),
                 // Recommended by `nsh-platform-gpui` so embedded NSH views stay smooth while unfocused.
                 inactive_frame_interval: None,
-                app_id: Some("io.mosaic.desktop".to_owned()),
+                app_id: Some(APP_ID.to_owned()),
                 ..WindowOptions::default()
             };
 

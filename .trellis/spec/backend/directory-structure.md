@@ -22,13 +22,18 @@ crates/mosaic-core/
     overlay.rs               OverlayStack (Settings < About < ConfirmDialog) & overlay_active guard
     theme.rs                 single-source Design Atlas style:native-glass (terracotta) tokens & WCAG 2.2 AA contrast tests
     material.rs              Windows R1 Material Tier priority truth table (Mica/MicaAlt/Acrylic/Solid)
-    windows_os.rs            documented Win32/DWM queries (RtlGetVersion, High Contrast, Transparency, DWM dark mode)
+    windows_os.rs            Win32/DWM queries, dark mode and window icon assignment
+  examples/
+    pixel_mark.rs            renders Windows ICO and PNG assets from the shared theme grid
   tests/
+    pixel_mark.rs            decodes each native frame and tests its tile geometry and contrast
     perf_24mp.rs             reproducible 24 MP (6000x4000) incremental latency/memory & multi-page PDF benchmark
 scripts/
   fetch_pdfium.py            pins bblanchon/pdfium-binaries chromium/8179, verifies SHA-256, stages pdfium.dll into target/
   package_windows.py         builds & verifies Windows NSIS/MSI installers reusing pinned pdfium.dll
-Packager.toml                cargo-packager config bundling mosaic-app.exe, icons, and pdfium.dll side by side
+  check_pixelmark.py         checks ICO/PNG inputs, selected PE images and installer icon references
+  test_pixelmark.py          isolated Windows resource and installer fixtures
+Packager.toml                cargo-packager icon inputs and side-by-side mosaic-app.exe and pdfium.dll
 ```
 
 ## Structural Rules
