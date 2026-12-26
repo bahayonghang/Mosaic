@@ -17,7 +17,7 @@ Every boundary between `crates/mosaic-app` (`MosaicShell`) and `crates/mosaic-ns
 |---------|----------------------------|---------------------------|
 | `EmptyStateSurface` | `EMPTY_STATE_DRAG_EVENT` (`bool`) | `WORKSPACE_ACTION_CHANNEL` → `EmptyStateAction` |
 | `FolderTreeSurface` | `FOLDER_TREE_STATE_EVENT` → `FolderTreeSurfaceState` | `FOLDER_TREE_ACTION_CHANNEL` → `FolderTreeAction` |
-| `SettingsSurface` | `SETTINGS_STATE_EVENT` → `SettingsSurfaceState` | `SETTINGS_ACTION_CHANNEL` → `SettingsSurfaceAction` |
+| `SettingsSurface` | `SETTINGS_STATE_EVENT` → `SettingsSurfaceState`; `SETTINGS_EXIT_REQUEST_EVENT` → `SettingsExitRequest { session_id, intent }` | `SETTINGS_ACTION_CHANNEL` → `SettingsMessage { session_id, action: SettingsSurfaceAction }` |
 | `ConfirmDialogSurface` | `CONFIRM_DIALOG_STATE_EVENT` → `ConfirmDialogState` | `CONFIRM_DIALOG_ACTION_CHANNEL` → `ConfirmDialogAction` |
 
 - Tag action enums explicitly with `#[serde(tag = "...", rename_all = "snake_case")]` and cover every variant with a JSON round-trip unit test in the owning surface module.
