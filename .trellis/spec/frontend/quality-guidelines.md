@@ -40,6 +40,16 @@ All checks in `just ci` and `just tree-gpui` must pass before committing.
 - `import_actions.rs` & `export_actions.rs`: overlay drop gating, opaque toast `"打开文件夹"` reveal wiring, and `simulate_close()` Close Guard confirmation flow.
 - `page_nav.rs` & `shell.rs`: activated-window `PageNav` `Escape` draft cancellation without blur-commit jumps, page clamping (`1..=count`), `"本页已打码"` badge, and mixed image/PDF batch export state transitions.
 
+## Continuous brush latency
+
+Agreed on 2026-12-26 in [Spec #18](https://github.com/bahayonghang/Mosaic/issues/18). Implementation and native verification are pending.
+
+- [#19](https://github.com/bahayonghang/Mosaic/issues/19) will provide `just bench-brush` and a reproducible instrumented baseline. [#25](https://github.com/bahayonghang/Mosaic/issues/25) requires a human to run that baseline and the candidate on the same Windows machine. Keep captures private and post only sanitized summaries and reproduction details in those issues.
+- For the [export interleaving check](https://github.com/bahayonghang/Mosaic/issues/20), freeze every target's version and committed edits at request time, before opening a picker or writing the first file. Later edits must remain unexported.
+- On the same 60 Hz Windows host, measure continuous drawing separately at 125 Hz and 500 Hz. Time each coverage-changing input from before UI queuing to the first displayed frame containing its entire stroke prefix. Batching must preserve original timestamps, curves and the final segment. Missing coverage fails.
+- Release P95 must be at most 33.3 ms per run for the 1654 × 2339 canonical PDF at 27% and 100% zoom and a fitted 6000 × 4000 image at all four quarter turns. Use block size 23 and radius 47. Debug P95 must be at most 50 ms for the 27% PDF case. Report the other Debug cases separately.
+- Use Seam 1 for pixel and export parity, Seam 3 for input and ordering, and foreground Track B for displayed latency. The core benchmark, cursor movement and paint submission cannot prove visible coverage. Mark missing display evidence `unverified`.
+
 ## Design Atlas Windows Dual-Track Real-Host Verification
 
 Headless tests verify layout, focus, and state logic, while real Windows GPU composition, DWM backdrop materials, and DPI scaling require host verification per `DESIGN.md`:
