@@ -6,15 +6,16 @@
 
 ## Standard Commands (`justfile`)
 
-Run `just fetch-pdfium` once on a fresh checkout to download, SHA-256 verify, and stage the pinned `chromium/8179` `pdfium.dll` into gitignored `target/` before running full tests or packaging.
+`just dev`, `just dev-release` and `just build` use `--frozen` with the [bundled offline PDFium runtime](./directory-structure.md#structural-rules). Preinstall the toolchain and locked Cargo dependencies. `just test` and packaging stage the local bundle themselves; use `just fetch-pdfium` before standalone core PDF tests.
 
 ```bash
-just fetch-pdfium                # download, verify SHA-256, stage target/pdfium + target/{debug,release}/pdfium.dll
-just fetch-pdfium --verify-only  # verify staged pdfium.dll against target/pdfium/win-<arch>/MANIFEST.json
-just ci                          # cargo fmt --all -- --check + clippy -D warnings + cargo test --workspace
+just fetch-pdfium                # verify and unpack local runtime and notices
+just fetch-pdfium --verify-only  # read-only verification of bundle, manifest, staged DLLs and notices
+python -B scripts/test_fetch_pdfium.py  # offline launch and repair tests
+just ci                          # fmt-check, clippy -D warnings, offline staging and workspace tests
 just tree-gpui                   # assert single gpui-fast version instance in dependency graph
 just bench-24mp                  # cargo test --release -p mosaic-core --test perf_24mp -- --nocapture
-just build                       # cargo build --release -p mosaic-app
+just build                       # cargo build --frozen --release -p mosaic-app
 just check-pixelmark             # after cargo build -p mosaic-app and just build; no app launch
 just package                     # python scripts/package_windows.py (NSIS + MSI with bundled pdfium.dll)
 just package-nsis                # Simplified Chinese NSIS installer only

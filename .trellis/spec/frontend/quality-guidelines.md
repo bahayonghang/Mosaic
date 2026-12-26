@@ -7,8 +7,7 @@
 ## Mandatory Local Gates
 
 ```bash
-just fetch-pdfium   # stage SHA-256 verified chromium/8179 pdfium.dll (once per checkout)
-just ci             # cargo fmt --all -- --check + clippy -D warnings + cargo test --workspace
+just ci             # fmt, clippy, offline staging of bundled PDFium, Python and Rust tests
 just tree-gpui      # verify single gpui-fast instance across gpui-kit and nsh-platform-gpui
 just bench-24mp     # release 24 MP (6000x4000) incremental latency/memory + multi-page PDF benchmark
 ```

@@ -28,7 +28,9 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 - **打包工具**：`cargo-packager 0.11.8`。校验 NSIS 需要 `7z`，校验 MSI 需要 Windows Installer（`msiexec`）。这些工具只在打包时使用。
 - **可选工具**：[just](https://github.com/casey/just)（无 `just` 时可直接执行下表等价命令）
 
-首次在本地运行 PDF 功能、完整测试套件或打包前，请先执行 `just fetch-pdfium` 拉取并校验版本锁定的 `pdfium.dll`（部署到 gitignored `target/`，不提交入库）。
+Windows x64 版随仓库提供 [PDFium `chromium/8179` 原包](assets/pdfium/chromium-8179/pdfium-win-x64.tgz)。`just dev`、`just dev-release` 和 `just build` 使用 Cargo 离线模式。首次构建或清空 `target/` 后，构建脚本从本地包解出 `pdfium.dll` 和 `PDFium-LICENSES.txt`，与 `mosaic-app.exe` 放在一起。程序运行时不需要 Python 或网络。手动分发时请一起复制这三个文件。
+
+离线编译要求本机已有 Rust 工具链和 `Cargo.lock` 对应的依赖。制作安装包还需预装 `cargo-packager` 对应的 NSIS / WiX 工具。PDFium 原包缺失或校验失败时构建会停止，不会联网补齐。原生 ARM64 构建需要另行在同一目录提供匹配的 `pdfium-win-arm64.tgz`。
 
 ## 开发、验证与打包命令
 
@@ -37,16 +39,16 @@ Mosaic 是一个纯 Rust 编写的 Windows 桌面工具，用于快速给图片�
 | 命令 | 作用 | 等价命令 |
 | --- | --- | --- |
 | `just help` | 显示中文分组帮助 | `just --list --unsorted` |
-| `just fetch-pdfium` | 下载、SHA-256 校验并部署锁定版本 `pdfium.dll` | `python scripts/fetch_pdfium.py` |
-| `just dev` | 启动 GPUI 桌面界面（debug） | `cargo run -p mosaic-app` |
-| `just dev-release` | 以 release 模式启动 GPUI 桌面界面 | `cargo run --release -p mosaic-app` |
+| `just fetch-pdfium` | 从仓库离线校验并部署 PDFium 到开发、测试和发布目录 | `python scripts/fetch_pdfium.py` |
+| `just dev` | 离线启动桌面界面（debug） | `cargo run --frozen -p mosaic-app` |
+| `just dev-release` | 离线启动桌面界面（release） | `cargo run --frozen --release -p mosaic-app` |
 | `just check` | 快速编译检查整个 Cargo workspace | `cargo check --workspace --all-targets` |
 | `just fmt` | 格式化全部 Rust 代码 | `cargo fmt --all` |
 | `just fmt-check` | 检查 Rust 代码格式 | `cargo fmt --all -- --check` |
 | `just clippy` | 运行 Clippy（所有警告视为错误） | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `just test` | 运行全量 Rust 单元、对比度、样式守卫与无头 UI 测试 | `cargo test --workspace` |
-| `just ci` | 提交前全量质量门禁（`fmt-check` + `clippy` + `test`） | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
-| `just build` | 构建 release 桌面可执行文件 | `cargo build --release -p mosaic-app` |
+| `just test` | 校验离线 PDFium 并运行全量测试 | `python scripts/fetch_pdfium.py && python -B scripts/test_fetch_pdfium.py && cargo test --frozen --workspace` |
+| `just ci` | 提交前全量质量门禁 | `just fmt-check && just clippy && just test` |
+| `just build` | 离线构建带 PDFium 的 release 桌面程序 | `cargo build --frozen --release -p mosaic-app` |
 | `just check-pixelmark` | 校验源图、检查器和已构建的 debug / release 程序图标 | `cargo test --locked -p mosaic-core --test pixel_mark`、`python -B scripts/test_pixelmark.py`、`python -B scripts/check_pixelmark.py` |
 | `just package` | 构建并校验 Windows NSIS 与 MSI 安装包（内置 `pdfium.dll`） | `python scripts/package_windows.py` |
 | `just package-nsis` | 仅构建简体中文向导 NSIS 安装包 | `python scripts/package_windows.py --formats nsis` |
@@ -75,6 +77,7 @@ crates/mosaic-app/    GPUI Kit 宿主壳：32px 非缓存标题栏、默认 48px
 scripts/              fetch_pdfium.py（锁定 chromium/8179 SHA-256 校验）与 package_windows.py
 Packager.toml         cargo-packager Windows NSIS（简体中文）与 MSI 打包配置
 assets/icons/         应用图标资源
+assets/pdfium/        随仓库分发的 Windows x64 PDFium 原包（含第三方许可）
 docs/                 使用说明（guide.md）与架构决策记录（adr/0001 ~ adr/0003）
 DESIGN.md             Design Atlas style:native-glass (terracotta) 视觉契约
 GLOSSARY.md           项目统一领域词表

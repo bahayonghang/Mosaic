@@ -28,7 +28,7 @@ Do not duplicate any of the following rules in a second file:
 | Mosaic slider limits, default sizes, brush stepping & dirty-grid snapping | `crates/mosaic-core/src/mosaic_types.rs` | `mosaic.rs`, `pdf.rs`, `toolbar.rs`, `viewport.rs`, `shell.rs` |
 | Narrow NSH controls over `nsh/base` | `crates/mosaic-nsh/src/ui.rs` | `empty_state.rs`, `folder_tree.rs`, `settings_surface.rs`, `confirm_dialog.rs` |
 | Theme projection into GPUI & NSH `Hsla` | `crates/mosaic-app/src/theme_bridge.rs` | `shell.rs`, `root_plugin.rs`, `title_bar.rs`, `toolbar.rs`, `viewport.rs`, `status_bar.rs`, `page_nav.rs` |
-| Pinned PDFium `chromium/8179` URLs & SHA-256 digests | `scripts/fetch_pdfium.py` (+ `MANIFEST.json`) | `just fetch-pdfium`, `scripts/package_windows.py` |
+| Bundled PDFium `chromium/8179` archive names & SHA-256 digests | `scripts/fetch_pdfium.py` | `crates/mosaic-app/build.rs`, `just fetch-pdfium`, `scripts/package_windows.py` |
 
 ---
 
