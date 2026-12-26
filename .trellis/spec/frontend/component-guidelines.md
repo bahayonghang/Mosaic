@@ -32,7 +32,9 @@ CI statically scans every production file under `crates/{mosaic-core,mosaic-nsh,
 
 - **Strictly opaque viewport & overlays**: The redaction viewport (`viewport.rs`), popups, overflow menus, drop overlay banner, and export toasts always render opaque (`alpha == 1.0`, `.shadow_none()`, `1px` border) so wallpaper tint never distorts redaction preview.
 - **Responsive desktop chrome**:
-  - Empty State collapses the `40px` editing toolbar completely (never renders a disabled button wall).
-  - Non-empty toolbar degrades across `ToolbarTier::{FullLabels, CompactLabels, IconsOnly, OverflowMenu}` based on measured pane width and active tool (`Brush` raises thresholds due to its extra slider) so zero controls clip at `900×600`.
+  - Empty State omits editing and zoom controls. Keep the active name and unexported dot in the title strip. Use focus and hover to recover full names and the labels of icon-only commands. Keep build and material diagnostics in Settings/About.
+  - Start with a `48px` toolbar and a `32px` full-window status bar. Let both grow for enlarged text. Only subtract the expanded sidebar and its `4px` splitter from the editor, never from the status bar.
+  - Use `ToolbarTier::{FullLabels, CompactLabels, IconsOnly, OverflowMenu}` based on the editor width, tool and text size. Keep real sliders and reset reachable in overflow, history inline and rotation image-only. Keep 导出 and its adjacent menu independently focusable. Restore focus when dismissing a popup or moving the size controls between tiers.
+  - In the independently scrolling Folder Tree, align each `1px` guide with the parent chevron. Reserve a `3px` selection rail separate from the unexported dot. Keep the row name, count and remove action reachable even in a deeply nested tree.
   - Settings navigation rail (`232px`) collapses to a `54px` icon strip at `<= 760px`, and setting cards wrap trailing controls onto their own row when remaining label width `< 120px`.
 - **Chinese UI & `tabular-nums`**: All visible labels, tooltips, accessibility labels, and errors are Simplified Chinese. Enable `tabular-nums` (`tnum`, also applied globally in `MosaicRootPlugin`) on dimensions, zoom percentages, folder counts, slider readouts, and confirmation counts.

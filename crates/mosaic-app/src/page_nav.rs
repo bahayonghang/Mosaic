@@ -17,7 +17,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use mosaic_core::theme::{META_PX, RADIUS_CONTROL, RADIUS_PILL, ThemeTokens};
+use mosaic_core::theme::{RADIUS_CONTROL, RADIUS_PILL, ThemeTokens};
 
 use crate::theme_bridge::to_gpui_hsla;
 
@@ -287,17 +287,16 @@ impl PageNav {
 }
 
 impl Render for PageNav {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
         let prev_disabled = self.current_page <= 1;
         let next_disabled = self.current_page >= self.page_count;
         let badge_bg = to_gpui_hsla(tokens.selection.over(tokens.bar_bg.over(tokens.window_bg)));
-        let input_width = match self.page_count {
-            0..=9 => 30.0,
-            10..=99 => 38.0,
-            100..=999 => 46.0,
-            _ => 54.0,
-        };
+        let meta = f32::from(window.rem_size()) - 1.0;
+        let digits = self.page_count.ilog10() + 1;
+        let digit = crate::toolbar::command::text_width(window, "8", meta);
+        let input_width = (digit * digits as f32 + 20.0).max(36.0);
+        let height = (meta * 1.5 + 6.0).max(28.0);
 
         let weak_prev = cx.weak_entity();
         let weak_next = cx.weak_entity();
@@ -315,8 +314,9 @@ impl Render for PageNav {
                 .child(
                     Button::new(PAGE_NAV_PREV_ID)
                         .ghost()
-                        .xsmall()
-                        .compact()
+                        .with_size(px(20.0))
+                        .w(px(28.0))
+                        .h(px(height))
                         .icon(Icon::new(IconName::ChevronLeft).xsmall())
                         .accessibility_label("上一页")
                         .tooltip("上一页 (PageUp)")
@@ -338,11 +338,14 @@ impl Render for PageNav {
                         .child(
                             Input::new(&self.input_state)
                                 .id(PAGE_NAV_INPUT_ID)
-                                .xsmall()
+                                .small()
+                                .h(px(height))
+                                .px(px(4.0))
+                                .py_0()
                                 .aria_label("跳转到指定页码")
                                 .accessibility_id(PAGE_NAV_INPUT_ID)
                                 .rounded(px(RADIUS_CONTROL))
-                                .text_size(px(META_PX)),
+                                .text_size(px(meta)),
                         ),
                 )
                 .child(finish_nav_element(
@@ -350,7 +353,7 @@ impl Render for PageNav {
                         .id(PAGE_NAV_TOTAL_ID)
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(META_PX))
+                        .text_size(px(meta))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(to_gpui_hsla(tokens.muted))
                         .child(format!("/ {}", self.page_count)),
@@ -358,8 +361,9 @@ impl Render for PageNav {
                 .child(
                     Button::new(PAGE_NAV_NEXT_ID)
                         .ghost()
-                        .xsmall()
-                        .compact()
+                        .with_size(px(20.0))
+                        .w(px(28.0))
+                        .h(px(height))
                         .icon(Icon::new(IconName::ChevronRight).xsmall())
                         .accessibility_label("下一页")
                         .tooltip("下一页 (PageDown)")
@@ -380,14 +384,13 @@ impl Render for PageNav {
                             .aria_label("本页已打码")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(6.0))
-                            .py(px(1.0))
+                            .px(px(8.0))
                             .rounded(px(RADIUS_PILL))
                             .shadow_none()
                             .bg(badge_bg)
                             .border_1()
                             .border_color(to_gpui_hsla(tokens.accent))
-                            .text_size(px(META_PX))
+                            .text_size(px(meta))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_hsla(tokens.accent_text))
                             .child("本页已打码"),
@@ -466,7 +469,7 @@ mod tests {
     }
 
     impl Render for PageNavHarness {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = ThemeTokens::light();
             div()
                 .id("page-nav-harness-root")
@@ -481,20 +484,16 @@ mod tests {
                 )
                 .child(render_status_bar(
                     StatusBarProps {
-                        active_doc_name: Some("contract.pdf"),
-                        doc_count: 1,
                         display_dimensions: Some((1700, 2200)),
                         zoom: 1.0,
                         is_fitted: true,
                         has_active_doc: true,
-                        os_summary: "Win Build 26100",
-                        motion_summary: "标准动效",
-                        font_probe_summary: "字体: Segoe UI",
                         pdf_page_nav: Some(self.nav.clone().into_any_element()),
                         export_progress: None,
                     },
                     &tokens,
                     StatusBarCallbacks::default(),
+                    window,
                 ))
         }
     }

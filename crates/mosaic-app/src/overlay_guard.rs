@@ -263,6 +263,8 @@ mod tests {
                                 .shadow_none()
                                 .trigger(settings_trigger_button(
                                     self.guard.settings_trigger_focus(),
+                                    &mosaic_core::theme::ThemeTokens::light(),
+                                    Some(15.),
                                 ))
                                 .content(|_state, _window, _cx| {
                                     div()

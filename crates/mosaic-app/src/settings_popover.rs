@@ -48,13 +48,22 @@ fn backdrop_pref_label(pref: BackdropPreference) -> &'static str {
 /// Builds the persistent `32px` title-bar Settings & About trigger `Button` with caller-owned
 /// `FocusHandle` attached directly so keyboard focus restoration lands on the interactive trigger
 /// and `Enter`/`Space` opens the popover immediately (`#3` AC5).
-pub(crate) fn settings_trigger_button(settings_trigger_focus: &FocusHandle) -> Button {
-    Button::new(TITLEBAR_SETTINGS_TRIGGER_ID)
+pub(crate) fn settings_trigger_button(
+    settings_trigger_focus: &FocusHandle,
+    tokens: &ThemeTokens,
+    label_size: Option<f32>,
+) -> crate::toolbar::command::HintedButton {
+    let button = Button::new(TITLEBAR_SETTINGS_TRIGGER_ID)
         .ghost()
-        .xsmall()
-        .icon(Icon::new(LucideIcon::Settings).xsmall())
-        .label("外观与关于")
-        .accessibility_label("外观、材质与关于 Mosaic")
+        .with_size(px(22.0))
+        .h(px(28.0))
+        .icon(Icon::new(LucideIcon::Settings))
+        .when_some(label_size, |b, em| {
+            b.px(px(8.0))
+                .child(crate::toolbar::command::label("设置", em))
+        })
+        .when(label_size.is_none(), |b| b.w(px(32.0)));
+    crate::toolbar::command::HintedButton::new(TITLEBAR_SETTINGS_TRIGGER_ID, button, "设置", tokens)
         .track_focus(settings_trigger_focus)
 }
 
@@ -65,6 +74,7 @@ pub fn render_settings_popover(
     resolved: &ResolvedMaterial,
     font_probe_summary: &str,
     settings_trigger_focus: &FocusHandle,
+    label_size: Option<f32>,
 ) -> AnyElement {
     let tokens = resolved.tokens;
     let current_theme = material.theme;
@@ -74,6 +84,12 @@ pub fn render_settings_popover(
     let override_reason = resolved.override_reason.clone();
     let font_probe_summary = font_probe_summary.to_owned();
     let available_backdrops = supported_backdrops(os_build);
+    let effective = match resolved.backdrop {
+        mosaic_core::material::EffectiveBackdrop::Mica => "Mica",
+        mosaic_core::material::EffectiveBackdrop::MicaAlt => "Mica Alt",
+        mosaic_core::material::EffectiveBackdrop::Acrylic => "Acrylic",
+        mosaic_core::material::EffectiveBackdrop::Opaque => "纯色",
+    };
 
     Popover::new("titlebar-settings-popover")
         .anchor(Anchor::TopRight)
@@ -85,7 +101,11 @@ pub fn render_settings_popover(
         .rounded(px(RADIUS_CARD))
         .p_3()
         .w(px(304.0))
-        .trigger(settings_trigger_button(settings_trigger_focus))
+        .trigger(settings_trigger_button(
+            settings_trigger_focus,
+            &tokens,
+            label_size,
+        ))
         .content(move |_popover_state, _window, cx| {
             let mut panel = div()
                 .flex()
@@ -242,7 +262,9 @@ pub fn render_settings_popover(
                             .px_2()
                             .text_size(px(META_PX))
                             .text_color(to_gpui_hsla(tokens.muted))
-                            .child(format!("{build_text} · {font_probe_summary}")),
+                            .child(format!(
+                                "{build_text} · 当前材质：{effective} · {font_probe_summary}"
+                            )),
                     ),
             );
 

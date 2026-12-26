@@ -1,26 +1,25 @@
 //! Uncached `32px` custom Windows title bar with `PixelMark`, continuous drag strip, persistent
 //! Settings/About trigger, and `46×32` native Windows 11 Snap Layouts controls.
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, WindowControlArea,
+    AnyElement, App, ClickEvent, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, WindowControlArea, anchored,
     component::{Icon, IconName, Sizable as _},
-    div,
+    deferred, div, point,
     prelude::FluentBuilder as _,
     px,
 };
 use mosaic_core::{
-    material::{EffectiveBackdrop, MaterialInput, ResolvedMaterial},
-    theme::{
-        BODY_PX, CAPTION_BUTTON_WIDTH, META_PX, RADIUS_CHECK, ResolvedAppearance, TITLEBAR_HEIGHT,
-        ThemeTokens,
-    },
+    material::{MaterialInput, ResolvedMaterial},
+    theme::{BODY_LINE_HEIGHT, CAPTION_BUTTON_WIDTH, RADIUS_CONTROL, TITLEBAR_HEIGHT, ThemeTokens},
 };
 
 use crate::{
     pixel_mark::pixel_mark_sm, settings_popover::render_settings_popover, shell::MosaicShell,
     sidebar_host::render_sidebar_chrome_toggle, theme_bridge::to_gpui_hsla,
+    toolbar::command::text_width,
 };
 
 /// Snapshot of shell state needed to paint the uncached `32px` title bar.
@@ -35,138 +34,160 @@ pub struct TitleBarProps<'a> {
     pub active_doc_title: Option<(&'a str, bool)>,
 }
 
-fn appearance_label(appearance: ResolvedAppearance) -> &'static str {
-    match appearance {
-        ResolvedAppearance::Light => "浅色",
-        ResolvedAppearance::Dark => "深色",
-        ResolvedAppearance::Oled => "OLED 纯黑",
-    }
+fn active_name(
+    name: &str,
+    unexported: bool,
+    em: f32,
+    tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let state = window.use_keyed_state("titlebar-name-state", cx, |_, cx| {
+        (cx.focus_handle().tab_stop(true), false)
+    });
+    let (focus, hovered) = state.read(cx);
+    let reveal = *hovered || focus.is_focused(window);
+    let focus = focus.clone();
+    let name: SharedString = name.to_owned().into();
+    let text_fits = em * BODY_LINE_HEIGHT <= TITLEBAR_HEIGHT;
+    let color = to_gpui_hsla(tokens.accent);
+    div()
+        .id("titlebar-active-doc")
+        .role(Role::Label)
+        .aria_label(name.clone())
+        .h_full()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .window_control_area(WindowControlArea::Drag)
+        .focus(move |s| s.border_b_2().border_color(color))
+        .on_hover(move |hover, _, cx| {
+            state.update(cx, |(_, active), cx| {
+                *active = *hover;
+                cx.notify();
+            })
+        })
+        .when(unexported, |row| {
+            row.child(
+                div()
+                    .id("titlebar-unexported")
+                    .role(Role::Status)
+                    .aria_label("已编辑未导出")
+                    .size(px(8.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(color)
+                    .test_support(),
+            )
+        })
+        .when(text_fits, |row| {
+            row.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(em))
+                    .child(name.clone()),
+            )
+        })
+        .when(!text_fits, |row| {
+            row.child(Icon::new(IconName::File).small())
+        })
+        .when(reveal, |row| {
+            row.child(deferred(
+                anchored()
+                    .position(point(px(48.0), px(TITLEBAR_HEIGHT + 4.0)))
+                    .snap_to_window()
+                    .child(
+                        div()
+                            .id("titlebar-full-name")
+                            .role(Role::Tooltip)
+                            .aria_label(name.clone())
+                            .max_w(window.viewport_size().width - px(96.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .whitespace_normal()
+                            .text_size(px(em))
+                            .bg(to_gpui_hsla(tokens.flyout_bg))
+                            .border_1()
+                            .shadow_none()
+                            .border_color(to_gpui_hsla(tokens.flyout_border))
+                            .rounded(px(RADIUS_CONTROL))
+                            .child(name)
+                            .test_support(),
+                    ),
+            ))
+        })
+        .test_support()
+        .track_focus(&focus)
+        .into_any_element()
 }
 
-fn backdrop_label(backdrop: EffectiveBackdrop) -> &'static str {
-    match backdrop {
-        EffectiveBackdrop::Mica => "Mica",
-        EffectiveBackdrop::MicaAlt => "Mica Alt",
-        EffectiveBackdrop::Acrylic => "Acrylic",
-        EffectiveBackdrop::Opaque => "纯色",
-    }
-}
-
-/// Renders the uncached `32px` custom title bar.
-///
-/// Never wrap this tree in `.cached(...)`: Windows `WM_NCHITTEST` and Windows 11 Snap Layouts
-/// depend on live `WindowControlArea` hitboxes registered every frame.
-pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyElement {
+/// The title and every caption hitbox are rebuilt for each frame. Never reserve a border
+/// inside the caption row: even a one-pixel inset shortens the Windows snap target.
+pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
     let tokens = props.resolved.tokens;
     let is_maximized = window.is_maximized();
-    let badge_text = format!(
-        "{} · {}",
-        backdrop_label(props.resolved.backdrop),
-        appearance_label(props.resolved.appearance),
-    );
-
+    let em = f32::from(window.rem_size());
+    let room = f32::from(window.viewport_size().width) - 3.0 * CAPTION_BUTTON_WIDTH;
+    let labels = (em * BODY_LINE_HEIGHT <= 28.0
+        && room >= 320.0 + text_width(window, "收起侧边栏", em) + text_width(window, "设置", em))
+    .then_some(em);
     div()
         .id("mosaic-title-bar")
         .w_full()
         .h(px(TITLEBAR_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .bg(to_gpui_hsla(tokens.bar_bg))
-        .border_b_1()
-        .border_color(to_gpui_hsla(tokens.divider))
         .text_color(to_gpui_hsla(tokens.ink))
         .child(
-            // Brand identity + active material pill (non-interactive drag-through area)
             div()
                 .id("titlebar-brand")
                 .h_full()
-                .pl_3()
-                .pr_2()
+                .flex_shrink_0()
+                .pl(px(12.0))
+                .pr(px(8.0))
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap_2()
+                .gap(px(8.0))
                 .window_control_area(WindowControlArea::Drag)
                 .child(pixel_mark_sm(&tokens))
-                .child(
-                    div()
-                        .text_size(px(BODY_PX))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Mosaic"),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(RADIUS_CHECK))
-                        .bg(to_gpui_hsla(tokens.tile_bg))
-                        .border_1()
-                        .border_color(to_gpui_hsla(tokens.border))
-                        .text_size(px(META_PX))
-                        .text_color(to_gpui_hsla(tokens.muted))
-                        .child(badge_text),
-                ),
+                .when(!props.has_open_documents && labels.is_some(), |brand| {
+                    brand.child(
+                        div()
+                            .text_size(px(em))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Mosaic"),
+                    )
+                }),
         )
-        .when(props.has_open_documents, |this| {
-            let shell_sidebar = props.shell.clone();
-            this.child(
-                div()
-                    .h_full()
-                    .px_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(render_sidebar_chrome_toggle(
-                        props.sidebar_collapsed,
-                        &tokens,
-                        move |_, cx| {
-                            let _ = shell_sidebar.update(cx, |s, cx| s.toggle_sidebar(cx));
-                        },
-                    )),
-            )
+        .when(props.has_open_documents, |row| {
+            let shell = props.shell.clone();
+            row.child(render_sidebar_chrome_toggle(
+                props.sidebar_collapsed,
+                &tokens,
+                labels,
+                move |_, cx| {
+                    let _ = shell.update(cx, |s, cx| s.toggle_sidebar(cx));
+                },
+            ))
         })
-        .when_some(
-            props.active_doc_title,
-            |this, (doc_title, is_unexported)| {
-                this.child(
-                    div()
-                        .id("titlebar-active-doc")
-                        .h_full()
-                        .px_2()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .window_control_area(WindowControlArea::Drag)
-                        .when(is_unexported, |row| {
-                            row.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(to_gpui_hsla(tokens.accent)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .max_w(px(280.0))
-                                .truncate()
-                                .text_size(px(META_PX))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_hsla(tokens.ink))
-                                .child(doc_title.to_owned()),
-                        ),
-                )
-            },
-        )
+        .when_some(props.active_doc_title, |row, (name, unexported)| {
+            row.child(active_name(name, unexported, em, &tokens, window, cx))
+        })
         .child(
-            // Continuous drag region
             div()
                 .id("titlebar-drag-strip")
-                .flex_1()
+                .min_w(px(96.0))
                 .h_full()
+                .flex_shrink_0()
+                .when(props.active_doc_title.is_none(), |s| s.flex_1())
                 .window_control_area(WindowControlArea::Drag)
                 .when(!cfg!(target_os = "windows"), |this| {
                     this.on_click(|event: &ClickEvent, window, _| {
@@ -174,33 +195,24 @@ pub fn render_title_bar(props: TitleBarProps<'_>, window: &mut Window) -> AnyEle
                             window.zoom_window();
                         }
                     })
-                }),
+                })
+                .test_support(),
         )
+        .child(render_settings_popover(
+            props.shell,
+            props.material,
+            props.resolved,
+            props.font_probe_summary,
+            &props.settings_trigger_focus,
+            labels,
+        ))
         .child(
-            // Persistent always-reachable Settings & About trigger (focus handle bound directly
-            // onto `Button("titlebar-settings-trigger")` so Enter/Space activates immediately)
-            div()
-                .id("titlebar-settings-trigger-slot")
-                .h_full()
-                .px_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(render_settings_popover(
-                    props.shell,
-                    props.material,
-                    props.resolved,
-                    props.font_probe_summary,
-                    &props.settings_trigger_focus,
-                )),
-        )
-        .child(
-            // Native 46x32 Windows caption controls (Min / Max / Close)
             div()
                 .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .child(render_caption_button(
                     "caption-minimize",
                     "最小化",
@@ -288,5 +300,6 @@ fn render_caption_button(
             })
         })
         .child(Icon::new(icon).xsmall())
+        .test_support()
         .into_any_element()
 }

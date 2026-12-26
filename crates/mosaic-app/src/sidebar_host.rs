@@ -15,7 +15,8 @@ use gpui_kit::{
 #[cfg(test)]
 use gpui_kit::{KeyDownEvent, Keystroke};
 use mosaic_core::theme::{
-    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ThemeTokens,
+    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_SPLITTER_WIDTH,
+    ThemeTokens,
 };
 
 use crate::theme_bridge::to_gpui_hsla;
@@ -68,7 +69,16 @@ impl SidebarHostState {
         }
     }
 
-    /// Sets the expanded sidebar width clamped cleanly to `180px..=420px`.
+    /// Available editor width after both parts of the resizable rail.
+    pub fn editor_width(&self, client: f32) -> f32 {
+        if self.collapsed {
+            client
+        } else {
+            (client - self.expanded_width - SIDEBAR_SPLITTER_WIDTH).max(0.0)
+        }
+    }
+
+    /// Clamp the restored width independently of the collapsed state.
     pub fn set_width(&mut self, width: f32) {
         if width.is_finite() {
             self.expanded_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
@@ -127,6 +137,7 @@ impl SidebarHostState {
 pub fn render_sidebar_chrome_toggle(
     collapsed: bool,
     tokens: &ThemeTokens,
+    label_size: Option<f32>,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let icon = if collapsed {
@@ -140,14 +151,18 @@ pub fn render_sidebar_chrome_toggle(
         "收起侧边栏"
     };
 
-    Button::new(SIDEBAR_TOGGLE_BUTTON_ID)
+    let button = Button::new(SIDEBAR_TOGGLE_BUTTON_ID)
         .ghost()
-        .xsmall()
-        .icon(Icon::new(icon).xsmall())
-        .label(label)
-        .accessibility_label(label)
-        .text_color(to_gpui_hsla(tokens.ink))
-        .on_click(move |_, window, cx| on_toggle(window, cx))
+        .with_size(px(22.0))
+        .h(px(28.0))
+        .icon(Icon::new(icon))
+        .when_some(label_size, |b, em| {
+            b.px(px(8.0))
+                .child(crate::toolbar::command::label(label, em))
+        })
+        .when(label_size.is_none(), |b| b.w(px(32.0)))
+        .on_click(move |_, window, cx| on_toggle(window, cx));
+    crate::toolbar::command::HintedButton::new(SIDEBAR_TOGGLE_BUTTON_ID, button, label, tokens)
         .into_any_element()
 }
 
@@ -181,7 +196,7 @@ pub fn render_sidebar_resize_handle(tokens: &ThemeTokens) -> AnyElement {
     let hover_accent = to_gpui_hsla(tokens.accent);
     div()
         .id(SIDEBAR_RESIZE_HANDLE_ID)
-        .w(px(4.0))
+        .w(px(SIDEBAR_SPLITTER_WIDTH))
         .h_full()
         .flex_shrink_0()
         .cursor_col_resize()
@@ -274,6 +289,7 @@ mod tests {
                         .child(render_sidebar_chrome_toggle(
                             collapsed,
                             &tokens,
+                            Some(15.),
                             move |_window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.sidebar.toggle();

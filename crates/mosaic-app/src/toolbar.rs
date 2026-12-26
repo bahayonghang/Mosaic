@@ -1,6 +1,7 @@
-//! Adaptive `40px` editing toolbar with `900px`-safe tier degradation, crisp single-layer
-//! high-contrast sliders, flat opaque overflow `Popover`, and Seam 3 layout regression tests
-//! (`#5` AC4, AC5).
+//! Responsive editing groups and keyboard-accessible export commands.
+
+pub(crate) mod command;
+use command::{HintedButton, label, text_width};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,7 +25,7 @@ use mosaic_core::{
         BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, MosaicTool,
         step_brush_radius,
     },
-    theme::{META_PX, RADIUS_CARD, RADIUS_CONTROL, TOOLBAR_HEIGHT, ThemeTokens},
+    theme::{RADIUS_CARD, RADIUS_CONTROL, TOOLBAR_HEIGHT, ThemeTokens},
 };
 
 use crate::theme_bridge::to_gpui_hsla;
@@ -47,44 +48,37 @@ pub const TOOLBAR_REDO_ID: &str = "toolbar-redo";
 pub const TOOLBAR_ROTATE_CCW_ID: &str = "toolbar-rotate-ccw";
 pub const TOOLBAR_ROTATE_CW_ID: &str = "toolbar-rotate-cw";
 pub const TOOLBAR_EXPORT_ID: &str = "toolbar-export";
+pub const TOOLBAR_EXPORT_MENU_ID: &str = "toolbar-export-menu-trigger";
 pub const TOOLBAR_SAVE_AS_ID: &str = "toolbar-save-as";
 pub const TOOLBAR_EXPORT_ALL_ID: &str = "toolbar-export-all";
 pub const TOOLBAR_OVERFLOW_POPOVER_ID: &str = "toolbar-overflow-popover";
 pub const TOOLBAR_OVERFLOW_TRIGGER_ID: &str = "toolbar-overflow-trigger";
 pub const TOOLBAR_OVERFLOW_PANEL_ID: &str = "toolbar-overflow-panel";
 
-/// Responsive density tiers for Mosaic's `40px` command toolbar (`DESIGN.md` & `#5` AC5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarTier {
-    /// Full descriptive labels + widest slider tracks + all actions inline.
     FullLabels,
-    /// Compact short labels + medium slider tracks + all actions inline.
     CompactLabels,
-    /// Icon-only buttons with tooltips/accessible labels + compact sliders + all actions inline.
     IconsOnly,
-    /// Narrow-pane safe tier (`660px` at `900×600` with `240px` sidebar): core tools, sliders,
-    /// Undo/Redo, and Export stay inline; secondary actions move into a flat opaque `Popover`.
     OverflowMenu,
 }
 
-/// Selects the widest non-overflowing [`ToolbarTier`] for the measured available pane width and
-/// active redaction tool (Brush mode adds the Brush Radius slider so its thresholds are higher).
-pub fn select_toolbar_tier(available_width: f32, tool: MosaicTool) -> ToolbarTier {
-    let width = if available_width.is_finite() {
-        available_width.max(0.0)
-    } else {
-        0.0
+// Reserve a full em per CJK character, tabular size readouts and the actual fixed
+// controls, including icon gaps. Extra space goes to the gap before Export.
+fn select_toolbar_tier(width: f32, tool: MosaicTool, em: f32) -> ToolbarTier {
+    let sliders = match tool {
+        MosaicTool::Rect => 1.0,
+        MosaicTool::Brush => 2.0,
+        MosaicTool::Hand => 0.0,
     };
-    let (full_min, compact_min, icons_min) = match tool {
-        MosaicTool::Brush => (1180.0, 960.0, 780.0),
-        MosaicTool::Rect | MosaicTool::Hand => (980.0, 780.0, 620.0),
-    };
-
-    if width >= full_min {
+    let full = 440.0 + 16.0 * em + sliders * (148.0 + 6.5 * em);
+    let compact = 404.0 + 10.0 * em + sliders * (128.0 + 4.5 * em);
+    let icons = 368.0 + 2.0 * em + sliders * (116.0 + 4.5 * em);
+    if width >= full {
         ToolbarTier::FullLabels
-    } else if width >= compact_min {
+    } else if width >= compact {
         ToolbarTier::CompactLabels
-    } else if width >= icons_min {
+    } else if width >= icons {
         ToolbarTier::IconsOnly
     } else {
         ToolbarTier::OverflowMenu
@@ -101,7 +95,7 @@ pub fn slider_value_from_x(local_x: f32, track_width: f32, min: u32, max: u32) -
     (min + (ratio * span).round() as u32).clamp(min, max)
 }
 
-/// Snapshot of document & editing state driving the `40px` adaptive toolbar.
+/// Document and editing state for the adaptive toolbar, measured in the editor column.
 pub struct ToolbarProps<'a> {
     pub available_width: f32,
     pub tool: MosaicTool,
@@ -243,8 +237,8 @@ fn finish_focusable_toolbar_element(
 fn vertical_divider(tokens: &ThemeTokens) -> AnyElement {
     div()
         .w(px(1.0))
-        .h(px(18.0))
-        .mx(px(2.0))
+        .h(px(20.0))
+        .mx(px(4.0))
         .flex_shrink_0()
         .bg(to_gpui_hsla(tokens.divider))
         .into_any_element()
@@ -261,6 +255,7 @@ struct SliderSpec<'a> {
     max: u32,
     track_width: f32,
     value_width: f32,
+    meta: f32,
     disabled: bool,
     use_ten_percent_step: bool,
     tokens: &'a ThemeTokens,
@@ -338,7 +333,8 @@ fn render_size_slider(
         div()
             .id(spec.track_id)
             .role(Role::Slider)
-            .aria_label(spec.aria_name)
+            .aria_label(format!("{}：{}", spec.aria_name, clamped))
+            .focus(|s| s.border_1().border_color(to_gpui_hsla(tokens.accent)))
             .relative()
             .w(px(spec.track_width))
             .h(px(22.0))
@@ -469,12 +465,12 @@ fn render_size_slider(
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(4.0))
         .child(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_size(px(META_PX))
+                .text_size(px(spec.meta))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(label_color)
                 .child(spec.label),
@@ -488,55 +484,11 @@ fn render_size_slider(
                 .flex_shrink_0()
                 .text_right()
                 .whitespace_nowrap()
-                .text_size(px(META_PX))
+                .text_size(px(spec.meta))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(value_color)
                 .child(clamped.to_string()),
         )
-        .into_any_element()
-}
-
-struct ToolButtonSpec<'a> {
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    tooltip: &'static str,
-    show_label: bool,
-    selected: bool,
-    disabled: bool,
-    tokens: &'a ThemeTokens,
-    tool: MosaicTool,
-}
-
-fn tool_button(spec: ToolButtonSpec<'_>, on_select: Option<ToolSelectCallback>) -> AnyElement {
-    let selected_bg = to_gpui_hsla(
-        spec.tokens
-            .selection
-            .over(spec.tokens.bar_bg.over(spec.tokens.window_bg)),
-    );
-    let accent_text = to_gpui_hsla(spec.tokens.accent_text);
-    let ink = to_gpui_hsla(spec.tokens.ink);
-    let tool = spec.tool;
-
-    Button::new(spec.id)
-        .ghost()
-        .xsmall()
-        .compact()
-        .icon(Icon::new(spec.icon).xsmall())
-        .when(spec.show_label, |btn| btn.label(spec.label))
-        .accessibility_label(spec.tooltip)
-        .tooltip(spec.tooltip)
-        .selected(spec.selected)
-        .disabled(spec.disabled)
-        .text_color(if spec.selected { accent_text } else { ink })
-        .when(spec.selected, |btn| {
-            btn.bg(selected_bg).font_weight(FontWeight::SEMIBOLD)
-        })
-        .on_click(move |_, window, cx| {
-            if let Some(ref cb) = on_select {
-                cb(tool, window, cx);
-            }
-        })
         .into_any_element()
 }
 
@@ -553,481 +505,543 @@ struct ActionButtonSpec<'a> {
 fn action_button(
     spec: ActionButtonSpec<'_>,
     on_click: Option<ToolbarActionCallback>,
+    em: f32,
+    height: f32,
 ) -> AnyElement {
-    let mut btn = Button::new(spec.id)
-        .xsmall()
-        .compact()
-        .icon(Icon::new(spec.icon).xsmall())
-        .accessibility_label(spec.tooltip)
-        .tooltip(spec.tooltip)
-        .disabled(spec.disabled);
+    let button = Button::new(spec.id)
+        .with_size(px(22.0))
+        .icon(Icon::new(spec.icon))
+        .h(px(height))
+        .px(px(8.0))
+        .when(spec.label.is_none(), |b| b.w(px(32.0)).px_0())
+        .when_some(spec.label, |b, text| b.child(label(text, em)))
+        .when(spec.primary, |b| {
+            b.primary().font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!spec.primary, |b| b.ghost())
+        .disabled(spec.disabled)
+        .tab_stop(!spec.disabled)
+        .on_click(move |_, window, cx| {
+            if let Some(callback) = &on_click {
+                callback(window, cx);
+            }
+        });
+    HintedButton::new(spec.id, button, spec.tooltip, spec.tokens).into_any_element()
+}
 
-    if spec.primary {
-        btn = btn
-            .primary()
-            .text_color(to_gpui_hsla(spec.tokens.on_accent))
-            .font_weight(FontWeight::SEMIBOLD);
-    } else {
-        btn = btn.ghost().text_color(to_gpui_hsla(spec.tokens.ink));
+fn popup(id: &'static str, width: f32, tokens: &ThemeTokens) -> Popover {
+    Popover::new(id)
+        .anchor(Anchor::TopRight)
+        .offset(px(4.0))
+        .shadow_none()
+        .bg(to_gpui_hsla(tokens.flyout_bg))
+        .border_1()
+        .border_color(to_gpui_hsla(tokens.flyout_border))
+        .rounded(px(RADIUS_CARD))
+        .p(px(8.0))
+        .w(px(width))
+}
+
+fn menu_row(
+    id: &'static str,
+    icon: IconName,
+    text: &'static str,
+    em: f32,
+    disabled: bool,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .with_size(px(22.0))
+        .icon(Icon::new(icon))
+        .child(label(text, em))
+        .accessibility_label(text)
+        .disabled(disabled)
+        .tab_stop(!disabled)
+        .w_full()
+        .h(px(control_height(em)))
+        .rounded(px(RADIUS_CONTROL))
+}
+
+fn control_height(em: f32) -> f32 {
+    ((em * 1.5 + 8.0) / 4.0).ceil().max(8.0) * 4.0
+}
+
+fn export_menu(
+    props: &ToolbarProps<'_>,
+    save_as: Option<ToolbarActionCallback>,
+    export_all: Option<ToolbarActionCallback>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let tokens = *props.tokens;
+    let em = f32::from(window.rem_size());
+    let save_disabled = !props.has_active_doc || !props.can_export || props.export_in_progress;
+    let all_disabled = !props.can_export_all || props.export_in_progress;
+    let trigger = Button::new(TOOLBAR_EXPORT_MENU_ID)
+        .ghost()
+        .with_size(px(22.0))
+        .w(px(32.0))
+        .h(px(control_height(em)))
+        .icon(Icon::new(IconName::ChevronDown))
+        .accessibility_label("更多导出选项");
+    // Popover handles mouse-down on its outer container even with a disabled button.
+    if save_disabled && all_disabled {
+        return trigger.disabled(true).tab_stop(false).into_any_element();
     }
-
-    if let Some(text) = spec.label {
-        btn = btn.label(text);
-    }
-
-    btn.on_click(move |_, window, cx| {
-        if let Some(ref cb) = on_click {
-            cb(window, cx);
+    let handles = window.use_keyed_state("export-focus", cx, |_, cx| {
+        [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()]
+    });
+    let [toggle, save, all] = handles.read(cx).clone();
+    let trigger = HintedButton::new(TOOLBAR_EXPORT_MENU_ID, trigger, "更多导出选项", &tokens)
+        .track_focus(&toggle);
+    popup(
+        "toolbar-export-popover",
+        (em * 4.0 + 80.0).max(180.0),
+        &tokens,
+    )
+    .trigger(trigger)
+    .track_focus(if save_disabled { &all } else { &save })
+    .on_open_change(move |open, window, cx| {
+        if !open {
+            toggle.focus(window, cx);
         }
+    })
+    .content(move |_, _, cx| {
+        let mut menu = div().flex().flex_col().gap(px(4.0));
+        for (id, icon, text, disabled, callback, focus) in [
+            (
+                TOOLBAR_SAVE_AS_ID,
+                IconName::File,
+                "另存为…",
+                save_disabled,
+                save_as.clone(),
+                &save,
+            ),
+            (
+                TOOLBAR_EXPORT_ALL_ID,
+                IconName::FolderOpen,
+                "全部导出",
+                all_disabled,
+                export_all.clone(),
+                &all,
+            ),
+        ] {
+            let popup = cx.entity();
+            menu = menu.child(
+                menu_row(id, icon, text, em, disabled)
+                    .track_focus(focus)
+                    .on_click(move |_, window, cx| {
+                        popup.update(cx, |st, cx| st.dismiss(window, cx));
+                        if let Some(cb) = &callback {
+                            cb(window, cx);
+                        }
+                    }),
+            );
+        }
+        let (save, all) = (save.clone(), all.clone());
+        menu.on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "up" | "down")
+            {
+                cx.stop_propagation();
+                if !save_disabled && !all_disabled {
+                    if save.is_focused(window) {
+                        all.focus(window, cx);
+                    } else {
+                        save.focus(window, cx);
+                    }
+                }
+            }
+        })
     })
     .into_any_element()
 }
 
-fn overflow_menu_row(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    disabled: bool,
-    tokens: &ThemeTokens,
-    on_select: impl Fn(&mut Window, &mut App) + 'static,
+/// Build the command strip for the editor, not the full client. Keep the same real slider
+/// controls, values, focus handles and callbacks when they need to move into the popup.
+pub fn render_toolbar(
+    props: ToolbarProps<'_>,
+    callbacks: ToolbarCallbacks,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(Icon::new(icon).xsmall())
-        .label(label)
-        .accessibility_label(label)
-        .disabled(disabled)
-        .w_full()
-        .h(px(28.0))
-        .px_2()
-        .rounded(px(RADIUS_CONTROL))
-        .justify_start()
-        .text_size(px(META_PX))
-        .text_color(to_gpui_hsla(tokens.ink))
-        .on_click(move |_, window, cx| on_select(window, cx))
-        .into_any_element()
-}
-
-/// Renders Mosaic's `40px` adaptive editing toolbar (`DESIGN.md` & `#5` AC4, AC5).
-///
-/// Guarantees zero horizontal clipping or overflow down to `900×600` (including Brush mode with
-/// the `240px` sidebar open = `660px` available pane width) by progressively degrading through
-/// `FullLabels -> CompactLabels -> IconsOnly -> OverflowMenu`.
-pub fn render_toolbar(props: ToolbarProps<'_>, callbacks: ToolbarCallbacks) -> AnyElement {
     let tokens = *props.tokens;
-    let tier = select_toolbar_tier(props.available_width, props.tool);
+    let em = f32::from(window.rem_size());
+    let meta = em - 1.0;
+    let height = control_height(em);
+    let tier = select_toolbar_tier(props.available_width, props.tool, em);
     let disabled = !props.has_active_doc;
-
-    let show_tool_labels = matches!(tier, ToolbarTier::FullLabels | ToolbarTier::CompactLabels);
-    let (block_label, brush_label, track_w) = match tier {
-        ToolbarTier::FullLabels => ("颗粒大小", "笔刷大小", 68.0),
-        ToolbarTier::CompactLabels => ("颗粒", "笔刷", 56.0),
-        ToolbarTier::IconsOnly => ("颗粒", "笔刷", 52.0),
-        ToolbarTier::OverflowMenu => ("颗粒", "笔刷", 44.0),
-    };
-
-    let tool_group = div()
-        .flex()
-        .flex_row()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(2.0))
-        .child(tool_button(
-            ToolButtonSpec {
-                id: TOOLBAR_TOOL_RECT_ID,
-                icon: IconName::Square,
-                label: "矩形",
-                tooltip: "矩形打码 (R)",
-                show_label: show_tool_labels,
-                selected: props.tool == MosaicTool::Rect,
-                disabled,
-                tokens: &tokens,
-                tool: MosaicTool::Rect,
-            },
-            callbacks.on_select_tool.clone(),
-        ))
-        .child(tool_button(
-            ToolButtonSpec {
-                id: TOOLBAR_TOOL_BRUSH_ID,
-                icon: IconName::Palette,
-                label: "画笔",
-                tooltip: "画笔打码 (B)",
-                show_label: show_tool_labels,
-                selected: props.tool == MosaicTool::Brush,
-                disabled,
-                tokens: &tokens,
-                tool: MosaicTool::Brush,
-            },
-            callbacks.on_select_tool.clone(),
-        ))
-        .child(tool_button(
-            ToolButtonSpec {
-                id: TOOLBAR_TOOL_HAND_ID,
-                icon: IconName::Frame,
-                label: "抓手",
-                tooltip: "抓手平移 (H)",
-                show_label: show_tool_labels,
-                selected: props.tool == MosaicTool::Hand,
-                disabled,
-                tokens: &tokens,
-                tool: MosaicTool::Hand,
-            },
-            callbacks.on_select_tool,
-        ));
-
-    let block_slider = render_size_slider(
-        SliderSpec {
-            label: block_label,
-            aria_name: "颗粒大小",
-            dec_id: TOOLBAR_BLOCK_DEC_ID,
-            track_id: TOOLBAR_BLOCK_TRACK_ID,
-            inc_id: TOOLBAR_BLOCK_INC_ID,
-            value: props.block_size,
-            min: BLOCK_SIZE_MIN,
-            max: BLOCK_SIZE_MAX,
-            track_width: track_w,
-            value_width: 20.0,
-            disabled,
-            use_ten_percent_step: false,
-            tokens: &tokens,
-        },
-        callbacks.session_cache.block.clone(),
-        callbacks.on_change_block_size,
-    );
-
-    let brush_slider = (props.tool == MosaicTool::Brush).then(|| {
-        render_size_slider(
-            SliderSpec {
-                label: brush_label,
-                aria_name: "笔刷半径",
-                dec_id: TOOLBAR_BRUSH_DEC_ID,
-                track_id: TOOLBAR_BRUSH_TRACK_ID,
-                inc_id: TOOLBAR_BRUSH_INC_ID,
-                value: props.brush_radius,
-                min: BRUSH_RADIUS_MIN,
-                max: BRUSH_RADIUS_MAX,
-                track_width: track_w,
-                value_width: 26.0,
-                disabled,
-                use_ten_percent_step: true,
-                tokens: &tokens,
-            },
-            callbacks.session_cache.brush.clone(),
-            callbacks.on_change_brush_radius,
-        )
-    });
-
-    let reset_disabled = disabled || props.at_default_sizes;
-    let undo_disabled = disabled || !props.can_undo;
-    let redo_disabled = disabled || !props.can_redo;
-    let rotate_disabled = disabled || !props.can_rotate;
-    let export_disabled = disabled || !props.can_export || props.export_in_progress;
-    let export_all_disabled = !props.can_export_all || props.export_in_progress;
-
-    let reset_label = match tier {
-        ToolbarTier::FullLabels => Some("重置大小"),
-        ToolbarTier::CompactLabels => Some("重置"),
-        ToolbarTier::IconsOnly | ToolbarTier::OverflowMenu => None,
-    };
-    let undo_label = matches!(tier, ToolbarTier::FullLabels).then_some("撤销");
-    let redo_label = matches!(tier, ToolbarTier::FullLabels).then_some("重做");
-    let export_label = match tier {
-        ToolbarTier::FullLabels | ToolbarTier::CompactLabels | ToolbarTier::IconsOnly => {
-            Some("导出")
-        }
-        ToolbarTier::OverflowMenu => None,
-    };
-    let save_as_label = match tier {
-        ToolbarTier::FullLabels | ToolbarTier::CompactLabels => Some("另存为"),
-        ToolbarTier::IconsOnly | ToolbarTier::OverflowMenu => None,
-    };
-    let export_all_label = match tier {
-        ToolbarTier::FullLabels => Some("全部导出"),
-        ToolbarTier::CompactLabels => Some("全部"),
-        ToolbarTier::IconsOnly | ToolbarTier::OverflowMenu => None,
-    };
-
+    let show_labels = matches!(tier, ToolbarTier::FullLabels | ToolbarTier::CompactLabels);
+    let full = tier == ToolbarTier::FullLabels;
+    let overflow = tier == ToolbarTier::OverflowMenu;
+    let show_sizes = props.tool != MosaicTool::Hand;
     let mut content = div()
         .id(TOOLBAR_CONTENT_ID)
-        .min_w_full()
+        .w_full()
         .h_full()
-        .px_2()
+        .px(px(8.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        .child(tool_group)
-        .child(vertical_divider(&tokens))
-        .child(block_slider)
-        .when_some(brush_slider, |this, slider| this.child(slider));
-
-    if tier != ToolbarTier::OverflowMenu {
+        .gap(px(4.0));
+    for (id, icon, text, tooltip, tool) in [
+        (
+            TOOLBAR_TOOL_RECT_ID,
+            IconName::Square,
+            "矩形",
+            "矩形打码 (R)",
+            MosaicTool::Rect,
+        ),
+        (
+            TOOLBAR_TOOL_BRUSH_ID,
+            IconName::Palette,
+            "画笔",
+            "画笔打码 (B)",
+            MosaicTool::Brush,
+        ),
+        (
+            TOOLBAR_TOOL_HAND_ID,
+            IconName::Frame,
+            "抓手",
+            "抓手平移 (H)",
+            MosaicTool::Hand,
+        ),
+    ] {
+        let selected = tool == props.tool;
+        let select = callbacks.on_select_tool.clone();
+        let button = Button::new(id)
+            .ghost()
+            .with_size(px(22.0))
+            .icon(Icon::new(icon))
+            .h(px(height))
+            .selected(selected)
+            .toggled(selected)
+            .disabled(disabled)
+            .tab_stop(!disabled)
+            .when(show_labels, |b| b.px(px(8.0)).child(label(text, em)))
+            .when(!show_labels, |b| b.w(px(32.0)))
+            .when(selected, |b| {
+                b.bg(to_gpui_hsla(
+                    tokens.selection.over(tokens.bar_bg.over(tokens.window_bg)),
+                ))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_gpui_hsla(tokens.accent_text))
+            })
+            .on_click(move |_, window, cx| {
+                if let Some(cb) = &select {
+                    cb(tool, window, cx);
+                }
+            });
+        content = content.child(
+            div()
+                .relative()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .child(HintedButton::new(id, button, tooltip, &tokens))
+                .when(selected, |slot| {
+                    slot.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .bg(to_gpui_hsla(tokens.accent)),
+                    )
+                }),
+        );
+    }
+    // A focused trigger disappears when the sizes return inline. Move focus
+    // with the controls so the next shortcut still reaches the shell.
+    let more_state = window.use_keyed_state("more-focus", cx, |_, cx| {
+        (cx.focus_handle(), Cell::new(overflow))
+    });
+    let (toggle, previous) = more_state.read(cx);
+    let toggle = toggle.clone();
+    let block_focus = callbacks.session_cache.block.focus_handle.as_ref();
+    if previous.replace(overflow) != overflow && show_sizes && !disabled {
+        let was_slider = [
+            block_focus,
+            callbacks.session_cache.brush.focus_handle.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|focus| focus.is_focused(window));
+        let target = if overflow && was_slider {
+            Some(&toggle)
+        } else if !overflow && toggle.is_focused(window) {
+            block_focus
+        } else {
+            None
+        };
+        if let Some(target) = target.cloned() {
+            target.focus(window, cx);
+        }
+    }
+    let overflow_focus = block_focus.filter(|_| show_sizes && !disabled).cloned();
+    let size_controls = move |window: &Window| {
+        let track_width = match tier {
+            ToolbarTier::FullLabels | ToolbarTier::OverflowMenu => 80.0,
+            ToolbarTier::CompactLabels => 60.0,
+            ToolbarTier::IconsOnly => 48.0,
+        };
+        let detailed = full || overflow;
+        let mut sizes = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.0))
+            .when(overflow, |s| s.flex_col())
+            .when(!overflow, |s| s.flex_row());
+        let block = render_size_slider(
+            SliderSpec {
+                label: if detailed { "颗粒大小" } else { "颗粒" },
+                aria_name: "颗粒大小",
+                dec_id: TOOLBAR_BLOCK_DEC_ID,
+                track_id: TOOLBAR_BLOCK_TRACK_ID,
+                inc_id: TOOLBAR_BLOCK_INC_ID,
+                value: props.block_size,
+                min: BLOCK_SIZE_MIN,
+                max: BLOCK_SIZE_MAX,
+                track_width,
+                value_width: text_width(window, "88", meta).max(meta * 1.5),
+                meta,
+                disabled,
+                use_ten_percent_step: false,
+                tokens: &tokens,
+            },
+            callbacks.session_cache.block.clone(),
+            callbacks.on_change_block_size.clone(),
+        );
+        sizes = sizes.child(block);
+        if props.tool == MosaicTool::Brush {
+            sizes = sizes.child(render_size_slider(
+                SliderSpec {
+                    label: if detailed { "笔刷半径" } else { "半径" },
+                    aria_name: "笔刷半径",
+                    dec_id: TOOLBAR_BRUSH_DEC_ID,
+                    track_id: TOOLBAR_BRUSH_TRACK_ID,
+                    inc_id: TOOLBAR_BRUSH_INC_ID,
+                    value: props.brush_radius,
+                    min: BRUSH_RADIUS_MIN,
+                    max: BRUSH_RADIUS_MAX,
+                    track_width,
+                    value_width: text_width(window, "888", meta).max(meta * 2.25),
+                    meta,
+                    disabled,
+                    use_ten_percent_step: true,
+                    tokens: &tokens,
+                },
+                callbacks.session_cache.brush.clone(),
+                callbacks.on_change_brush_radius.clone(),
+            ));
+        }
+        sizes.into_any_element()
+    };
+    let reset_disabled = disabled || props.at_default_sizes;
+    if !overflow && show_sizes {
         content = content
+            .child(vertical_divider(&tokens))
+            .child(size_controls(window))
             .child(action_button(
                 ActionButtonSpec {
                     id: TOOLBAR_RESET_SIZES_ID,
                     icon: IconName::RefreshCw,
-                    label: reset_label,
+                    label: show_labels.then_some(if full { "重置大小" } else { "重置" }),
                     tooltip: "重置大小",
                     disabled: reset_disabled,
                     primary: false,
                     tokens: &tokens,
                 },
                 callbacks.on_reset_sizes,
-            ))
-            .child(vertical_divider(&tokens))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_UNDO_ID,
-                    icon: IconName::Undo2,
-                    label: undo_label,
-                    tooltip: "撤销 (Ctrl+Z)",
-                    disabled: undo_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_undo,
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_REDO_ID,
-                    icon: IconName::Redo2,
-                    label: redo_label,
-                    tooltip: "重做 (Ctrl+Shift+Z)",
-                    disabled: redo_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_redo,
-            ))
-            .child(vertical_divider(&tokens))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_ROTATE_CCW_ID,
-                    icon: IconName::Undo,
-                    label: None,
-                    tooltip: "向左旋转 90°",
-                    disabled: rotate_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_rotate_ccw,
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_ROTATE_CW_ID,
-                    icon: IconName::RotateCw,
-                    label: None,
-                    tooltip: "向右旋转 90°",
-                    disabled: rotate_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_rotate_cw,
-            ))
-            .child(div().flex_1().min_w(px(2.0)))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_EXPORT_ID,
-                    icon: IconName::ExternalLink,
-                    label: export_label,
-                    tooltip: "导出 (Ctrl+S)",
-                    disabled: export_disabled,
-                    primary: true,
-                    tokens: &tokens,
-                },
-                callbacks.on_export,
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_SAVE_AS_ID,
-                    icon: IconName::File,
-                    label: save_as_label,
-                    tooltip: "另存为…",
-                    disabled: export_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_save_as,
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_EXPORT_ALL_ID,
-                    icon: IconName::FolderOpen,
-                    label: export_all_label,
-                    tooltip: "全部导出",
-                    disabled: export_all_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_export_all,
+                em,
+                height,
             ));
-    } else {
-        let on_reset = callbacks.on_reset_sizes;
-        let on_rot_ccw = callbacks.on_rotate_ccw;
-        let on_rot_cw = callbacks.on_rotate_cw;
-        let on_save_as = callbacks.on_save_as;
-        let on_export_all = callbacks.on_export_all;
-
-        let overflow_popover = Popover::new(TOOLBAR_OVERFLOW_POPOVER_ID)
-            .anchor(Anchor::TopRight)
-            .offset(px(4.0))
-            .shadow_none()
-            .bg(to_gpui_hsla(tokens.flyout_bg))
-            .border_1()
-            .border_color(to_gpui_hsla(tokens.flyout_border))
-            .rounded(px(RADIUS_CARD))
-            .p_2()
-            .w(px(208.0))
-            .trigger(
-                Button::new(TOOLBAR_OVERFLOW_TRIGGER_ID)
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .icon(Icon::new(IconName::Ellipsis).xsmall())
-                    .accessibility_label("更多操作")
-                    .tooltip("更多操作")
-                    .text_color(to_gpui_hsla(tokens.ink)),
+    } else if overflow && (show_sizes || props.can_rotate) {
+        let reset = callbacks.on_reset_sizes;
+        let ccw = callbacks.on_rotate_ccw.clone();
+        let cw = callbacks.on_rotate_cw.clone();
+        let can_rotate = props.can_rotate;
+        let trigger = Button::new(TOOLBAR_OVERFLOW_TRIGGER_ID)
+            .ghost()
+            .with_size(px(22.0))
+            .icon(Icon::new(IconName::Ellipsis))
+            .h(px(height))
+            .px(px(8.0))
+            .when(
+                show_sizes && props.available_width >= 400.0 && em <= 24.0,
+                |b| b.child(label("大小", em)),
+            );
+        let more = popup(
+            TOOLBAR_OVERFLOW_POPOVER_ID,
+            (em * 7.0 + 192.0).max(300.0),
+            &tokens,
+        )
+        .anchor(Anchor::TopLeft)
+        .when_some(overflow_focus.as_ref(), |popup, focus| {
+            popup.track_focus(focus)
+        })
+        .trigger(
+            HintedButton::new(
+                TOOLBAR_OVERFLOW_TRIGGER_ID,
+                trigger,
+                "更多编辑操作",
+                &tokens,
             )
-            .content(move |_popover_state, _window, cx| {
-                let st_reset = cx.entity();
-                let st_ccw = cx.entity();
-                let st_cw = cx.entity();
-                let st_save = cx.entity();
-                let st_all = cx.entity();
-
-                let cb_reset = on_reset.clone();
-                let cb_ccw = on_rot_ccw.clone();
-                let cb_cw = on_rot_cw.clone();
-                let cb_save = on_save_as.clone();
-                let cb_all = on_export_all.clone();
-
-                finish_toolbar_element(
-                    div()
-                        .id(TOOLBAR_OVERFLOW_PANEL_ID)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .text_color(to_gpui_hsla(tokens.ink))
-                        .child(overflow_menu_row(
-                            TOOLBAR_RESET_SIZES_ID,
-                            IconName::RefreshCw,
-                            "重置大小",
-                            reset_disabled,
-                            &tokens,
-                            move |window, cx| {
-                                if let Some(ref cb) = cb_reset {
-                                    cb(window, cx);
-                                }
-                                st_reset.update(cx, |st, cx| st.dismiss(window, cx));
-                            },
-                        ))
-                        .child(overflow_menu_row(
-                            TOOLBAR_ROTATE_CCW_ID,
-                            IconName::Undo,
-                            "向左旋转 90°",
-                            rotate_disabled,
-                            &tokens,
-                            move |window, cx| {
-                                if let Some(ref cb) = cb_ccw {
-                                    cb(window, cx);
-                                }
-                                st_ccw.update(cx, |st, cx| st.dismiss(window, cx));
-                            },
-                        ))
-                        .child(overflow_menu_row(
-                            TOOLBAR_ROTATE_CW_ID,
-                            IconName::RotateCw,
-                            "向右旋转 90°",
-                            rotate_disabled,
-                            &tokens,
-                            move |window, cx| {
-                                if let Some(ref cb) = cb_cw {
-                                    cb(window, cx);
-                                }
-                                st_cw.update(cx, |st, cx| st.dismiss(window, cx));
-                            },
-                        ))
-                        .child(div().w_full().h(px(1.0)).bg(to_gpui_hsla(tokens.divider)))
-                        .child(overflow_menu_row(
-                            TOOLBAR_SAVE_AS_ID,
-                            IconName::File,
-                            "另存为…",
-                            export_disabled,
-                            &tokens,
-                            move |window, cx| {
-                                if let Some(ref cb) = cb_save {
-                                    cb(window, cx);
-                                }
-                                st_save.update(cx, |st, cx| st.dismiss(window, cx));
-                            },
-                        ))
-                        .child(overflow_menu_row(
-                            TOOLBAR_EXPORT_ALL_ID,
-                            IconName::FolderOpen,
-                            "全部导出",
-                            export_all_disabled,
-                            &tokens,
-                            move |window, cx| {
-                                if let Some(ref cb) = cb_all {
-                                    cb(window, cx);
-                                }
-                                st_all.update(cx, |st, cx| st.dismiss(window, cx));
-                            },
-                        )),
-                )
-            });
-
-        content = content
-            .child(vertical_divider(&tokens))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_UNDO_ID,
-                    icon: IconName::Undo2,
-                    label: undo_label,
-                    tooltip: "撤销 (Ctrl+Z)",
-                    disabled: undo_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_undo,
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_REDO_ID,
-                    icon: IconName::Redo2,
-                    label: redo_label,
-                    tooltip: "重做 (Ctrl+Shift+Z)",
-                    disabled: redo_disabled,
-                    primary: false,
-                    tokens: &tokens,
-                },
-                callbacks.on_redo,
-            ))
-            .child(div().flex_1().min_w(px(2.0)))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: TOOLBAR_EXPORT_ID,
-                    icon: IconName::ExternalLink,
-                    label: export_label,
-                    tooltip: "导出 (Ctrl+S)",
-                    disabled: export_disabled,
-                    primary: true,
-                    tokens: &tokens,
-                },
-                callbacks.on_export,
-            ))
-            .child(overflow_popover);
+            .track_focus(&toggle),
+        )
+        .on_open_change(move |open, window, cx| {
+            if !open {
+                toggle.focus(window, cx);
+            }
+        })
+        .content(move |_, window, cx| {
+            let mut panel = div()
+                .id(TOOLBAR_OVERFLOW_PANEL_ID)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .when(show_sizes, |menu| menu.child(size_controls(window)));
+            for (id, icon, text, visible, disabled, cb) in [
+                (
+                    TOOLBAR_RESET_SIZES_ID,
+                    IconName::RefreshCw,
+                    "重置大小",
+                    show_sizes,
+                    reset_disabled,
+                    reset.clone(),
+                ),
+                (
+                    TOOLBAR_ROTATE_CCW_ID,
+                    IconName::Undo,
+                    "向左旋转 90°",
+                    can_rotate,
+                    disabled,
+                    ccw.clone(),
+                ),
+                (
+                    TOOLBAR_ROTATE_CW_ID,
+                    IconName::RotateCw,
+                    "向右旋转 90°",
+                    can_rotate,
+                    disabled,
+                    cw.clone(),
+                ),
+            ] {
+                if !visible {
+                    continue;
+                }
+                let popup = cx.entity();
+                panel = panel.child(menu_row(id, icon, text, em, disabled).on_click(
+                    move |_, window, cx| {
+                        popup.update(cx, |st, cx| st.dismiss(window, cx));
+                        if let Some(cb) = &cb {
+                            cb(window, cx);
+                        }
+                    },
+                ));
+            }
+            finish_toolbar_element(panel)
+        });
+        content = content.child(vertical_divider(&tokens)).child(more);
     }
-
+    content = content.child(vertical_divider(&tokens));
+    for (id, icon, text, tooltip, enabled, callback) in [
+        (
+            TOOLBAR_UNDO_ID,
+            IconName::Undo2,
+            "撤销",
+            "撤销 (Ctrl+Z)",
+            props.can_undo,
+            callbacks.on_undo,
+        ),
+        (
+            TOOLBAR_REDO_ID,
+            IconName::Redo2,
+            "重做",
+            "重做 (Ctrl+Shift+Z)",
+            props.can_redo,
+            callbacks.on_redo,
+        ),
+    ] {
+        content = content.child(action_button(
+            ActionButtonSpec {
+                id,
+                icon,
+                label: full.then_some(text),
+                tooltip,
+                disabled: disabled || !enabled,
+                primary: false,
+                tokens: &tokens,
+            },
+            callback,
+            em,
+            height,
+        ));
+    }
+    if !overflow && props.can_rotate {
+        content = content.child(vertical_divider(&tokens));
+        for (id, icon, tooltip, callback) in [
+            (
+                TOOLBAR_ROTATE_CCW_ID,
+                IconName::Undo,
+                "向左旋转 90°",
+                callbacks.on_rotate_ccw,
+            ),
+            (
+                TOOLBAR_ROTATE_CW_ID,
+                IconName::RotateCw,
+                "向右旋转 90°",
+                callbacks.on_rotate_cw,
+            ),
+        ] {
+            content = content.child(action_button(
+                ActionButtonSpec {
+                    id,
+                    icon,
+                    label: None,
+                    tooltip,
+                    disabled,
+                    primary: false,
+                    tokens: &tokens,
+                },
+                callback,
+                em,
+                height,
+            ));
+        }
+    }
+    content = content
+        .child(div().flex_1().min_w_0())
+        .child(action_button(
+            ActionButtonSpec {
+                id: TOOLBAR_EXPORT_ID,
+                icon: IconName::ExternalLink,
+                label: Some("导出"),
+                tooltip: "导出 (Ctrl+S)",
+                disabled: disabled || !props.can_export || props.export_in_progress,
+                primary: true,
+                tokens: &tokens,
+            },
+            callbacks.on_export,
+            em,
+            height,
+        ))
+        .child(export_menu(
+            &props,
+            callbacks.on_save_as,
+            callbacks.on_export_all,
+            window,
+            cx,
+        ));
     finish_toolbar_element(
         div()
             .id(TOOLBAR_CONTAINER_ID)
             .role(Role::Toolbar)
             .aria_label("打码工具栏")
             .w_full()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(px(TOOLBAR_HEIGHT.max(height + 12.0)))
             .flex()
             .flex_shrink_0()
             .flex_row()
@@ -1049,14 +1063,16 @@ mod tests {
         AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
         Styled as _, TestAppContext, Window,
         base::Root,
-        div, point, px, size,
+        div, point,
+        prelude::FluentBuilder as _,
+        px, size,
         test::{TestSupportExt as _, TestWindowExt as _},
     };
     use mosaic_core::{
         mosaic_types::{
             BLOCK_SIZE_MAX, BLOCK_SIZE_MIN, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, MosaicTool,
         },
-        theme::{SIDEBAR_DEFAULT_WIDTH, TOOLBAR_HEIGHT, ThemeTokens},
+        theme::{SIDEBAR_DEFAULT_WIDTH, ThemeTokens},
     };
 
     use super::{
@@ -1065,48 +1081,8 @@ mod tests {
         TOOLBAR_OVERFLOW_PANEL_ID, TOOLBAR_OVERFLOW_TRIGGER_ID, TOOLBAR_REDO_ID,
         TOOLBAR_RESET_SIZES_ID, TOOLBAR_ROTATE_CCW_ID, TOOLBAR_ROTATE_CW_ID, TOOLBAR_SAVE_AS_ID,
         TOOLBAR_TOOL_BRUSH_ID, TOOLBAR_TOOL_HAND_ID, TOOLBAR_TOOL_RECT_ID, TOOLBAR_UNDO_ID,
-        ToolbarCallbacks, ToolbarProps, ToolbarSessionCache, ToolbarTier, render_toolbar,
-        select_toolbar_tier, slider_value_from_x,
+        ToolbarCallbacks, ToolbarProps, ToolbarSessionCache, render_toolbar, slider_value_from_x,
     };
-
-    #[test]
-    fn select_toolbar_tier_adapts_by_available_width_and_tool() {
-        // Brush mode (widest: both block & brush sliders visible)
-        assert_eq!(
-            select_toolbar_tier(1280.0, MosaicTool::Brush),
-            ToolbarTier::FullLabels
-        );
-        assert_eq!(
-            select_toolbar_tier(1040.0, MosaicTool::Brush),
-            ToolbarTier::CompactLabels
-        );
-        assert_eq!(
-            select_toolbar_tier(900.0, MosaicTool::Brush),
-            ToolbarTier::IconsOnly
-        );
-        assert_eq!(
-            select_toolbar_tier(660.0, MosaicTool::Brush),
-            ToolbarTier::OverflowMenu
-        );
-
-        // Rect / Hand mode (brush slider hidden -> narrower footprint)
-        assert_eq!(
-            select_toolbar_tier(1040.0, MosaicTool::Rect),
-            ToolbarTier::FullLabels
-        );
-        assert_eq!(
-            select_toolbar_tier(900.0, MosaicTool::Rect),
-            ToolbarTier::CompactLabels
-        );
-        assert_eq!(
-            select_toolbar_tier(660.0, MosaicTool::Hand),
-            ToolbarTier::IconsOnly
-        );
-        assert_eq!(
-            select_toolbar_tier(500.0, MosaicTool::Rect),
-            ToolbarTier::OverflowMenu
-        );
-    }
 
     #[test]
     fn slider_value_from_x_clamps_and_maps_linearly() {
@@ -1138,7 +1114,6 @@ mod tests {
 
     struct ToolbarHarness {
         sidebar_width: f32,
-        pane_width: f32,
         tool: MosaicTool,
         block_size: u32,
         brush_radius: u32,
@@ -1153,7 +1128,7 @@ mod tests {
     }
 
     impl Render for ToolbarHarness {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let tokens = ThemeTokens::light();
             let weak_tool = cx.weak_entity();
             let weak_block = cx.weak_entity();
@@ -1206,18 +1181,28 @@ mod tests {
                 ..ToolbarCallbacks::default()
             };
 
+            use crate::sidebar_host::{
+                SidebarHostState, render_sidebar_container, render_sidebar_resize_handle,
+            };
+            let mut sidebar = SidebarHostState::new();
+            if self.sidebar_width == 0.0 {
+                sidebar.collapse();
+            } else {
+                sidebar.set_width(self.sidebar_width);
+            }
             div()
                 .id("toolbar-harness-root")
                 .size_full()
                 .flex()
                 .flex_row()
-                .child(
-                    div()
-                        .id("harness-sidebar")
-                        .w(px(self.sidebar_width))
-                        .h_full()
-                        .flex_shrink_0(),
-                )
+                .child(render_sidebar_container(
+                    &sidebar,
+                    &tokens,
+                    div().into_any_element(),
+                ))
+                .when(!sidebar.is_collapsed(), |row| {
+                    row.child(render_sidebar_resize_handle(&tokens))
+                })
                 .child(
                     div()
                         .id("harness-pane")
@@ -1229,7 +1214,8 @@ mod tests {
                         .flex_col()
                         .child(render_toolbar(
                             ToolbarProps {
-                                available_width: self.pane_width,
+                                available_width: sidebar
+                                    .editor_width(f32::from(window.viewport_size().width)),
                                 tool: self.tool,
                                 block_size: self.block_size,
                                 brush_radius: self.brush_radius,
@@ -1244,6 +1230,8 @@ mod tests {
                                 tokens: &tokens,
                             },
                             callbacks,
+                            window,
+                            cx,
                         )),
                 )
         }
@@ -1254,13 +1242,8 @@ mod tests {
         win_w: f32,
         win_h: f32,
         sidebar_w: f32,
-        expected_tier: ToolbarTier,
     ) {
-        let pane_w = win_w - sidebar_w;
-        assert_eq!(
-            select_toolbar_tier(pane_w, MosaicTool::Brush),
-            expected_tier
-        );
+        let pane_w = win_w - sidebar_w - if sidebar_w > 0.0 { 4.0 } else { 0.0 };
 
         cx.update(gpui_kit::init);
         let reset_hits = Rc::new(Cell::new(0usize));
@@ -1278,14 +1261,16 @@ mod tests {
         let ea_hits = export_all_hits.clone();
 
         let window_handle = cx.open_window(size(px(win_w), px(win_h)), |window, cx| {
-            let view = cx.new(|_| ToolbarHarness {
+            let view = cx.new(|cx| ToolbarHarness {
                 sidebar_width: sidebar_w,
-                pane_width: pane_w,
                 tool: MosaicTool::Brush,
-                block_size: 24,
-                brush_radius: 80,
+                block_size: 96,
+                brush_radius: 400,
                 export_in_progress: false,
-                session_cache: ToolbarSessionCache::new(),
+                session_cache: ToolbarSessionCache::with_focus_handles(
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                ),
                 reset_hits: r_hits,
                 undo_hits: u_hits,
                 rotate_ccw_hits: rot_hits,
@@ -1302,105 +1287,100 @@ mod tests {
             let bar_bounds = window.find(TOOLBAR_CONTAINER_ID).bounds();
             let content_bounds = window.find(TOOLBAR_CONTENT_ID).bounds();
 
-            assert_eq!(bar_bounds.size.height, px(TOOLBAR_HEIGHT));
+            assert_eq!(bar_bounds.size.height, px(48.0));
+            assert_eq!(bar_bounds.size.width, px(pane_w));
             assert!(
                 content_bounds.right() <= pane_bounds.right() + px(0.5),
-                "tier={expected_tier:?} pane={pane_w}: toolbar content right {:?} overflowed pane right {:?}",
+                "pane={pane_w}: toolbar content right {:?} overflowed pane right {:?}",
                 content_bounds.right(),
                 pane_bounds.right()
             );
             assert!(
                 content_bounds.size.width <= pane_bounds.size.width + px(0.5),
-                "tier={expected_tier:?} pane={pane_w}: content width {:?} exceeded pane width {:?}",
+                "pane={pane_w}: content width {:?} exceeded pane width {:?}",
                 content_bounds.size.width,
                 pane_bounds.size.width
             );
 
+            let menu = super::TOOLBAR_EXPORT_MENU_ID;
+            let mut right = pane_bounds.left();
             for id in [
                 TOOLBAR_TOOL_RECT_ID,
                 TOOLBAR_TOOL_BRUSH_ID,
                 TOOLBAR_TOOL_HAND_ID,
-                TOOLBAR_BLOCK_TRACK_ID,
-                TOOLBAR_BRUSH_TRACK_ID,
                 TOOLBAR_UNDO_ID,
                 TOOLBAR_REDO_ID,
                 TOOLBAR_EXPORT_ID,
+                menu,
             ] {
                 let el = window.find(id);
-                assert!(el.visible(), "expected `{id}` visible at pane_w={pane_w}");
+                let b = el.bounds();
                 assert!(
-                    el.bounds().right() <= pane_bounds.right() + px(0.5),
-                    "`{id}` right {:?} clipped past pane right {:?} at pane_w={pane_w}",
-                    el.bounds().right(),
-                    pane_bounds.right()
+                    el.visible() && b.left() >= right && b.right() <= pane_bounds.right(),
+                    "{pane_w} {id}: {b:?}, previous right {right:?}"
                 );
+                assert!(b.top() >= bar_bounds.top() && b.bottom() <= bar_bounds.bottom());
+                right = b.right();
             }
-
-            if expected_tier == ToolbarTier::OverflowMenu {
-                let trigger = window.find(TOOLBAR_OVERFLOW_TRIGGER_ID);
-                assert!(trigger.visible());
-                assert!(trigger.bounds().right() <= pane_bounds.right() + px(0.5));
-
-                // Open flat opaque overflow Popover -> every collapsed action is reachable
+            assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+            assert!(window.try_find(TOOLBAR_EXPORT_ALL_ID).is_none());
+            window.click(TOOLBAR_EXPORT_ID, cx);
+            assert_eq!(export_hits.get(), 1);
+            window.click(menu, cx);
+            assert_eq!(export_hits.get(), 1);
+            assert_eq!(window.find(TOOLBAR_SAVE_AS_ID).focused(), Some(true));
+            window.press("escape", cx);
+            assert_eq!(window.find(menu).focused(), Some(true));
+            window.press("enter", cx);
+            window.press("enter", cx);
+            assert_eq!((save_as_hits.get(), export_all_hits.get()), (1, 0));
+            assert_eq!(window.find(menu).focused(), Some(true));
+            window.press("space", cx);
+            window.press("down", cx);
+            assert_eq!(window.find(TOOLBAR_EXPORT_ALL_ID).focused(), Some(true));
+            window.press("space", cx);
+            assert_eq!(
+                (export_hits.get(), save_as_hits.get(), export_all_hits.get()),
+                (1, 1, 1)
+            );
+            assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+            if window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some() {
                 window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
                 assert!(window.find(TOOLBAR_OVERFLOW_PANEL_ID).visible());
-                for overflow_id in [
-                    TOOLBAR_RESET_SIZES_ID,
-                    TOOLBAR_ROTATE_CCW_ID,
-                    TOOLBAR_ROTATE_CW_ID,
-                    TOOLBAR_SAVE_AS_ID,
-                    TOOLBAR_EXPORT_ALL_ID,
-                ] {
-                    assert!(
-                        window.find(overflow_id).visible(),
-                        "expected `{overflow_id}` reachable inside overflow popover"
-                    );
-                }
-                window.click(TOOLBAR_RESET_SIZES_ID, cx);
-                assert_eq!(reset_hits.get(), 1);
-            } else {
-                for inline_id in [
-                    TOOLBAR_RESET_SIZES_ID,
-                    TOOLBAR_ROTATE_CCW_ID,
-                    TOOLBAR_ROTATE_CW_ID,
-                    TOOLBAR_SAVE_AS_ID,
-                    TOOLBAR_EXPORT_ALL_ID,
-                ] {
-                    let el = window.find(inline_id);
-                    assert!(
-                        el.visible(),
-                        "expected `{inline_id}` inline at tier={expected_tier:?}"
-                    );
-                    assert!(
-                        el.bounds().right() <= pane_bounds.right() + px(0.5),
-                        "`{inline_id}` right {:?} clipped past pane right {:?} at pane_w={pane_w}",
-                        el.bounds().right(),
-                        pane_bounds.right()
-                    );
-                }
             }
+            for id in [
+                TOOLBAR_BLOCK_TRACK_ID,
+                TOOLBAR_BRUSH_TRACK_ID,
+                TOOLBAR_RESET_SIZES_ID,
+                TOOLBAR_ROTATE_CCW_ID,
+                TOOLBAR_ROTATE_CW_ID,
+            ] {
+                let el = window.find(id);
+                assert!(
+                    el.visible() && el.bounds().right() <= pane_bounds.right(),
+                    "{id} at {pane_w}"
+                );
+            }
+            window.click(TOOLBAR_RESET_SIZES_ID, cx);
+            assert_eq!(reset_hits.get(), 1);
+            if window.try_find(TOOLBAR_OVERFLOW_TRIGGER_ID).is_some() {
+                window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
+            }
+            window.click(TOOLBAR_ROTATE_CCW_ID, cx);
+            assert_eq!(rotate_ccw_hits.get(), 1);
+            window.click(TOOLBAR_UNDO_ID, cx);
+            assert_eq!(undo_hits.get(), 1);
         })
         .unwrap();
     }
 
     #[gpui_kit::test]
     fn seam3_toolbar_zero_overflow_at_1280x800_and_900x600_brush_mode(cx: &mut TestAppContext) {
-        assert_toolbar_layout_for_scenario(cx, 1280.0, 800.0, 0.0, ToolbarTier::FullLabels);
-        assert_toolbar_layout_for_scenario(
-            cx,
-            1280.0,
-            800.0,
-            SIDEBAR_DEFAULT_WIDTH,
-            ToolbarTier::CompactLabels,
-        );
-        assert_toolbar_layout_for_scenario(cx, 900.0, 600.0, 0.0, ToolbarTier::IconsOnly);
-        assert_toolbar_layout_for_scenario(
-            cx,
-            900.0,
-            600.0,
-            SIDEBAR_DEFAULT_WIDTH,
-            ToolbarTier::OverflowMenu,
-        );
+        for (width, height) in [(900., 600.), (1280., 800.)] {
+            for sidebar in [0., SIDEBAR_DEFAULT_WIDTH, 420.] {
+                assert_toolbar_layout_for_scenario(cx, width, height, sidebar);
+            }
+        }
     }
 
     #[gpui_kit::test]
@@ -1410,7 +1390,6 @@ mod tests {
         let window_handle = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
             let view = cx.new(|_| ToolbarHarness {
                 sidebar_width: 0.0,
-                pane_width: 1280.0,
                 tool: MosaicTool::Brush,
                 block_size: 20,
                 brush_radius: 60,
@@ -1473,9 +1452,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        for (win_w, sidebar_w, is_overflow) in
-            [(1280.0, 0.0, false), (900.0, SIDEBAR_DEFAULT_WIDTH, true)]
-        {
+        for (win_w, sidebar_w) in [(1280.0, 0.0), (900.0, SIDEBAR_DEFAULT_WIDTH)] {
             let export_hits = Rc::new(Cell::new(0usize));
             let save_as_hits = Rc::new(Cell::new(0usize));
             let export_all_hits = Rc::new(Cell::new(0usize));
@@ -1486,7 +1463,6 @@ mod tests {
             let handle = cx.open_window(size(px(win_w), px(600.0)), |window, cx| {
                 let view = cx.new(|_| ToolbarHarness {
                     sidebar_width: sidebar_w,
-                    pane_width: win_w - sidebar_w,
                     tool: MosaicTool::Brush,
                     block_size: 20,
                     brush_radius: 60,
@@ -1506,15 +1482,11 @@ mod tests {
                 window.render_frame(cx);
                 assert_eq!(window.find(TOOLBAR_EXPORT_ID).disabled(), Some(true));
                 window.click(TOOLBAR_EXPORT_ID, cx);
-
-                if is_overflow {
-                    window.click(TOOLBAR_OVERFLOW_TRIGGER_ID, cx);
-                    assert!(window.find(TOOLBAR_OVERFLOW_PANEL_ID).visible());
-                }
-                assert_eq!(window.find(TOOLBAR_SAVE_AS_ID).disabled(), Some(true));
-                assert_eq!(window.find(TOOLBAR_EXPORT_ALL_ID).disabled(), Some(true));
-                window.click(TOOLBAR_SAVE_AS_ID, cx);
-                window.click(TOOLBAR_EXPORT_ALL_ID, cx);
+                let menu = "toolbar-export-menu-trigger";
+                assert_eq!(window.find(menu).disabled(), Some(true));
+                window.click(menu, cx);
+                assert!(window.try_find(TOOLBAR_SAVE_AS_ID).is_none());
+                assert!(window.try_find(TOOLBAR_EXPORT_ALL_ID).is_none());
 
                 assert_eq!(export_hits.get(), 0);
                 assert_eq!(save_as_hits.get(), 0);

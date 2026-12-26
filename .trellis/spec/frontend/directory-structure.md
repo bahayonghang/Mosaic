@@ -29,13 +29,14 @@ crates/mosaic-app/
     shell.rs                 MosaicShell top-level view: AppView hosting, HostChannel bridge, doc sessions, export/close guard
     root_plugin.rs           MosaicRootPlugin: CJK FontFallbacks, global tnum, line-height, transparent_black vs window_bg
     theme_bridge.rs          sole Hsla projection from mosaic_core::theme::ThemeTokens to GPUI Kit and NSH Theme
-    title_bar.rs             uncached 32px custom title bar (PixelMark, material pill, active doc, Snap Layouts 46x32 captions)
+    title_bar.rs             uncached 32px title bar (PixelMark, active name and state, Settings, Snap Layouts 46x32 captions)
     pixel_mark.rs            4x4 PixelMark vector/tile identity rendered from PIXEL_MARK_TILES
     settings_popover.rs      flat opaque .shadow_none() Popover anchored to titlebar-settings-trigger
     sidebar_host.rs          Folder Tree host sizing (180..=420px, default 240px, 0px collapse/restore, Ctrl+B)
-    toolbar.rs               40px adaptive editing toolbar (4 responsive ToolbarTiers, single-layer sliders, overflow Popover)
+    toolbar.rs               adaptive editing toolbar (48px default, size and export popovers)
+    toolbar/command.rs       shared keyboard and pointer hints, command labels and text measurement
     viewport.rs              strictly opaque GPUI RenderImage canvas, 5%-800% cursor-anchored zoom, Rect/Brush/Hand gestures
-    status_bar.rs            28px status bar (tabular-nums dimensions, PageNav slot, export progress, zoom controls)
+    status_bar.rs            full-window status bar (32px default, dimensions, PageNav, export progress, zoom and fit)
     page_nav.rs              PDF PageNav widget (Prev/Next, clamped 1..=count jump input, redacted badge, Escape draft cancel)
     shortcuts.rs             centralized WorkspaceShortcut router, text-input & overlay suppression, SpacePanState safety
     overlay_guard.rs         OverlayInputGuard bridging OverlayStack into key-down and .can_drop() with focus restoration
